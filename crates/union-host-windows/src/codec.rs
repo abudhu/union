@@ -427,6 +427,24 @@ impl EncodeState {
     }
 }
 
+pub fn validate_need_input_stream(
+    encoder_clsid: u128,
+    input_count: u32,
+    negotiated_id: u32,
+    advertised_id: Option<u32>,
+) -> Result<(), &'static str> {
+    match advertised_id {
+        Some(id) if id == negotiated_id => Ok(()),
+        Some(_) => Err("NeedInput stream ID mismatch"),
+        // The Surface's Qualcomm H.264 transform omitted the required ID.
+        // Route only to the uniquely negotiated input of that exact MFT.
+        None if input_count == 1 && encoder_clsid == 0x7790_EE16_08E3_426D_AADA_F967_7430_8EA1 => {
+            Ok(())
+        }
+        None => Err("NeedInput missing required input stream ID"),
+    }
+}
+
 const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
 
 pub enum EncoderShutdownStatus {
@@ -468,6 +486,31 @@ pub fn wait_for_encoder_shutdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SURFACE_QCOM_H264: u128 = 0x7790_EE16_08E3_426D_AADA_F967_7430_8EA1;
+
+    #[test]
+    fn need_input_surface_qcom_uses_only_negotiated_input_when_id_is_missing() {
+        for negotiated_id in [0, 17] {
+            assert_eq!(
+                validate_need_input_stream(SURFACE_QCOM_H264, 1, negotiated_id, None),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn need_input_missing_id_rejects_other_encoders_and_ambiguous_streams() {
+        for (clsid, count) in [(0, 1), (SURFACE_QCOM_H264, 0), (SURFACE_QCOM_H264, 2)] {
+            assert!(validate_need_input_stream(clsid, count, 0, None).is_err());
+        }
+    }
+
+    #[test]
+    fn need_input_present_id_must_match_even_for_surface_qcom() {
+        assert!(validate_need_input_stream(SURFACE_QCOM_H264, 1, 17, Some(0)).is_err());
+        assert_eq!(validate_need_input_stream(0, 1, 17, Some(17)), Ok(()));
+    }
 
     #[test]
     fn encoder_shutdown_polls_initiated_until_completed() {

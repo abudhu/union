@@ -22,6 +22,7 @@ fn api<T>(name: &str, result: Result<T>) -> Result<T> {
 struct ActiveEncoder {
     activation: IMFActivate,
     transform: IMFTransform,
+    clsid: GUID,
     streaming: bool,
     closed: bool,
 }
@@ -117,6 +118,7 @@ pub(super) fn encode_captured(
     let mut active = ActiveEncoder {
         activation: activation.clone(),
         transform,
+        clsid,
         streaming: false,
         closed: false,
     };
@@ -567,12 +569,24 @@ fn encode_one(
         let kind = unsafe { event.GetType() }?;
         if kind == METransformNeedInput.0 as u32 {
             report.need_input_events += 1;
-            let requested_id = api("NeedInput.MF_EVENT_MFT_INPUT_STREAM_ID", unsafe {
-                event.GetUINT32(&MF_EVENT_MFT_INPUT_STREAM_ID)
+            let requested_id = match unsafe { event.GetUINT32(&MF_EVENT_MFT_INPUT_STREAM_ID) } {
+                Ok(id) => Some(id),
+                Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => None,
+                Err(error) => return api("NeedInput.MF_EVENT_MFT_INPUT_STREAM_ID", Err(error)),
+            };
+            codec::validate_need_input_stream(
+                active.clsid.to_u128(),
+                inputs,
+                input_id,
+                requested_id,
+            )
+            .map_err(|detail| {
+                if requested_id.is_none() {
+                    Error::new(MF_E_ATTRIBUTENOTFOUND, detail)
+                } else {
+                    unexpected(detail)
+                }
             })?;
-            if requested_id != input_id {
-                return Err(unexpected("NeedInput stream ID mismatch"));
-            }
             // NeedInput events already queued before END_OF_STREAM are harmless;
             // never submit a second frame while draining this one-frame proof.
             if !submitted {
