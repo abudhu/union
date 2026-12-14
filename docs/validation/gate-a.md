@@ -1,8 +1,14 @@
 # Gate A — native capability checkpoint
 
-## Verdict: NOT PASSED
+## Verdict: PASS for single-frame native feasibility
 
-The Mac hardware-decode path has real local execution evidence. Windows hardware encoding, Windows→Mac compatibility, small-font fidelity and closed-lid capture are not yet proved. Phase B must not start on the strength of the portable tests or the Mac synthetic fixture.
+The Surface captured and hardware-encoded one frame with the lid open and one
+with it closed. The Mac hardware-decoded and presented the hash-matched,
+Surface-encoded 1080p synthetic text card. The smallest text was readable with
+slight blur, which Amit accepted for this feasibility phase. This is not a
+pass for sustained streaming, product readiness, or full A6 implementation as
+specified: the Mac probe uses a provisional Objective-C SDK bridge rather than
+the planned `objc2` bindings. Phase B has not started.
 
 ## Parent verification completed
 
@@ -100,16 +106,65 @@ and returned one validated 283,276-byte Annex B H.264 sample (NAL types
 cleanup errors. This proves one captured and hardware-encoded frame for the
 tested setup, not sustained closed-lid streaming or long-term wake behavior.
 
+## Surface synthetic text-card export — passed (user-reported execution)
+
+Amit ran the reviewed `union-host-fixture-v2.exe --synthetic-fixture union-text-card.h264 --json`
+and reported `exit=0` after 188 ms. The Qualcomm async hardware transform
+accepted one locally generated 1920×1080 frame and published one validated
+72,955-byte Annex B sample with SPS/PPS/IDR. Drain and shutdown succeeded;
+capture was `not_run`, all capture counters were zero, and there were no
+cleanup errors. Reported fixture SHA-256:
+
+```text
+90EA4BF40F486BBF78BD40CAE0DD2864A17CB7BCFD14F76FD86CBA264F331F0D
+```
+
+## Surface-to-Mac one-frame hardware decode — passed
+
+The 72,955 bytes read from the shared drive matched the Surface SHA-256 exactly.
+A verified local copy was decoded unchanged with the native Mac probe:
+
+```sh
+target/macos-probe/debug/union-client-macos --probe-decode target/probes/surface-text-card-90ea4bf4.h264 --seconds 1 --headless --json --source WINDOWS_HOST_FIXTURE
+```
+
+Exit **0**: VideoToolbox hardware required **and** verified in use, one
+1920×1080 frame submitted and decoded via one asynchronous callback, balanced
+image ownership (1 retain / 1 release), quiescent shutdown, and no callback or
+cleanup errors. No image was enqueued in headless mode. The verified input and
+native result together establish one-frame codec interoperability, not a
+streaming session. The probe's legacy `windows_interoperability_verified`
+field is hard-coded `false`; it is not the independent hash or decode check.
+Exact command, artifact hashes and result: `target/probes/surface-text-card-mac-headless-v1.json`.
+
+A development-only `ffprobe` metadata check of the same fixture exited 0 and
+reported H.264 Constrained Baseline, 1920×1080, `yuv420p`, limited (`tv`) range,
+and BT.709 matrix, transfer and primaries. VideoToolbox ran the actual hardware
+decode; `ffprobe` is not a runtime dependency or decode evidence.
+
+## Mac own-window presentation — passed; smallest text readable
+
+In Amit's 20-second own-window run of the same Surface fixture, the probe
+reported hardware verified, one frame decoded and enqueued, renderer status
+`Rendering`, and 4,025 non-null displayed-buffer observations. Those are polls
+of one frame, not 4,025 displayed frames. Retains and releases were 1/1;
+shutdown was quiescent with zero callback and cleanup errors. The operator
+reported that the smallest text was readable with slight blur, acceptable for
+Phase A. No separate assessment of colored edge bleed was supplied; the pass is
+for overall legibility on this card, not color accuracy. Receipt:
+`target/probes/surface-text-card-mac-own-window-v1.json`.
+
 ## Known incomplete work
 
 - The Windows hardware H.264 path is proved for one frame each open- and closed-lid with PROBE-ONLY CPU BGRA-to-NV12 staging. Sustained hardware encode, a GPU-resident path and streaming performance remain unverified.
 - The pinned Rust 1.96.0 Windows target now links on the Mac using Homebrew LLD and an ARM64 SDK/CRT sysroot provisioned by Homebrew xwin. The pre-fix smoke artifact and bounds-fixed candidate are kept separate. Neither has been supplied to or run on the Surface.
 - The Mac probe currently uses a provisional, SDK-compiled Objective-C boundary instead of the planned objc2 bindings. Its JSON declares that difference. This local validation prototype is not a claim that the full Rust-binding implementation is complete.
 - Portable A1–A4 passed independent specification and quality review and were committed as `cea15d4`. The bounded Mac prototype and ARM64 PE validator passed specification review, parent re-verification, and independent quality re-review and were committed as `c524435`; this is not full A6 acceptance. Windows source was first committed as `94c6fe3`; the reviewed Qualcomm repair was committed as `d303325` and run on the Surface.
-- Code-text fidelity, decoding actual Windows-encoded frames on the Mac, sustained closed-lid operation, and two-device interaction remain unverified.
+- Basic small-text legibility passed on the static fixture. The source of the slight blur was not isolated. A separate chroma-bleed assessment, sustained closed-lid operation, and real-time two-device interaction remain unverified.
 
-No work-PC security, firewall, power or display settings were changed. No work clipboard, input injection, desktop screenshot or cross-device data transfer was used for the parent checks.
+No work-PC security, firewall, power or display settings were changed. Only the generated text card was transferred; no work clipboard, input injection or desktop screenshot was used.
 
-**Next gate:** Generate a non-work text-card frame in memory, encode it on the
-Surface and use those exact bytes to test Mac hardware decoding and inspect
-text clarity. The [reviewed synthetic-only build](windows-cross-build.md#synthetic-exporter-v2--ready-for-the-surface-test) cross-links for ARM64 and passed 70 local tests and independent spec/quality re-review; source `fd57f8a`. Native fixture export, Windows-to-Mac decode and text fidelity remain pending. The capture probe does not save desktop pixels. Do not start Phase B until the remaining Gate A checks are evidenced.
+**Next checkpoint:** Decide whether to retain the tested bridge for the initial
+prototype as an explicit A6 exception or migrate to the specified `objc2`
+bindings before product integration. Do not treat the one-frame feasibility
+result as a streaming-performance result.

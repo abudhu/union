@@ -118,6 +118,7 @@ display, or asleep/locked host is not success. This is not a streaming test.
 - The destination now verifies the opened local Windows volume, walks non-reparse directories by handle, and creates the new file relative to the verified parent handle. The synthetic worker rejects non-pipe stdout before encoding. No runtime network path or captured-pixel export was added.
 - Parent verified 59 unit and 11 CLI tests, fmt, strict Mac/Windows ARM64 Clippy and ARM64 all-targets check, then linked with LLD and verified both PE checkers and the actual Windows system imports. Exact results: `target/probes/parent-windows-fixture-check-v2.json`. Windows-only file operations are type-checked, not run; this is not yet a Surface export pass.
 - Independent spec and quality re-review passed against the same source fingerprint. Source committed as `fd57f8a`; the executable's hash and ARM64 headers were verified again at handoff.
+- The Surface subsequently reported a [successful synthetic-only export](gate-a.md#surface-synthetic-text-card-export--passed-user-reported-execution), with capture `not_run` and one validated 72,955-byte sample. The [Mac matched the hash and hardware-decoded that sample](gate-a.md#surface-to-mac-one-frame-hardware-decode--passed).
 
 If work-device policy permits testing, copy `union-host-fixture-v2.exe` to an
 approved local folder on the Surface. Run this in PowerShell from that folder;

@@ -357,3 +357,32 @@ The negative remained `{"ok":false,"error":"no coded pictures","software_fallbac
 No Windows interoperability, closed-lid, prescribed-binding or full Phase A6 pass
 is established by these fixes. No desktop capture, global input, clipboard,
 network, installation, staging or commit was performed by this fix workstream.
+
+## Surface text-card hardware decode
+
+The transferred 1080p text card from the Surface's Qualcomm hardware H.264
+encoder matched the reported SHA-256 (`90ea4bf40f486bbf78bd40cae0dd2864a17cb7bcfd14f76fd86cba264f331f0d`).
+Hardware-required headless VideoToolbox decode of that exact bitstream exited 0:
+one submitted, one decoded, hardware-in-use verified, zero errors and balanced
+image ownership. The original fixture was not modified or transcoded. See
+`target/probes/surface-text-card-mac-headless-v1.json` for the receipt.
+
+For the opt-in visual check, run this from the Union checkout on the Mac:
+
+```sh
+target/macos-probe/debug/union-client-macos --probe-decode target/probes/surface-text-card-90ea4bf4.h264 --seconds 20 --json --source WINDOWS_HOST_FIXTURE
+```
+
+Leave the window at its default half-width. Note the smallest readable row on
+the light and dark panels, and whether colored text has objectionable bleeding
+compared with monochrome. Return the visual result and probe JSON; enqueue and
+renderer-output observations alone do not measure text clarity. This window
+displays only the generated fixture and does not capture the Mac desktop.
+
+Amit's run reported one frame decoded and enqueued, renderer status `Rendering`,
+4,025 non-null displayed-buffer polls, and clean teardown with 1/1 retains and
+releases. The operator reported that the smallest text was readable, with slight
+blur acceptable for Phase A. This records legibility of a static fixture; it
+does not measure distinct displayed frames, latency, or colored edge bleed.
+User-supplied JSON and visual note:
+`target/probes/surface-text-card-mac-own-window-v1.json`.
