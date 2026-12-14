@@ -1,0 +1,25 @@
+[package]
+name = "union-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["ring", "zeroize"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
+sha2 = "0.10"
+thiserror = "2"
+time = "0.3"
+x509-parser = { version = "0.18", default-features = false }
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "=3.6.3", default-features = false, features = ["windows-native"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "time"] }

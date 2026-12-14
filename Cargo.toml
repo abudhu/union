@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/union-core"]
+members = ["crates/union-core", "crates/union-net"]
 exclude = ["crates/union-host-windows", "crates/union-client-macos"]
 resolver = "3"
 
