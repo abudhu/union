@@ -12,11 +12,40 @@ The runtime design does not retain Sunshine, RustDesk or RDP and does not add a 
 
 - Rust 1.96.0 with rustfmt/clippy.
 - Mac development: Apple Silicon macOS and the Apple development SDK.
-- Windows development/probing: Windows 11 ARM64, native ARM64 MSVC Rust target and the Windows SDK/C++ build tools; ordinary interactive user session.
+- Windows probe: Windows 11 ARM64 and an ordinary interactive user session. Build tools can stay on the Mac; see the [ARM64 cross-build instructions](docs/validation/windows-cross-build.md).
 - Approval to run screen-sharing software and exchange work data. The application cannot bypass managed-device policy or create a missing active display after the lid closes.
+
+## What has actually run
+
+The parent reran the portable core tests, Mac package tests, PE-parser tests and strict Rust lint/format gates. It also ran the native Mac probe against a locally generated synthetic H.264 fixture: hardware-required decoding and 90/90 frame enqueues succeeded, with balanced image ownership and quiescent decoder shutdown. This is a local capability result, **not** Windows interoperability or a completed remote-desktop session.
+
+The current Mac validation probe uses a small compiler-checked Objective-C SDK boundary called from Rust; migration to the planned Rust framework bindings remains outstanding. The runtime links Apple system frameworks only. FFmpeg was used only to generate development test input, not by the application.
+
+See the [Gate A checkpoint](docs/validation/gate-a.md), [portable core report](docs/validation/phase-a-core.md), [Mac report](docs/validation/phase-a-macos.md) and [Windows report](docs/validation/phase-a-windows.md). The reviewed Windows probe cross-links on the Mac as a PE32+ ARM64 executable. The [first native test](docs/validation/windows-cross-build.md#reviewed-inventory-probe--ready-for-the-first-native-test) inventories encoders without capture. Gate A is **not passed**: nothing has run on Windows yet, and hardware encoding, Windows→Mac interoperability and closed-lid capture remain unverified.
+
+## Run the portable tests
+
+```sh
+CARGO_TARGET_DIR=target/core cargo test --locked -p union-core
+```
+
+The native capability crates are temporarily standalone during Phase A. Unit tests do not capture a desktop or initialize the Mac display probe:
+
+```sh
+CARGO_TARGET_DIR=target/macos-probe cargo test --locked --manifest-path crates/union-client-macos/Cargo.toml
+python3 -m unittest discover -s scripts/tests -p test_verify_pe_arm64.py -v
+```
+
+## Repeat the existing Mac native probe
+
+For the already-built Phase A artifact and the development fixture generated in this checkout:
+
+```sh
+target/macos-probe/debug/union-client-macos --probe-decode target/probes/LOCAL_MAC_SYNTHETIC_640x360_30.h264 --seconds 3 --json --source LOCAL_MAC_SYNTHETIC
+```
+
+This opens only the probe's own test-pattern window for three seconds. Add `--headless` to exercise decoding without opening a window. The fixture and binary are build artifacts, not tracked distribution files; generation commands and hashes are in the Mac report. No production screen content is needed.
 
 ## Validation evidence
 
-Capability reports are stored under `docs/validation/`. They must distinguish portable tests, cross-target type checking, native execution, and real two-device interoperability. Build/probe artifacts remain under `target/`; no work-document screen captures or credentials belong in Git.
-
-Developer constraints and gate behavior are in [AGENTS.md](AGENTS.md). Concrete probe commands will be recorded here after their actual invocation has been verified.
+Reports distinguish portable tests, cross-target type checking, native execution, and real two-device interoperability. Build/probe artifacts remain under `target/`; no work-document screen captures or credentials belong in Git. Developer constraints and gate behavior are in [AGENTS.md](AGENTS.md).
