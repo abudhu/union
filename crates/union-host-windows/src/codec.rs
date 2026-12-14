@@ -169,11 +169,12 @@ pub fn bgra_rows_to_nv12<'a>(
 }
 
 #[derive(Debug)]
-pub struct ParsedH264 {
+pub struct ParsedH264<'a> {
     pub layout: &'static str,
     pub nal_types: Vec<u8>,
     pub sps: Vec<Vec<u8>>,
     pub pps: Vec<Vec<u8>>,
+    pub first_idr: Option<&'a [u8]>,
 }
 
 #[derive(Debug, Default)]
@@ -224,7 +225,10 @@ fn prefix(bytes: &[u8], at: usize) -> Option<usize> {
     }
 }
 
-pub fn parse_h264(bytes: &[u8], length_size: Option<usize>) -> Result<ParsedH264, &'static str> {
+pub fn parse_h264(
+    bytes: &[u8],
+    length_size: Option<usize>,
+) -> Result<ParsedH264<'_>, &'static str> {
     if bytes.is_empty() || bytes.len() > MAX_ENCODED_BYTES {
         return Err("empty or oversized H.264 payload");
     }
@@ -303,6 +307,7 @@ pub fn parse_h264(bytes: &[u8], length_size: Option<usize>) -> Result<ParsedH264
         nal_types: Vec::new(),
         sps: Vec::new(),
         pps: Vec::new(),
+        first_idr: None,
     };
     for nal in nals {
         let kind = nal[0] & 31;
@@ -312,6 +317,9 @@ pub fn parse_h264(bytes: &[u8], length_size: Option<usize>) -> Result<ParsedH264
         }
         if kind == 8 {
             parsed.pps.push(nal.to_vec());
+        }
+        if kind == 5 && parsed.first_idr.is_none() {
+            parsed.first_idr = Some(nal);
         }
     }
     Ok(parsed)
@@ -760,9 +768,8 @@ mod tests {
                 };
                 for (length, succeeds) in [(32_768, true), (32_769, false)] {
                     let kind = if replace_sps { 7 } else { 8 };
-                    let parsed =
-                        parse_h264(&framed_parameter_sets(layout, &[(kind, length)]), layout)
-                            .unwrap();
+                    let framed = framed_parameter_sets(layout, &[(kind, length)]);
+                    let parsed = parse_h264(&framed, layout).unwrap();
                     let before = (config.sps.clone(), config.pps.clone());
                     assert_eq!(
                         config.update_parameter_sets(parsed.sps, parsed.pps).is_ok(),

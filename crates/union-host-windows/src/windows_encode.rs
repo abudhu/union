@@ -1,8 +1,9 @@
-//! One captured frame -> PROBE-ONLY CPU NV12 -> registered hardware async MFT.
-//! No encoded payload or captured pixels are persisted or included in JSON.
+//! One NV12 probe frame -> registered hardware async MFT. Capture output is
+//! always discarded. Only the built-in synthetic card may retain one sample.
 use super::{Activations, evidence, unexpected};
 use crate::codec::{self, BgraLayout, CodecConfig, EncodeState, EncoderShutdownStatus};
 use crate::report::Report;
+use crate::{fixture, fixture_card};
 use std::mem::ManuallyDrop;
 use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
@@ -98,6 +99,51 @@ pub(super) fn encode_captured(
     report.encode_input_source = Some("captured_monitor".into());
     let (nv12, width, height) = readback_nv12(device, context, texture, deadline)?;
     report.converted_frames += 1;
+    encode_nv12(
+        (&nv12, width, height),
+        activations,
+        report,
+        deadline,
+        &mut EncodedOutput::Discard,
+    )
+}
+
+enum EncodedOutput {
+    Discard,
+    Synthetic(Option<Vec<u8>>),
+}
+
+pub(super) fn encode_synthetic(
+    activations: &Activations,
+    report: &mut Report,
+    deadline: Instant,
+) -> Result<Vec<u8>> {
+    report.conversion_path = Some("SYNTHETIC_CPU_BGRA8_TO_NV12_BT709_LIMITED (RAM only)".into());
+    let nv12 = fixture_card::nv12_card().map_err(unexpected)?;
+    report.converted_frames += 1;
+    let mut output = EncodedOutput::Synthetic(None);
+    encode_nv12(
+        (&nv12, fixture::WIDTH, fixture::HEIGHT),
+        activations,
+        report,
+        deadline,
+        &mut output,
+    )?;
+    match output {
+        EncodedOutput::Synthetic(Some(bytes)) => Ok(bytes),
+        _ => Err(unexpected(
+            "no single validated Annex B fixture sample retained",
+        )),
+    }
+}
+
+fn encode_nv12(
+    frame: (&[u8], u32, u32),
+    activations: &Activations,
+    report: &mut Report,
+    deadline: Instant,
+    output: &mut EncodedOutput,
+) -> Result<()> {
     if activations.count == 0 {
         return Err(unexpected(
             "no registered hardware NV12/H264 encoder; no software fallback",
@@ -122,7 +168,7 @@ pub(super) fn encode_captured(
         streaming: false,
         closed: false,
     };
-    let outcome = encode_one(&mut active, &nv12, width, height, report, deadline);
+    let outcome = encode_one(&mut active, frame, report, deadline, output);
     active.close(&mut report.cleanup_errors);
     outcome
 }
@@ -379,7 +425,13 @@ fn process_output(
     id: u32,
     report: &mut Report,
     config: &mut CodecConfig,
+    disposition: &mut EncodedOutput,
 ) -> Result<()> {
+    if matches!(disposition, EncodedOutput::Synthetic(Some(_))) {
+        return Err(unexpected(
+            "synthetic export requires exactly one output sample",
+        ));
+    }
     let info = api("GetOutputStreamInfo", unsafe {
         transform.GetOutputStreamInfo(id)
     })?;
@@ -421,6 +473,10 @@ fn process_output(
         .as_ref()
         .ok_or_else(|| unexpected("HaveOutput returned no sample"))?;
     let expected_length = preflight_output_sample(sample)?;
+    if matches!(disposition, EncodedOutput::Synthetic(_)) {
+        // Check before even making the contiguous output buffer or copying it.
+        fixture::validate_size(expected_length).map_err(unexpected)?;
+    }
     let buffer = api("ConvertToContiguousBuffer(output)", unsafe {
         sample.ConvertToContiguousBuffer()
     })?;
@@ -453,6 +509,9 @@ fn process_output(
         *config = updated;
     }
     let parsed = codec::parse_h264(&bytes, config.length_size).map_err(unexpected)?;
+    if matches!(disposition, EncodedOutput::Synthetic(_)) {
+        fixture::validate_parsed(&parsed).map_err(unexpected)?;
+    }
     config
         .update_parameter_sets(parsed.sps, parsed.pps)
         .map_err(unexpected)?;
@@ -463,16 +522,18 @@ fn process_output(
     // Header-only samples are valid framing, but never sufficient to pass the
     // final proof: DrainComplete also requires VCL and complete SPS/PPS.
     report.validated_h264_samples += 1;
+    if let EncodedOutput::Synthetic(retained) = disposition {
+        *retained = Some(bytes);
+    }
     Ok(())
 }
 
 fn encode_one(
     active: &mut ActiveEncoder,
-    pixels: &[u8],
-    width: u32,
-    height: u32,
+    (pixels, width, height): (&[u8], u32, u32),
     report: &mut Report,
     deadline: Instant,
+    disposition: &mut EncodedOutput,
 ) -> Result<()> {
     let transform = &active.transform;
     let attributes = api("IMFTransform.GetAttributes(runtime)", unsafe {
@@ -610,7 +671,7 @@ fn encode_one(
             if !submitted {
                 return Err(unexpected("HaveOutput before input submission"));
             }
-            process_output(transform, output_id, report, &mut config)?;
+            process_output(transform, output_id, report, &mut config, disposition)?;
             state.have_output().map_err(unexpected)?;
         } else if kind == METransformDrainComplete.0 as u32 {
             state.drain_complete().map_err(unexpected)?;

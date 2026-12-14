@@ -1,19 +1,34 @@
+use crate::fixture::FixturePath;
 use serde::{Deserialize, Serialize};
 
-pub const HELP: &str = "union-host --inventory-only [--json]\nunion-host --probe [--seconds 10] [--monitor-index N] [--json]\n\nNo mode: no capture and exit 2. --probe explicitly consents to capture the\nselected monitor (default: primary). Monitor indices are zero-based in the\nEnumDisplayMonitors order reported by the probe. 1 <= seconds <= 60.\nNo networking, input injection, clipboard, recording or software codec fallback.\nOne-frame hardware H.264 probe; native Windows execution NOT VERIFIED.\n--seconds bounds capture wait; encoder/drain has a further 5-second budget.\nPROBE ONLY: captured BGRA pixels are CPU-read back and converted to NV12 in RAM.\n--inventory-only initializes COM/MF and enumerates hardware H.264/NV12 MFTs,\nwithout activating an encoder or capturing a desktop. --help does no probing.";
+pub const HELP: &str = "union-host --inventory-only [--json]\nunion-host --probe [--seconds 10] [--monitor-index N] [--json]\nunion-host --synthetic-fixture <new-path.h264> --json\n\nNo mode: no capture and exit 2. --probe explicitly consents to capture the\nselected monitor (default: primary). Monitor indices are zero-based in the\nEnumDisplayMonitors order reported by the probe. 1 <= seconds <= 60.\nNo networking, input injection, clipboard, desktop recording or software codec fallback.\nOne-frame hardware H.264 probe; native Windows execution NOT VERIFIED.\n--seconds bounds capture wait; encoder/drain has a further 5-second budget.\nPROBE ONLY: captured BGRA pixels are CPU-read back and converted to NV12 in RAM.\n--inventory-only initializes COM/MF and enumerates hardware H.264/NV12 MFTs,\nwithout activating an encoder or capturing a desktop. --help does no probing.\n--synthetic-fixture encodes only a built-in 1920x1080 SDR text card, never a\ndisplay or input file. Requires a new .h264 file on a fixed local drive and\nexports only a single original Annex B sample with in-band SPS/PPS and IDR.";
+pub const EXPLICIT_MODE: &str =
+    "explicit --probe or --inventory-only or --synthetic-fixture is required";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
     InventoryOnly,
     Probe,
+    SyntheticFixture,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Invocation {
+    InventoryOnly,
+    Probe(CaptureArgs),
+    SyntheticFixture(FixturePath),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CaptureArgs {
+    pub seconds: u64,
+    pub monitor_index: Option<usize>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Args {
-    pub mode: Mode,
-    pub seconds: u64,
-    pub monitor_index: Option<usize>,
+    pub invocation: Invocation,
     pub json: bool,
 }
 
@@ -24,26 +39,42 @@ pub enum ParseResult {
 }
 
 impl Args {
+    pub fn mode(&self) -> Mode {
+        match self.invocation {
+            Invocation::InventoryOnly => Mode::InventoryOnly,
+            Invocation::Probe(_) => Mode::Probe,
+            Invocation::SyntheticFixture(_) => Mode::SyntheticFixture,
+        }
+    }
+
     pub fn parse(arguments: impl IntoIterator<Item = String>) -> Result<ParseResult, String> {
         let values: Vec<String> = arguments.into_iter().collect();
         if values == ["--help"] || values == ["-h"] {
             return Ok(ParseResult::Help);
         }
         let mut iter = values.into_iter();
-        let mut mode = None;
+        let mut invocation = None;
         let mut seconds = None;
         let mut monitor_index = None;
         let mut json = false;
         while let Some(value) = iter.next() {
             match value.as_str() {
-                "--probe" | "--inventory-only" => {
-                    if mode.is_some() {
+                "--probe" | "--inventory-only" | "--synthetic-fixture" => {
+                    if invocation.is_some() {
                         return Err("specify exactly one mode, once".into());
                     }
-                    mode = Some(if value == "--probe" {
-                        Mode::Probe
-                    } else {
-                        Mode::InventoryOnly
+                    invocation = Some(match value.as_str() {
+                        "--probe" => Invocation::Probe(CaptureArgs {
+                            seconds: 10,
+                            monitor_index: None,
+                        }),
+                        "--inventory-only" => Invocation::InventoryOnly,
+                        _ => {
+                            let path = iter
+                                .next()
+                                .ok_or("--synthetic-fixture needs a new path.h264")?;
+                            Invocation::SyntheticFixture(FixturePath::parse(&path)?)
+                        }
                     });
                 }
                 "--seconds" if seconds.is_none() => {
@@ -68,16 +99,21 @@ impl Args {
                 _ => return Err(format!("unknown, duplicate or misplaced argument: {value}")),
             }
         }
-        let mode = mode.ok_or("explicit --probe or --inventory-only is required")?;
-        if mode == Mode::InventoryOnly && (seconds.is_some() || monitor_index.is_some()) {
-            return Err("--seconds and --monitor-index require --probe".into());
+        let mut invocation = invocation.ok_or(EXPLICIT_MODE)?;
+        match &mut invocation {
+            Invocation::Probe(capture) => {
+                capture.seconds = seconds.unwrap_or(10);
+                capture.monitor_index = monitor_index;
+            }
+            _ if seconds.is_some() || monitor_index.is_some() => {
+                return Err("--seconds and --monitor-index require --probe".into());
+            }
+            Invocation::SyntheticFixture(_) if !json => {
+                return Err("--synthetic-fixture requires --json".into());
+            }
+            _ => {}
         }
-        Ok(ParseResult::Run(Self {
-            mode,
-            seconds: seconds.unwrap_or(10),
-            monitor_index,
-            json,
-        }))
+        Ok(ParseResult::Run(Self { invocation, json }))
     }
 }
 
@@ -101,9 +137,10 @@ mod tests {
         assert_eq!(
             parse(&["--probe", "--json"]),
             Ok(ParseResult::Run(Args {
-                mode: Mode::Probe,
-                seconds: 10,
-                monitor_index: None,
+                invocation: Invocation::Probe(CaptureArgs {
+                    seconds: 10,
+                    monitor_index: None
+                }),
                 json: true,
             }))
         );
@@ -114,9 +151,10 @@ mod tests {
         assert_eq!(
             parse(&["--probe", "--monitor-index", "0", "--seconds", "1"]),
             Ok(ParseResult::Run(Args {
-                mode: Mode::Probe,
-                seconds: 1,
-                monitor_index: Some(0),
+                invocation: Invocation::Probe(CaptureArgs {
+                    seconds: 1,
+                    monitor_index: Some(0)
+                }),
                 json: false,
             }))
         );
@@ -141,6 +179,14 @@ mod tests {
             vec!["--inventory-only", "--monitor-index", "0"],
             vec!["--probe", "--seconds", "1", "--seconds", "2"],
             vec!["--probe", "--json", "--json"],
+            vec!["--synthetic-fixture", "new.h264"],
+            vec![
+                "--synthetic-fixture",
+                "new.h264",
+                "--synthetic-fixture",
+                "other.h264",
+                "--json",
+            ],
             vec!["--unknown"],
             vec!["--help", "--probe"],
         ] {
@@ -153,9 +199,7 @@ mod tests {
         assert_eq!(
             parse(&["--inventory-only"]),
             Ok(ParseResult::Run(Args {
-                mode: Mode::InventoryOnly,
-                seconds: 10,
-                monitor_index: None,
+                invocation: Invocation::InventoryOnly,
                 json: false,
             }))
         );

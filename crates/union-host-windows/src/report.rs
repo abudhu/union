@@ -1,4 +1,5 @@
-use crate::cli::{Args, Mode};
+use crate::cli::{Args, Invocation, Mode};
+use crate::fixture;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -74,6 +75,15 @@ pub struct MonitorInfo {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
+pub struct FixtureOutput {
+    #[serde(flatten)]
+    pub stage: Stage,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Report {
     pub schema_version: u32,
     pub mode: Mode,
@@ -114,6 +124,8 @@ pub struct Report {
     pub h264_sps_bytes: Vec<usize>,
     pub h264_pps_bytes: Vec<usize>,
     pub encoder_drained: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthetic_fixture: Option<FixtureOutput>,
     pub elapsed_ms: u64,
     pub stop_reason: Option<String>,
     pub cleanup_errors: Vec<String>,
@@ -137,21 +149,29 @@ pub fn after_capture_close<T, E>(
 
 impl Report {
     pub fn new(args: &Args) -> Self {
+        let synthetic = args.mode() == Mode::SyntheticFixture;
+        let (seconds, monitor_index) = match &args.invocation {
+            Invocation::Probe(capture) => (capture.seconds, capture.monitor_index),
+            Invocation::InventoryOnly => (10, None),
+            Invocation::SyntheticFixture(_) => (0, None),
+        };
         Self {
             schema_version: 1,
-            mode: args.mode,
+            mode: args.mode(),
             os: std::env::consts::OS.into(),
             process_arch: std::env::consts::ARCH.into(),
             native_arch: None,
-            requested_seconds: args.seconds,
-            requested_monitor_index: args.monitor_index,
+            requested_seconds: seconds,
+            requested_monitor_index: monitor_index,
             selected_monitor_index: None,
             architecture: Stage::not_run("native Windows ARM64 check has not run"),
             runtime: Stage::not_run("COM/MF not initialized"),
             inventory: Stage::not_run("no hardware transforms enumerated"),
-            capture: Stage::not_run(
-                "capture requires explicit --probe; inventory does not capture",
-            ),
+            capture: Stage::not_run(if synthetic {
+                "WGC, monitor enumeration and D3D11 capture are not used in synthetic fixture mode"
+            } else {
+                "capture requires explicit --probe; inventory does not capture"
+            }),
             encoding: Stage::not_run("no hardware transform activated; inventory does not encode"),
             shutdown: Stage::not_run("no native resources acquired"),
             hardware_mfts: Vec::new(),
@@ -166,7 +186,7 @@ impl Report {
             encoded_samples: 0,
             selected_encoder_clsid: None,
             encoder_async_runtime: None,
-            encode_input_source: None,
+            encode_input_source: synthetic.then(|| fixture::SOURCE.into()),
             conversion_path: None,
             converted_frames: 0,
             encoder_input_samples: 0,
@@ -179,6 +199,14 @@ impl Report {
             h264_sps_bytes: Vec::new(),
             h264_pps_bytes: Vec::new(),
             encoder_drained: false,
+            synthetic_fixture: synthetic.then(|| FixtureOutput {
+                stage: Stage::not_run(
+                    "no file published; requires verified single-frame encode and native shutdown",
+                ),
+                width: fixture::WIDTH,
+                height: fixture::HEIGHT,
+                bytes: 0,
+            }),
             elapsed_ms: 0,
             stop_reason: None,
             cleanup_errors: Vec::new(),
@@ -203,20 +231,67 @@ impl Report {
         };
     }
 
+    fn clean_runtime(&self) -> bool {
+        self.architecture.ok()
+            && self.runtime.ok()
+            && self.inventory.ok()
+            && self.shutdown.ok()
+            && self.cleanup_errors.is_empty()
+    }
+
+    pub fn synthetic_ready(&self) -> bool {
+        self.mode == Mode::SyntheticFixture
+            && self.clean_runtime()
+            && self.capture.status == Status::NotRun
+            && self.monitors.is_empty()
+            && self.selected_monitor_index.is_none()
+            && self.capture_frames_received == 0
+            && self.capture_frames_copied == 0
+            && self.capture_frames_released == 0
+            && self.copy_gpu_completions == 0
+            && self.last_frame_width.is_none()
+            && self.last_frame_height.is_none()
+            && self.capture_pixel_format.is_none()
+            && self.encoding.ok()
+            && self.selected_encoder_clsid.as_ref().is_some_and(|id| {
+                self.hardware_mfts
+                    .iter()
+                    .any(|entry| entry.clsid.as_ref() == Some(id))
+            })
+            && self.encoder_async_runtime == Some(true)
+            && self.encode_input_source.as_deref() == Some(fixture::SOURCE)
+            && self.converted_frames == 1
+            && self.encoder_input_samples == 1
+            && self.need_input_events >= 1
+            && self.have_output_events == 1
+            && self.encoded_samples == 1
+            && (1..=fixture::MAX_BYTES as u64).contains(&self.encoded_bytes)
+            && self.validated_h264_samples == 1
+            && self.h264_sample_layout.as_deref() == Some("annex_b")
+            && matches!(self.h264_sps_bytes.as_slice(), [bytes] if (5..=4096).contains(bytes))
+            && matches!(self.h264_pps_bytes.as_slice(), [bytes] if (2..=4096).contains(bytes))
+            && fixture::canonical_nal_order(&self.h264_nal_types)
+            && self.encoder_drained
+            && self.synthetic_fixture.as_ref().is_some_and(|output| {
+                output.width == fixture::WIDTH && output.height == fixture::HEIGHT
+            })
+    }
+
     pub fn exit_code(&self) -> u8 {
         if self.architecture.status == Status::Unsupported {
             return 2;
         }
-        if !self.architecture.ok()
-            || !self.runtime.ok()
-            || !self.inventory.ok()
-            || !self.shutdown.ok()
-            || !self.cleanup_errors.is_empty()
-        {
+        if !self.clean_runtime() {
             return 1;
         }
         match self.mode {
             Mode::InventoryOnly => 0,
+            Mode::SyntheticFixture => u8::from(
+                !(self.synthetic_ready()
+                    && self.synthetic_fixture.as_ref().is_some_and(|output| {
+                        output.stage.ok() && output.bytes == self.encoded_bytes
+                    })),
+            ),
             Mode::Probe
                 if self.capture.ok()
                     && self.capture_frames_copied > 0
@@ -254,12 +329,20 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::CaptureArgs;
 
     fn report(mode: Mode) -> Report {
         Report::new(&Args {
-            mode,
-            seconds: 1,
-            monitor_index: None,
+            invocation: match mode {
+                Mode::InventoryOnly => Invocation::InventoryOnly,
+                Mode::Probe => Invocation::Probe(CaptureArgs {
+                    seconds: 1,
+                    monitor_index: None,
+                }),
+                Mode::SyntheticFixture => {
+                    Invocation::SyntheticFixture(fixture::FixturePath::parse("new.h264").unwrap())
+                }
+            },
             json: true,
         })
     }

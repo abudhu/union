@@ -3,7 +3,7 @@
 #[path = "windows_encode.rs"]
 mod encoder;
 
-use crate::cli::{Args, Mode};
+use crate::cli::{CaptureArgs, Invocation};
 use crate::report::{MftInfo, MonitorInfo, Report, Stage, after_capture_close};
 use std::mem::size_of;
 use std::ptr;
@@ -218,7 +218,7 @@ fn inventory(report: &mut Report) -> Result<Activations> {
     Ok(array)
 }
 
-pub fn run(args: &Args, report: &mut Report) {
+pub fn run(invocation: &Invocation, report: &mut Report) -> Option<Vec<u8>> {
     let mut system = SYSTEM_INFO::default();
     unsafe {
         GetNativeSystemInfo(&mut system);
@@ -229,7 +229,7 @@ pub fn run(args: &Args, report: &mut Report) {
         report.architecture = Stage::unsupported(
             "both native Windows ARM64 and an ARM64 process are required; no probing under x64/ARM emulation",
         );
-        return;
+        return None;
     }
     report.architecture =
         Stage::succeeded("GetNativeSystemInfo reports ARM64; executable target_arch=aarch64");
@@ -237,7 +237,7 @@ pub fn run(args: &Args, report: &mut Report) {
         Ok(value) => value,
         Err(error) => {
             report.runtime = Stage::failed(evidence("CoInitializeEx(MTA)", error));
-            return;
+            return None;
         }
     };
     let mf = match MediaFoundation::new() {
@@ -247,12 +247,12 @@ pub fn run(args: &Args, report: &mut Report) {
             drop(com);
             report.shutdown =
                 Stage::succeeded("CoUninitialize balanced COM; MFStartup did not succeed");
-            return;
+            return None;
         }
     };
     report.runtime =
         Stage::succeeded("COM MTA and MFStartup(LITE); no networking subsystem requested");
-    match inventory(report) {
+    let fixture = match inventory(report) {
         Ok(activations) => {
             // Activation-store attributes are diagnostic only. In particular,
             // runtime ASYNC must be queried from the activated IMFTransform;
@@ -261,33 +261,20 @@ pub fn run(args: &Args, report: &mut Report) {
                 "MFTEnumEx hardware VIDEO_ENCODER NV12 -> H264: {} entries; optional activation attributes may be unavailable; enumeration alone is not encoding proof",
                 report.hardware_mfts.len()
             ));
-            if args.mode == Mode::Probe {
-                let deadline = Instant::now() + Duration::from_secs(args.seconds);
-                match capture_owned(args, report, deadline) {
-                    Ok(captured) => {
-                        report.capture = Stage::succeeded(
-                            "one real WGC frame copied to an owned BGRA D3D11 texture; GPU completion observed and frame explicitly closed",
-                        );
-                        if let Some(captured) = captured {
-                            // capture_owned has already dropped the WinRT capture
-                            // resources; only the owned texture and D3D remain.
-                            encode_owned(&captured, &activations, report);
-                        } else {
-                            report.encoding = Stage::not_run(
-                                "capture session/pool close unverified; readback and encoding skipped",
-                            );
-                            report.stop_reason = Some("capture_cleanup_unverified".into());
-                        }
-                    }
-                    Err(error) if error.code() == windows::Win32::Foundation::E_NOTIMPL => {
-                        report.capture = Stage::unsupported(evidence("WGC/D3D11 capture", error))
-                    }
-                    Err(error) => report.capture_failed(evidence("WGC/D3D11 capture", error)),
+            match invocation {
+                Invocation::Probe(capture) => {
+                    run_capture(capture, &activations, report);
+                    None
                 }
+                Invocation::SyntheticFixture(_) => encode_synthetic(&activations, report),
+                Invocation::InventoryOnly => None,
             }
         }
-        Err(error) => report.inventory = Stage::failed(evidence("MFTEnumEx", error)),
-    }
+        Err(error) => {
+            report.inventory = Stage::failed(evidence("MFTEnumEx", error));
+            None
+        }
+    };
     // All activation and transform references have left scope, even when
     // object shutdown could not be verified. Balance MFStartup on this thread.
     let mf_result = mf.close();
@@ -296,6 +283,50 @@ pub fn run(args: &Args, report: &mut Report) {
         report.cleanup_errors.push(evidence("MFShutdown", error));
     }
     report.finish_shutdown();
+    fixture.filter(|_| report.synthetic_ready())
+}
+
+fn run_capture(args: &CaptureArgs, activations: &Activations, report: &mut Report) {
+    let deadline = Instant::now() + Duration::from_secs(args.seconds);
+    match capture_owned(args, report, deadline) {
+        Ok(captured) => {
+            report.capture = Stage::succeeded(
+                "one real WGC frame copied to an owned BGRA D3D11 texture; GPU completion observed and frame explicitly closed",
+            );
+            if let Some(captured) = captured {
+                // capture_owned has already dropped the WinRT capture
+                // resources; only the owned texture and D3D remain.
+                encode_owned(&captured, activations, report);
+            } else {
+                report.encoding = Stage::not_run(
+                    "capture session/pool close unverified; readback and encoding skipped",
+                );
+                report.stop_reason = Some("capture_cleanup_unverified".into());
+            }
+        }
+        Err(error) if error.code() == windows::Win32::Foundation::E_NOTIMPL => {
+            report.capture = Stage::unsupported(evidence("WGC/D3D11 capture", error));
+        }
+        Err(error) => report.capture_failed(evidence("WGC/D3D11 capture", error)),
+    }
+}
+
+fn encode_synthetic(activations: &Activations, report: &mut Report) -> Option<Vec<u8>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    match encoder::encode_synthetic(activations, report, deadline) {
+        Ok(bytes) => {
+            report.encoding = Stage::succeeded(
+                "one generated 1920x1080 SDR text card -> CPU BT.709 limited NV12 -> HARDWARE-enumerated async H.264 MFT; original Annex B SPS/PPS/IDR framing validated and drain completed",
+            );
+            report.stop_reason = Some("synthetic_frame_encoded_and_drained".into());
+            Some(bytes)
+        }
+        Err(error) => {
+            report.encoding = Stage::failed(evidence("synthetic hardware H264 encode", error));
+            report.stop_reason = Some("encoding_error".into());
+            None
+        }
+    }
 }
 
 #[derive(Default)]
@@ -393,7 +424,7 @@ struct OwnedCapture {
 }
 
 fn capture_owned(
-    args: &Args,
+    args: &CaptureArgs,
     report: &mut Report,
     deadline: Instant,
 ) -> Result<Option<OwnedCapture>> {

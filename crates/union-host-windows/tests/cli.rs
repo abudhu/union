@@ -16,11 +16,15 @@ fn invoke(args: &[&str]) -> Output {
 }
 
 fn invoke_with_legacy_env(args: &[&str], stdin: Stdio) -> Output {
+    invoke_with_legacy_env_and_stdout(args, stdin, Stdio::piped())
+}
+
+fn invoke_with_legacy_env_and_stdout(args: &[&str], stdin: Stdio, stdout: Stdio) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_union-host"))
         .args(args)
         .env("UNION_HOST_PROBE_CHILD", "1")
         .stdin(stdin)
-        .stdout(Stdio::piped())
+        .stdout(stdout)
         .stderr(Stdio::piped())
         .spawn()
         .expect("start actual union-host test executable");
@@ -82,6 +86,34 @@ fn worker_accepts_exact_prelude_from_pipe() {
     assert_eq!(report["capture"]["status"], "not_run");
 }
 
+#[cfg(unix)]
+#[test]
+fn synthetic_worker_rejects_non_pipe_stdout_with_valid_handoff() {
+    // Run the real CLI only where even a regression cannot invoke native encoding.
+    let path =
+        std::env::temp_dir().join(format!("union-host-worker-{}.stdout", std::process::id()));
+    let file = std::fs::File::create_new(&path).unwrap();
+    // Unlink only our scratch file; the child still gets an open regular file.
+    std::fs::remove_file(path).unwrap();
+    for (name, stdout) in [
+        ("regular file", Stdio::from(file.try_clone().unwrap())),
+        ("null device", Stdio::null()),
+    ] {
+        let output = invoke_with_legacy_env_and_stdout(
+            &[WORKER_FLAG, "--synthetic-fixture", "new.h264", "--json"],
+            prefilled_pipe(PRELUDE),
+            stdout,
+        );
+        assert_eq!(output.status.code(), Some(2), "{name}: {output:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim_end(),
+            "worker handoff rejected: stdout must be a pipe for a synthetic fixture",
+            "{name}: {output:?}"
+        );
+    }
+    assert_eq!(file.metadata().unwrap().len(), 0, "worker wrote to stdout");
+}
+
 #[test]
 fn internal_flag_needs_first_position_and_explicit_mode() {
     for (args, reason) in [
@@ -132,6 +164,59 @@ fn invalid_duration_fails_before_probing() {
     let output = invoke(&["--probe", "--seconds", "0", "--json"]);
     assert_eq!(output.status.code(), Some(2));
     assert!(output.stdout.is_empty());
+}
+
+#[test]
+fn synthetic_output_syntax_is_separate_from_capture_and_inventory() {
+    let output = invoke(&["--help"]);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("--synthetic-fixture"));
+    for args in [
+        vec!["--probe", "--synthetic-fixture", "new.h264", "--json"],
+        vec![
+            "--inventory-only",
+            "--synthetic-fixture",
+            "new.h264",
+            "--json",
+        ],
+        vec!["--synthetic-fixture", "--json"],
+        vec!["--synthetic-fixture", "", "--json"],
+        vec![
+            "--synthetic-fixture",
+            "new.h264",
+            "--monitor-index",
+            "0",
+            "--json",
+        ],
+        vec![
+            "--synthetic-fixture",
+            "new.h264",
+            "--seconds",
+            "1",
+            "--json",
+        ],
+    ] {
+        let output = invoke(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn synthetic_mode_uses_the_worker_but_cannot_export_on_mac() {
+    let output = invoke(&["--synthetic-fixture", "new test card.h264", "--json"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["mode"], "synthetic_fixture");
+    assert_eq!(report["encode_input_source"], "WINDOWS_SYNTHETIC_TEXT_CARD");
+    assert_eq!(report["architecture"]["status"], "unsupported");
+    assert_eq!(report["capture"]["status"], "not_run");
+    assert_eq!(report["capture_frames_received"], 0);
+    assert_eq!(report["capture_frames_copied"], 0);
+    assert_eq!(report["capture_frames_released"], 0);
+    assert_eq!(report["synthetic_fixture"]["status"], "not_run");
+    assert_eq!(report["synthetic_fixture"]["bytes"], 0);
 }
 
 #[cfg(not(windows))]
