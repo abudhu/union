@@ -12,6 +12,8 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 sha2 = "0.10"
 thiserror = "2"
 time = "0.3"
+tokio = { version = "1", default-features = false, features = ["macros", "sync", "time"] }
+union-core = { path = "../union-core" }
 x509-parser = { version = "0.18", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
@@ -22,4 +24,4 @@ keyring = { version = "=3.6.3", default-features = false, features = ["apple-nat
 keyring = { version = "=3.6.3", default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
-tokio = { version = "1", default-features = false, features = ["macros", "rt", "time"] }
+tokio = { version = "1", default-features = false, features = ["rt", "test-util"] }

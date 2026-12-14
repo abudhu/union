@@ -1,6 +1,7 @@
 use union_core::lease::{Key, MouseButton};
 use union_core::wire::{
-    CAP_INPUT, CAP_VIDEO, Control, Header, Kind, MAX_CONTROL_BODY, WireError, decode_control,
+    CAP_BULK, CAP_INPUT, CAP_VIDEO, ClipboardFormat, Control, DragPhase, Header, Kind,
+    MAX_CLIPBOARD_TEXT_BYTES, MAX_CONTROL_BODY, MAX_OFFER_FILE_BYTES, WireError, decode_control,
     encode_control,
 };
 const SESSION: [u8; 16] = [7; 16];
@@ -114,12 +115,246 @@ fn control_golden_bytes_pin_variant_and_field_order() {
     assert_eq!(encode_control(&message, &mut out).unwrap(), expected);
 }
 
+fn b2_golden() -> [(Control, Vec<u8>); 8] {
+    let instance = [5; 16];
+    let session_body = |tag, tail: &[u8]| [&[tag][..], &SESSION, tail].concat();
+    [
+        (
+            Control::Open {
+                version: 1,
+                instance,
+                capabilities: CAP_VIDEO | CAP_BULK,
+            },
+            [&[9, 1][..], &instance, &[5]].concat(),
+        ),
+        (
+            Control::Welcome {
+                version: 1,
+                instance,
+                session: SESSION,
+                capabilities: CAP_VIDEO,
+            },
+            [&[10, 1][..], &instance, &SESSION, &[1]].concat(),
+        ),
+        (
+            Control::CancelAcquire {
+                session: SESSION,
+                request_id: 129,
+            },
+            session_body(11, &[0x81, 1]),
+        ),
+        (
+            Control::ClipboardOffer {
+                session: SESSION,
+                offer_id: 7,
+                format: ClipboardFormat::Files,
+                bytes: 42,
+            },
+            session_body(12, &[7, 1, 42]),
+        ),
+        (
+            Control::ClipboardAck {
+                session: SESSION,
+                offer_id: 7,
+                accepted: false,
+            },
+            session_body(13, &[7, 0]),
+        ),
+        (
+            Control::TransferAuthorize {
+                session: SESSION,
+                offer_id: 7,
+                ticket_id: 9,
+            },
+            session_body(14, &[7, 9]),
+        ),
+        (
+            Control::DragState {
+                session: SESSION,
+                ticket_id: 9,
+                phase: DragPhase::Ready,
+            },
+            session_body(15, &[9, 1]),
+        ),
+        (
+            Control::GenerationChanged {
+                session: SESSION,
+                generation: 129,
+            },
+            session_body(16, &[0x81, 1]),
+        ),
+    ]
+}
+
+#[test]
+fn b2_control_golden_and_exact_lengths() {
+    let mut out = [0; MAX_CONTROL_BODY];
+    for (message, mut expected) in b2_golden() {
+        assert_eq!(encode_control(&message, &mut out).unwrap(), expected);
+        assert_eq!(decode(&expected), Ok(message));
+        for len in 1..expected.len() {
+            assert!(decode(&expected[..len]).is_err());
+        }
+        expected.push(0);
+        assert_eq!(decode(&expected), Err(WireError::TrailingControlBytes));
+    }
+}
+
+#[test]
+fn b2_control_rejects_bad_shapes_on_send_and_receive() {
+    let id = [1; 16];
+    let mut out = [0; MAX_CONTROL_BODY];
+    let offer = |session, offer_id, format, bytes| Control::ClipboardOffer {
+        session,
+        offer_id,
+        format,
+        bytes,
+    };
+    let invalid = WireError::InvalidControl;
+    for (message, error) in [
+        (
+            Control::Open {
+                version: 2,
+                instance: id,
+                capabilities: 0,
+            },
+            WireError::UnsupportedVersion,
+        ),
+        (
+            Control::Welcome {
+                version: 2,
+                instance: id,
+                session: SESSION,
+                capabilities: 0,
+            },
+            WireError::UnsupportedVersion,
+        ),
+        (
+            Control::Open {
+                version: 1,
+                instance: [0; 16],
+                capabilities: 0,
+            },
+            invalid,
+        ),
+        (
+            Control::Open {
+                version: 1,
+                instance: id,
+                capabilities: 8,
+            },
+            invalid,
+        ),
+        (
+            Control::Welcome {
+                version: 1,
+                instance: id,
+                session: [0; 16],
+                capabilities: 0,
+            },
+            invalid,
+        ),
+        (
+            Control::Welcome {
+                version: 1,
+                instance: id,
+                session: SESSION,
+                capabilities: 8,
+            },
+            invalid,
+        ),
+        (
+            Control::CancelAcquire {
+                session: SESSION,
+                request_id: 0,
+            },
+            invalid,
+        ),
+        (offer([0; 16], 1, ClipboardFormat::Files, 1), invalid),
+        (offer(SESSION, 0, ClipboardFormat::Files, 1), invalid),
+        (offer(SESSION, 1, ClipboardFormat::Utf8, 0), invalid),
+        (
+            offer(
+                SESSION,
+                1,
+                ClipboardFormat::Utf8,
+                MAX_CLIPBOARD_TEXT_BYTES + 1,
+            ),
+            invalid,
+        ),
+        (
+            offer(SESSION, 1, ClipboardFormat::Files, MAX_OFFER_FILE_BYTES + 1),
+            invalid,
+        ),
+        (
+            Control::ClipboardAck {
+                session: SESSION,
+                offer_id: 0,
+                accepted: true,
+            },
+            invalid,
+        ),
+        (
+            Control::TransferAuthorize {
+                session: SESSION,
+                offer_id: 0,
+                ticket_id: 9,
+            },
+            invalid,
+        ),
+        (
+            Control::TransferAuthorize {
+                session: SESSION,
+                offer_id: 7,
+                ticket_id: 0,
+            },
+            invalid,
+        ),
+        (
+            Control::DragState {
+                session: SESSION,
+                ticket_id: 0,
+                phase: DragPhase::Cancelled,
+            },
+            invalid,
+        ),
+        (
+            Control::GenerationChanged {
+                session: SESSION,
+                generation: 0,
+            },
+            invalid,
+        ),
+    ] {
+        assert_eq!(
+            encode_control(&message, &mut out),
+            Err(error),
+            "{message:?}"
+        );
+        let unchecked = postcard::to_slice(&message, &mut out).unwrap();
+        assert_eq!(decode(unchecked), Err(error), "{message:?}");
+    }
+    for (format, bytes) in [
+        (ClipboardFormat::Utf8, MAX_CLIPBOARD_TEXT_BYTES),
+        (ClipboardFormat::Files, MAX_OFFER_FILE_BYTES),
+    ] {
+        let offer = offer(SESSION, u64::MAX, format, bytes);
+        let body = encode_control(&offer, &mut out).unwrap();
+        assert_eq!(decode(body), Ok(offer));
+    }
+    for (entry, field, bad_tag) in [(3, 18, 2), (6, 18, 4)] {
+        let mut bytes = b2_golden()[entry].1.clone();
+        bytes[field] = bad_tag;
+        assert_eq!(decode(&bytes), Err(WireError::MalformedControl));
+    }
+}
+
 #[test]
 fn malformed_extra_and_attacker_length_bodies_are_rejected() {
     assert_eq!(decode(&[]), Err(WireError::EmptyPayload));
     for bytes in [
         &[255][..],
-        &[9][..],
+        &[17][..],
         &[0, 128][..],
         &[0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255][..],
     ] {

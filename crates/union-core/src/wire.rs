@@ -7,7 +7,27 @@ use serde::{Deserialize, Serialize};
 pub const MAX_CONTROL_BODY: usize = 64;
 pub const CAP_VIDEO: u32 = 1;
 pub const CAP_INPUT: u32 = 2;
+/// Independent bulk framing only; does not grant source or destination access.
+pub const CAP_BULK: u32 = 4;
+pub(crate) const SESSION_CAPABILITIES: u32 = CAP_VIDEO | CAP_INPUT | CAP_BULK;
+pub const MAX_CLIPBOARD_TEXT_BYTES: u32 = 32 * 1024;
+pub const MAX_OFFER_FILE_BYTES: u32 = 1024 * 1024 * 1024;
 pub type SessionId = [u8; 16];
+pub type InstanceId = [u8; 16];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClipboardFormat {
+    Utf8,
+    Files,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DragPhase {
+    Offered,
+    Ready,
+    Committed,
+    Cancelled,
+}
 
 /// Variant order and field order are protocol v1. Never silently reorder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +74,48 @@ pub enum Control {
     Pause {
         session: SessionId,
     },
+    Open {
+        version: u16,
+        instance: InstanceId,
+        capabilities: u32,
+    },
+    Welcome {
+        version: u16,
+        instance: InstanceId,
+        session: SessionId,
+        capabilities: u32,
+    },
+    CancelAcquire {
+        session: SessionId,
+        request_id: u64,
+    },
+    /// Metadata only. Valid shape never grants clipboard or filesystem access.
+    ClipboardOffer {
+        session: SessionId,
+        offer_id: u64,
+        format: ClipboardFormat,
+        bytes: u32,
+    },
+    ClipboardAck {
+        session: SessionId,
+        offer_id: u64,
+        accepted: bool,
+    },
+    TransferAuthorize {
+        session: SessionId,
+        offer_id: u64,
+        ticket_id: u64,
+    },
+    DragState {
+        session: SessionId,
+        ticket_id: u64,
+        phase: DragPhase,
+    },
+    /// Host announces an exact successor in a frame of the previous generation.
+    GenerationChanged {
+        session: SessionId,
+        generation: u64,
+    },
 }
 
 impl Control {
@@ -82,6 +144,10 @@ impl Control {
             Self::Acquire {
                 session,
                 request_id,
+            }
+            | Self::CancelAcquire {
+                session,
+                request_id,
             } => session != [0; 16] && request_id != 0,
             Self::AcquireAck {
                 session,
@@ -89,6 +155,51 @@ impl Control {
                 lease_id,
             } => session != [0; 16] && request_id != 0 && lease_id != 0,
             Self::Pause { session } => session != [0; 16],
+            Self::Open {
+                version,
+                instance,
+                capabilities,
+            }
+            | Self::Welcome {
+                version,
+                instance,
+                capabilities,
+                ..
+            } => {
+                if version != PROTOCOL_VERSION {
+                    return Err(WireError::UnsupportedVersion);
+                }
+                instance != [0; 16]
+                    && capabilities & !SESSION_CAPABILITIES == 0
+                    && !matches!(*self, Self::Welcome { session, .. } if session == [0; 16])
+            }
+            Self::ClipboardOffer {
+                session,
+                offer_id,
+                format,
+                bytes,
+            } => {
+                let max = match format {
+                    ClipboardFormat::Utf8 => MAX_CLIPBOARD_TEXT_BYTES,
+                    ClipboardFormat::Files => MAX_OFFER_FILE_BYTES,
+                };
+                session != [0; 16] && offer_id != 0 && (1..=max).contains(&bytes)
+            }
+            Self::ClipboardAck {
+                session, offer_id, ..
+            } => session != [0; 16] && offer_id != 0,
+            Self::TransferAuthorize {
+                session,
+                offer_id,
+                ticket_id,
+            } => session != [0; 16] && offer_id != 0 && ticket_id != 0,
+            Self::DragState {
+                session, ticket_id, ..
+            } => session != [0; 16] && ticket_id != 0,
+            Self::GenerationChanged {
+                session,
+                generation,
+            } => session != [0; 16] && generation != 0,
         };
         if valid {
             Ok(())

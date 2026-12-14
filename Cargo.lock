@@ -909,6 +909,7 @@ dependencies = [
  "thiserror",
  "time",
  "tokio",
+ "union-core",
  "x509-parser",
  "zeroize",
 ]

@@ -32,7 +32,7 @@ pub const UNION_ALPN: &[u8] = b"union/1";
 // B1 explicitly selects one provider. rustls deprecates ring's constructor for its
 // lack of post-quantum algorithms, not for failure to provide TLS 1.3.
 #[allow(deprecated, reason = "B1 explicitly requires the rustls ring provider")]
-fn provider() -> Arc<CryptoProvider> {
+pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(ring::default_provider())
 }
 
@@ -78,9 +78,28 @@ impl PairedListener {
         host: &Identity,
         client: &EnrolledPeer,
     ) -> Result<Self, ListenerBindError> {
+        Self::bind(host, client, |_| {})
+    }
+
+    pub(crate) fn bind_session_loopback(
+        host: &Identity,
+        client: &EnrolledPeer,
+    ) -> Result<Self, ListenerBindError> {
+        Self::bind(host, client, |config| {
+            config.transport_config(session_transport(Role::Host));
+            config.max_incoming(4).migration(false);
+        })
+    }
+
+    fn bind(
+        host: &Identity,
+        client: &EnrolledPeer,
+        configure: impl FnOnce(&mut quinn::ServerConfig),
+    ) -> Result<Self, ListenerBindError> {
         let crypto =
             QuicServerConfig::try_from(server_tls(host, client)?).map_err(TlsConfigError::from)?;
-        let config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        configure(&mut config);
         let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
         let endpoint = Endpoint::server(config, addr)?;
         Ok(Self { endpoint })
@@ -109,6 +128,26 @@ impl PairedListener {
     pub async fn wait_idle(&self) {
         self.endpoint.wait_idle().await;
     }
+}
+
+pub(crate) const STREAM_WINDOW: u32 = 16 * 1024;
+
+pub(crate) fn inbound_uni_limit(role: Role) -> u32 {
+    if role == Role::Host { 1 } else { 2 }
+}
+
+pub(crate) fn session_transport(role: Role) -> Arc<quinn::TransportConfig> {
+    let mut transport = quinn::TransportConfig::default();
+    transport
+        .max_concurrent_bidi_streams(u32::from(role == Role::Host).into())
+        .max_concurrent_uni_streams(inbound_uni_limit(role).into())
+        .stream_receive_window(STREAM_WINDOW.into())
+        .receive_window(65_536u32.into())
+        .send_window(65_536)
+        .max_idle_timeout(Some(VarInt::from_u32(10_000).into()))
+        .datagram_receive_buffer_size(None)
+        .datagram_send_buffer_size(0);
+    Arc::new(transport)
 }
 
 fn client_tls(

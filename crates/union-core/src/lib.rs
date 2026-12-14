@@ -3,6 +3,7 @@
 
 pub mod geometry;
 pub mod lease;
+pub mod session;
 pub mod wire;
 
 pub const PROTOCOL_VERSION: u16 = 1;
