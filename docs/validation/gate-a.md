@@ -112,5 +112,4 @@ No work-PC security, firewall, power or display settings were changed. No work c
 
 **Next gate:** Generate a non-work text-card frame in memory, encode it on the
 Surface and use those exact bytes to test Mac hardware decoding and inspect
-text clarity. The capture probe continues not to save desktop pixels. Do not
-start Phase B until the remaining Gate A checks are evidenced.
+text clarity. The [reviewed synthetic-only build](windows-cross-build.md#synthetic-exporter-v2--ready-for-the-surface-test) cross-links for ARM64 and passed 70 local tests and independent spec/quality re-review; source `fd57f8a`. Native fixture export, Windows-to-Mac decode and text fidelity remain pending. The capture probe does not save desktop pixels. Do not start Phase B until the remaining Gate A checks are evidenced.

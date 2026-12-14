@@ -104,6 +104,36 @@ interval from one that resumed too late. In the closed window, only the usual
 one-frame hardware success qualifies; a delay after reopening, no active
 display, or asleep/locked host is not success. This is not a streaming test.
 
+## Synthetic-only interoperability build — withheld after spec review
+
+- Candidate: `target/windows-arm64-fixture/aarch64-pc-windows-msvc/release/union-host-fixture.exe`, 745,472 bytes, SHA-256 `fa33881c875ad718be1a4852518debce1dc78a03bdb85f99ca64c5d67874b351`.
+- The crate matched the index before and after the link. `git ls-files --stage -- crates/union-host-windows` SHA-256: `f8de64478a0d568ec2ff65c1d1acf11368e0fe967a0e17dac85b708d14374a5b`.
+- Parent verified 56 unit and 10 CLI tests, fmt, strict Mac/Windows ARM64 Clippy and ARM64 check. LLD linked the offline release; both PE validators verified `0xAA64`, and LLVM reported Windows system imports only. Exact results: `target/probes/parent-windows-fixture-check-v1.json`.
+- The separate synthetic mode generates the 1920×1080 text card in memory. It does not open a capture session. The ordinary capture mode has no file export. This candidate is not for handoff: spec review requires file creation through the verified directory handle and rejection of non-pipe worker output before encoding. Rebuild and re-review after those fixes. Native export and Mac acceptance are unverified.
+
+## Synthetic exporter v2 — ready for the Surface test
+
+- Candidate: `target/windows-arm64-fixture-v2/aarch64-pc-windows-msvc/release/union-host-fixture-v2.exe`, 756,224 bytes, SHA-256 `6e7ce3caf3d9e4dbd53d2aeeb77d0b8622e56148559a188409104ad85bcf6810`.
+- The crate matched the index before and after the link. Windows crate index SHA-256: `e42b7fbb614d65c9363fd074c723ead7e5646f6edc217a886c1c6b4b25ba8092`.
+- The destination now verifies the opened local Windows volume, walks non-reparse directories by handle, and creates the new file relative to the verified parent handle. The synthetic worker rejects non-pipe stdout before encoding. No runtime network path or captured-pixel export was added.
+- Parent verified 59 unit and 11 CLI tests, fmt, strict Mac/Windows ARM64 Clippy and ARM64 all-targets check, then linked with LLD and verified both PE checkers and the actual Windows system imports. Exact results: `target/probes/parent-windows-fixture-check-v2.json`. Windows-only file operations are type-checked, not run; this is not yet a Surface export pass.
+- Independent spec and quality re-review passed against the same source fingerprint. Source committed as `fd57f8a`; the executable's hash and ARM64 headers were verified again at handoff.
+
+If work-device policy permits testing, copy `union-host-fixture-v2.exe` to an
+approved local folder on the Surface. Run this in PowerShell from that folder;
+`union-text-card.h264` must not already exist:
+
+```powershell
+if ((Get-FileHash -LiteralPath .\union-host-fixture-v2.exe -Algorithm SHA256 -ErrorAction Stop).Hash -ne '6e7ce3caf3d9e4dbd53d2aeeb77d0b8622e56148559a188409104ad85bcf6810') { throw 'Probe SHA-256 mismatch' }; & .\union-host-fixture-v2.exe --synthetic-fixture union-text-card.h264 --json; $code=$LASTEXITCODE; "exit=$code"; if ($code -eq 0) { "fixture_sha256=$((Get-FileHash -LiteralPath .\union-text-card.h264 -Algorithm SHA256 -ErrorAction Stop).Hash)" }
+```
+
+Expect `exit=0`, capture `not_run`, one validated sample and a successful
+`synthetic_fixture` stage. Return the JSON (omit hardware URLs), exit code
+and fixture hash. If successful, transfer only the generated `.h264` file to
+the Mac through the approved channel so the same bytes can be tested. If the
+binary or destination is rejected, report the error rather than changing
+protections. No desktop capture, permission change or lid test is needed.
+
 ## Rebuild from reviewed source
 
 Run from the root of the reviewed checkout. Only install/download prerequisites if absent and authorized. The Microsoft SDK/CRT terms apply to the `xwin` download; `--accept-license` below is for an already-approved setup, not an unattended default.
