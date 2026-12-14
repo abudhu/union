@@ -6,9 +6,9 @@ The Surface captured and hardware-encoded one frame with the lid open and one
 with it closed. The Mac hardware-decoded and presented the hash-matched,
 Surface-encoded 1080p synthetic text card. The smallest text was readable with
 slight blur, which Amit accepted for this feasibility phase. This is not a
-pass for sustained streaming, product readiness, or full A6 implementation as
-specified: the Mac probe uses a provisional Objective-C SDK bridge rather than
-the planned `objc2` bindings. Phase B has not started.
+pass for sustained streaming or product readiness. The first connected
+prototype will retain the tested Objective-C SDK bridge under the approved A6
+bindings exception. Phase B1 is authorized for local loopback validation only.
 
 ## Parent verification completed
 
@@ -158,13 +158,13 @@ for overall legibility on this card, not color accuracy. Receipt:
 
 - The Windows hardware H.264 path is proved for one frame each open- and closed-lid with PROBE-ONLY CPU BGRA-to-NV12 staging. Sustained hardware encode, a GPU-resident path and streaming performance remain unverified.
 - The pinned Rust 1.96.0 Windows target now links on the Mac using Homebrew LLD and an ARM64 SDK/CRT sysroot provisioned by Homebrew xwin. The pre-fix smoke artifact and bounds-fixed candidate are kept separate. Neither has been supplied to or run on the Surface.
-- The Mac probe currently uses a provisional, SDK-compiled Objective-C boundary instead of the planned objc2 bindings. Its JSON declares that difference. This local validation prototype is not a claim that the full Rust-binding implementation is complete.
-- Portable A1–A4 passed independent specification and quality review and were committed as `cea15d4`. The bounded Mac prototype and ARM64 PE validator passed specification review, parent re-verification, and independent quality re-review and were committed as `c524435`; this is not full A6 acceptance. Windows source was first committed as `94c6fe3`; the reviewed Qualcomm repair was committed as `d303325` and run on the Surface.
+- The `objc2` migration is deferred, not completed. The Mac probe's JSON continues to identify the SDK-compiled Objective-C bridge. Revisit migration before release or expanding the bridge beyond video decode and presentation.
+- Portable A1–A4 passed independent specification and quality review and were committed as `cea15d4`. The Mac probe and ARM64 PE validator passed specification review, parent re-verification, and independent quality re-review and were committed as `c524435`. Windows source was first committed as `94c6fe3`; the reviewed Qualcomm repair was committed as `d303325` and run on the Surface.
 - Basic small-text legibility passed on the static fixture. The source of the slight blur was not isolated. A separate chroma-bleed assessment, sustained closed-lid operation, and real-time two-device interaction remain unverified.
 
 No work-PC security, firewall, power or display settings were changed. Only the generated text card was transferred; no work clipboard, input injection or desktop screenshot was used.
 
-**Next checkpoint:** Decide whether to retain the tested bridge for the initial
-prototype as an explicit A6 exception or migrate to the specified `objc2`
-bindings before product integration. Do not treat the one-frame feasibility
-result as a streaming-performance result.
+**Phase B1 passed:** [mutual TLS pairing and application data exchange were
+verified over loopback](phase-b1-pairing.md). The approved bridge is unchanged.
+Phase B2 session ownership and stream separation have not started. No Surface
+listener, live capture session, or deployment was exercised in B1.
