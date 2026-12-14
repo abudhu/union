@@ -432,6 +432,8 @@ git commit -m "feat: pair exactly two mutually authenticated peers"
 
 #### B2. Define session ownership and independent streams
 
+**Verified:** [B2 loopback session transport](../../docs/validation/phase-b2-session.md) passed in `7fc56d9`. This verifies synthetic loopback traffic and teardown, not native media or Surface execution. B3 has not started.
+
 **Files:** `crates/union-net/src/session.rs`, `crates/union-net/src/streams.rs`, `crates/union-net/tests/session.rs`, `crates/union-net/tests/backpressure.rs`, `docs/protocol-v1.md`.
 
 Add a closed postcard `Control` enum for Hello/capabilities, acquire/ack/release, lease heartbeat, input, clipboard offers/acks, transfer authorization, drag state and pause. Never deserialize into an unrestricted map. Every offer/reference is bounded and session-scoped. The host is the authority for lease/session IDs; display generations change on geometry or encoder reconfiguration.

@@ -2,9 +2,9 @@
 
 A lean native remote-desktop project for a **Windows 11 ARM64** work PC and an **Apple Silicon Mac**: a half-screen bordered/borderless Windows view, one keyboard/mouse, and native text/file clipboard and drag-copy integration.
 
-## Status: loopback pairing verified, not a finished desktop app
+## Status: loopback sessions verified, not a finished desktop app
 
-[Phase A native feasibility](docs/validation/gate-a.md) and [Phase B1 loopback pairing](docs/validation/phase-b1-pairing.md) have passed. The project does not yet provide a connected remote-desktop session. See the [implementation plan](.hermes/plans/2026-12-14_102846-lean-native-remote-desktop.md) for what remains.
+[Phase A native feasibility](docs/validation/gate-a.md), [B1 loopback pairing](docs/validation/phase-b1-pairing.md), and [B2 loopback session transport](docs/validation/phase-b2-session.md) have passed. The project does not yet provide a connected remote-desktop session. See the [implementation plan](.hermes/plans/2026-12-14_102846-lean-native-remote-desktop.md) for what remains.
 
 The runtime design does not retain Sunshine, RustDesk or RDP and does not add a browser, cloud, streaming framework, privileged service or virtual display driver. Native hardware encoding/decoding and closed-lid display availability must be proved on the real devices before product integration.
 
@@ -21,13 +21,13 @@ The parent reran the portable core tests, Mac package tests, PE-parser tests and
 
 The first connected prototype will retain the Mac probe's tested, compiler-checked Objective-C SDK bridge for video decoding and presentation. The `objc2` migration is deferred. The video path uses Apple system frameworks only; FFmpeg was used only to generate development test input.
 
-See the [Gate A checkpoint](docs/validation/gate-a.md), [portable core report](docs/validation/phase-a-core.md), [Mac report](docs/validation/phase-a-macos.md) and [Windows report](docs/validation/phase-a-windows.md). **Single-frame native feasibility passed:** the Surface captured and hardware-encoded a frame both open- and closed-lid; the Mac hardware-decoded and displayed a separate Surface-encoded text card, with slight blur on the smallest readable text judged acceptable for this phase. This does not establish sustained streaming performance or complete the planned Mac bindings migration. Phase B1 is limited to loopback pairing; no connected desktop session has shipped.
+See the [Gate A checkpoint](docs/validation/gate-a.md), [portable core report](docs/validation/phase-a-core.md), [Mac report](docs/validation/phase-a-macos.md) and [Windows report](docs/validation/phase-a-windows.md). **Single-frame native feasibility passed:** the Surface captured and hardware-encoded a frame both open- and closed-lid; the Mac hardware-decoded and displayed a separate Surface-encoded text card, with slight blur on the smallest readable text judged acceptable for this phase. This does not establish sustained streaming performance or complete the planned Mac bindings migration. B2 verified authenticated session ownership, control progress under bulk backpressure, and teardown using synthetic loopback traffic, not a native desktop stream.
 
 ## Run the core and loopback tests
 
 ```sh
 CARGO_TARGET_DIR=target/core cargo test --locked -p union-core
-CARGO_TARGET_DIR=target/phase-b1-parent cargo +1.96.0 test --offline --locked --workspace
+CARGO_TARGET_DIR=target/phase-b2-net-parent cargo +1.96.0 test --offline --locked --workspace
 ```
 
 The native capability crates are temporarily standalone during Phase A. Unit tests do not capture a desktop or initialize the Mac display probe:
