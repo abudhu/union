@@ -30,7 +30,7 @@ The Mac successfully cross-linked a release build from a frozen snapshot of the 
 - Candidate: `target/windows-arm64-v2/aarch64-pc-windows-msvc/release/union-host.exe`, 675,328 bytes, SHA-256 `03387ab63476e140d71bcf77f1e193e1eba5316d0e9995ce322f22968a49eacd`.
 - The crate matched the index before and after the link. `git ls-files --stage -- crates/union-host-windows` SHA-256: `739ca0a1db5a4e78e9dd49e8dbb2e9ebe3a4e2ecf23171d7310a418a0ede3e27`.
 - Parent saw 43 unit and 8 CLI tests pass. Fmt, Mac/ARM64 Clippy, ARM64 check and locked offline release build exited 0. The Python verifier and LLVM each identified the actual PE as ARM64 (`0xAA64`); LLVM showed only Windows system DLL/API-set imports. Full results: `target/probes/parent-windows-quality-repair-cross-check-v2.json`.
-- Independent quality re-review passed against that source fingerprint. The source was committed as `94c6fe3`; the executable was re-hashed and checked as PE32+ ARM64 before commit. The executable is unsigned and has not run on Windows.
+- Independent quality re-review passed against that source fingerprint. The source was committed as `94c6fe3`; the executable was re-hashed and checked as PE32+ ARM64 before commit. The executable is unsigned. The [Surface inventory](gate-a.md#surface-inventory--passed-user-reported-execution) has since passed without desktop capture.
 
 If work-device policy permits testing, copy only this executable through an
 approved channel. In ordinary PowerShell, from the destination directory:
@@ -45,6 +45,64 @@ architecture, runtime, inventory and shutdown stages, encoder names/count and
 exit code; omit hardware URLs/device identifiers. If policy blocks execution,
 stop at that result; do not override the block. The `--probe` capture test is a
 separate step after inventory.
+
+## Next test: one frame with the lid open
+
+If policy permits capture, leave the lid open and show only non-sensitive test
+content on the primary display. Run the same reviewed executable in ordinary
+PowerShell from its containing folder:
+
+```powershell
+& .\union-host.exe --probe --seconds 10 --json; "exit=$LASTEXITCODE"
+```
+
+`--seconds 10` bounds the capture wait, not the whole process. This reads one
+frame into memory for the hardware-encoder test and does not save or transmit
+pixels or video. Success requires `exit=0`, successful capture and encoding,
+nonzero `validated_h264_samples`, completed drain and no `cleanup_errors`.
+Return the exit code and `capture`, `encoding`, `validated_h264_samples`,
+`stop_reason` and `cleanup_errors`; omit hardware URLs/device identifiers.
+
+## Reviewed Qualcomm build — repeat the open-lid test
+
+- Candidate: `target/windows-arm64-qcom/aarch64-pc-windows-msvc/release/union-host-qcom.exe`, 675,328 bytes, SHA-256 `65c604223f2478a95591e0e95862367e9bb9ea9c276718039ccf3986379b9a19`.
+- Linked with pinned Rust 1.96.0 and LLD; both PE checkers confirmed ARM64 (`0xAA64`), and LLVM showed only Windows system imports. The source diff matched before and after the link. Evidence: `target/probes/qcom-need-input-cross-check-v1.json`.
+- This build addresses the [Surface's missing input stream ID](gate-a.md#surface-open-lid-probe--capture-passed-input-submission-blocked). Independent spec and quality review passed, and the source is committed as `d303325`. The artifact was verified again after review. The [open-lid re-test](gate-a.md#surface-open-lid-qualcomm-re-test--passed-user-reported-execution) has since passed on the Surface.
+
+If work-device policy permits testing, copy `union-host-qcom.exe` through an
+approved channel alongside (not over) the old binary. With the lid open and
+only non-sensitive content on the primary display, run from that folder:
+
+```powershell
+if ((Get-FileHash -LiteralPath .\union-host-qcom.exe -Algorithm SHA256).Hash -ne '65c604223f2478a95591e0e95862367e9bb9ea9c276718039ccf3986379b9a19') { throw 'Probe SHA-256 mismatch' }; & .\union-host-qcom.exe --probe --seconds 10 --json; "exit=$LASTEXITCODE"
+```
+
+The probe should accept one input, validate real H.264 VCL output with SPS/PPS,
+finish draining and exit 0 without cleanup errors. Report the JSON and exit
+code, omitting hardware URLs/device identifiers.
+
+## Closed-lid one-frame test (passed on the Surface)
+
+Recorded result: `exit=0 start_s=12.0046435 end_s=12.9019482`, with one validated
+H.264 sample and no cleanup errors. See [Gate A](gate-a.md) for scope and
+evidence. The procedure below is retained for reproducing this result.
+
+Use the same `union-host-qcom.exe`. Connect AC power and keep the existing power
+and display configuration; do not install drivers or change policy. If capture
+is approved, show only non-sensitive content on any potentially active display.
+Run the command below and, when prompted, shut the lid immediately. **Keep the
+lid shut for at least 45 seconds** before reopening to collect the output.
+
+```powershell
+$t=[DateTimeOffset]::UtcNow; 'Close the lid now; keep it closed for 45 seconds.'; Start-Sleep -Seconds 12; $s=[DateTimeOffset]::UtcNow; if (($s-$t).TotalSeconds -gt 16) { 'INCONCLUSIVE: delayed start; probe not run' } else { & .\union-host-qcom.exe --probe --seconds 10 --json; $c=$LASTEXITCODE; $e=([DateTimeOffset]::UtcNow-$t).TotalSeconds; "exit=$c start_s=$(($s-$t).TotalSeconds) end_s=$e"; if ($e -ge 45) { 'INCONCLUSIVE: completed outside the closed-lid window' } }
+```
+
+Return the timing/exit line and `capture`, `encoding`, `validated_h264_samples`
+and `stop_reason`, or the `INCONCLUSIVE` line. The delay and UTC wall clock
+checks distinguish a probe that completed during the reported lid-closed
+interval from one that resumed too late. In the closed window, only the usual
+one-frame hardware success qualifies; a delay after reopening, no active
+display, or asleep/locked host is not success. This is not a streaming test.
 
 ## Rebuild from reviewed source
 

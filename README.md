@@ -21,7 +21,7 @@ The parent reran the portable core tests, Mac package tests, PE-parser tests and
 
 The current Mac validation probe uses a small compiler-checked Objective-C SDK boundary called from Rust; migration to the planned Rust framework bindings remains outstanding. The runtime links Apple system frameworks only. FFmpeg was used only to generate development test input, not by the application.
 
-See the [Gate A checkpoint](docs/validation/gate-a.md), [portable core report](docs/validation/phase-a-core.md), [Mac report](docs/validation/phase-a-macos.md) and [Windows report](docs/validation/phase-a-windows.md). The reviewed Windows probe cross-links on the Mac as a PE32+ ARM64 executable. The [first native test](docs/validation/windows-cross-build.md#reviewed-inventory-probe--ready-for-the-first-native-test) inventories encoders without capture. Gate A is **not passed**: nothing has run on Windows yet, and hardware encoding, Windows→Mac interoperability and closed-lid capture remain unverified.
+See the [Gate A checkpoint](docs/validation/gate-a.md), [portable core report](docs/validation/phase-a-core.md), [Mac report](docs/validation/phase-a-macos.md) and [Windows report](docs/validation/phase-a-windows.md). The Surface captured and hardware-encoded one frame each with the lid open and closed. Gate A is **not passed**: Windows→Mac interoperability and text fidelity remain unverified, and a one-frame pass is not sustained streaming proof.
 
 ## Run the portable tests
 
