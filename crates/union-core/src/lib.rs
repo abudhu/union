@@ -1,0 +1,16 @@
+//! Portable protocol and safety decisions. No operating-system or network I/O.
+#![forbid(unsafe_code)]
+
+pub mod geometry;
+pub mod lease;
+pub mod wire;
+
+pub const PROTOCOL_VERSION: u16 = 1;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn protocol_version_is_one() {
+        assert_eq!(super::PROTOCOL_VERSION, 1);
+    }
+}
