@@ -3,6 +3,7 @@
 
 pub mod cadence;
 pub mod clipboard;
+pub mod codec_bench;
 pub mod focus;
 pub mod geometry;
 pub mod lease;

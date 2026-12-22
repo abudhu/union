@@ -1,0 +1,415 @@
+//! One offline case, one hardware activation, one outstanding picture. No
+//! capture source: both the BGRA upload and compressed bytes belong to us.
+use super::super::{gpu::exact, raw_header, stream_ids, video_type};
+use super::{
+    Activations, ActiveEncoder, Deadline, EncoderEvidence, Event, Flow, GpuInput,
+    MAX_EVENTS_PER_PHASE, PHASE_BUDGET, Pump, Stamp, VideoType, api, codec, copy_output_sample,
+    input_info, output_event, preflight_output_sample, prepare_transform, set_camera_record,
+    unexpected, unsupported, verify_camera_record, wait,
+};
+use std::time::Instant;
+use union_core::codec_bench::{
+    Codec, Encoded, FPS, FRAMES, Frame, HEIGHT, MAX_CASE, MAX_FRAME, MAX_HEADER, WIDTH, render,
+};
+use union_core::session::ViewRate;
+use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Media::MediaFoundation::*;
+use windows::core::{Error, GUID, Interface, Result};
+
+const VIDEO: VideoType = VideoType {
+    width: WIDTH as u32,
+    height: HEIGHT as u32,
+    rate: ViewRate::Hz60,
+};
+const _: () = assert!(VIDEO.rate as usize == FPS && codec::MAX_CONFIG_BYTES == MAX_HEADER);
+
+pub(in crate::windows_probe) fn run(
+    activations: &Activations<'_>,
+    codec: Codec,
+    output: GUID,
+    bitrate: u32,
+) -> std::result::Result<Encoded, String> {
+    let mut evidence = EncoderEvidence::default();
+    let mut active = ActiveEncoder::activate(activations, &mut evidence.clsid)
+        .map_err(|error| format!("activate hardware MFT: {error}"))?;
+    let format = Format {
+        input: if codec == Codec::Main10 {
+            MFVideoFormat_P010
+        } else {
+            MFVideoFormat_NV12
+        },
+        output,
+        profile: match codec {
+            Codec::H264 => eAVEncH264VProfile_Base.0,
+            Codec::Hevc => eAVEncH265VProfile_Main_420_8.0,
+            Codec::Main10 => eAVEncH265VProfile_Main_420_10.0,
+        } as u32,
+        bitrate,
+    };
+    // Drop the event reader and every sample before flushing and detaching.
+    let result = encode(&mut active, format, &mut evidence)
+        .map_err(|error| format!("hardware MFT {:?}: {error}", active.clsid));
+    active.close(&mut evidence.cleanup_errors);
+    if evidence.cleanup_errors.is_empty() {
+        result
+    } else {
+        let detail = evidence.cleanup_errors.join("; ");
+        Err(match result {
+            Ok(_) => format!("encoder cleanup: {detail}"),
+            Err(error) => format!("{error}; encoder cleanup: {detail}"),
+        })
+    }
+}
+
+struct Format {
+    input: GUID,
+    output: GUID,
+    profile: u32,
+    bitrate: u32,
+}
+
+impl Format {
+    fn stride(&self) -> u32 {
+        VIDEO.width
+            * if self.input == MFVideoFormat_P010 {
+                2
+            } else {
+                1
+            }
+    }
+
+    fn length(&self) -> u32 {
+        self.stride() * VIDEO.height * 3 / 2
+    }
+
+    fn negotiate(&self, active: &mut ActiveEncoder, input: u32, output: u32) -> Result<()> {
+        let transform = &active.transform;
+        let source = video_type(&self.input, VIDEO.width, VIDEO.height, VIDEO.rate)?;
+        let encoded = video_type(&self.output, VIDEO.width, VIDEO.height, VIDEO.rate)?;
+        unsafe {
+            source.SetUINT32(&MF_MT_DEFAULT_STRIDE, self.stride())?;
+            source.SetUINT32(&MF_MT_SAMPLE_SIZE, self.length())?;
+            source.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1)?;
+            source.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
+            encoded.SetUINT32(&MF_MT_AVG_BITRATE, self.bitrate)?;
+            encoded.SetUINT32(&MF_MT_MPEG2_PROFILE, self.profile)?;
+        }
+        // Commit, not TEST_ONLY. The projected calls would accept S_FALSE.
+        let table = transform.vtable();
+        let raw = transform.as_raw();
+        exact("SetOutputType", unsafe {
+            (table.SetOutputType)(raw, output, encoded.as_raw(), 0)
+        })?;
+        exact("SetInputType", unsafe {
+            (table.SetInputType)(raw, input, source.as_raw(), 0)
+        })?;
+        let current = api("GetInputCurrentType", unsafe {
+            transform.GetInputCurrentType(input)
+        })?;
+        VIDEO.check(&current, &self.input)?;
+        // As in the live GPU path, linear stride and size are not the pitch
+        // of a DXGI surface. Validate each allocator texture in GpuInput.
+        active
+            .gpu
+            .as_mut()
+            .expect("attached GPU")
+            .initialize(&current)
+    }
+
+    fn verify_output(&self, transform: &IMFTransform, id: u32) -> Result<IMFMediaType> {
+        let current = api("GetOutputCurrentType", unsafe {
+            transform.GetOutputCurrentType(id)
+        })?;
+        VIDEO.check(&current, &self.output)?;
+        let profile = api("read MF_MT_MPEG2_PROFILE", unsafe {
+            current.GetUINT32(&MF_MT_MPEG2_PROFILE)
+        })?;
+        let bitrate = api("read MF_MT_AVG_BITRATE", unsafe {
+            current.GetUINT32(&MF_MT_AVG_BITRATE)
+        })?;
+        if (profile, bitrate) != (self.profile, self.bitrate) {
+            return Err(unsupported(&format!(
+                "MFT changed requested profile/bitrate to {profile}/{bitrate}"
+            )));
+        }
+        Ok(current)
+    }
+}
+
+struct Pipeline {
+    context: ID3D11DeviceContext,
+    texture: ID3D11Texture2D,
+    events: IMFMediaEventGenerator,
+    input: u32,
+    output: u32,
+    format: Format,
+    flow: Flow,
+}
+
+impl Pipeline {
+    fn new(active: &mut ActiveEncoder, format: Format) -> Result<Self> {
+        let mut device = None;
+        let mut context = None;
+        api("D3D11CreateDevice(HARDWARE)", unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        })?;
+        let device = device.ok_or_else(|| unexpected("missing D3D11 device"))?;
+        let context = context.ok_or_else(|| unexpected("missing immediate context"))?;
+        let mut texture = None;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: VIDEO.width,
+            Height: VIDEO.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        api("CreateTexture2D(BGRA8)", unsafe {
+            device.CreateTexture2D(&desc, None, Some(&mut texture))
+        })?;
+        let texture = texture.ok_or_else(|| unexpected("missing BGRA upload texture"))?;
+        let dxgi = if format.input == MFVideoFormat_P010 {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        };
+        active.gpu = Some(GpuInput::attach(
+            &active.transform,
+            &device,
+            VIDEO.width,
+            VIDEO.height,
+            VIDEO.rate,
+            dxgi,
+        )?);
+        let (events, input, output) = stream_ids(&active.transform)?;
+        Ok(Self {
+            context,
+            texture,
+            events,
+            input,
+            output,
+            format,
+            flow: Flow::default(),
+        })
+    }
+
+    fn pump<'a>(&'a mut self, active: &'a ActiveEncoder) -> Pump<'a> {
+        Pump {
+            active,
+            events: Some(&self.events),
+            input: self.input,
+            flow: &mut self.flow,
+            benchmark: true,
+        }
+    }
+
+    fn frame(
+        &mut self,
+        active: &mut ActiveEncoder,
+        evidence: &mut EncoderEvidence,
+        index: usize,
+        bgra: &[u8],
+        remaining: usize,
+    ) -> Result<(Frame, IMFMediaType)> {
+        // Round absolute times, not the period: no cumulative 60 Hz drift.
+        let us = |i: usize| (i * 1_000_000 / FPS) as u64;
+        let stamp = Stamp {
+            capture_us: us(index),
+            duration_us: (us(index + 1) - us(index)) as u32,
+        };
+        let timing = stamp.native().map_err(unexpected)?;
+        let length = self.format.length();
+        let start = Instant::now();
+        let deadline = phase(start);
+        // SAFETY: render initialized all WIDTH * HEIGHT packed BGRA pixels;
+        // UpdateSubresource snapshots them before returning. The protected
+        // immediate context orders this upload and the subsequent GPU blit.
+        unsafe {
+            self.context.UpdateSubresource(
+                &self.texture,
+                0,
+                None,
+                bgra.as_ptr().cast(),
+                VIDEO.width * 4,
+                0,
+            );
+        }
+        input_info(&active.transform, self.input, length as usize)?;
+        let sample =
+            active
+                .gpu
+                .as_mut()
+                .expect("attached GPU")
+                .sample(&self.texture, length, timing)?;
+        let prepared = Instant::now();
+        let mut budget = MAX_EVENTS_PER_PHASE;
+        let output_id = self.output;
+        let mut pump = self.pump(active);
+        // Include all waiting for credit, even if the driver didn't request
+        // the next picture while producing the preceding compressed sample.
+        loop {
+            match api(
+                "waiting for NeedInput",
+                pump.poll(deadline, &mut budget, evidence),
+            )? {
+                Some(_) => (),
+                None if pump.flow.has_credit() => break,
+                None => api("waiting for NeedInput", wait(deadline))?,
+            }
+        }
+        pump.flow.submit(stamp).map_err(unsupported)?;
+        let transform = &active.transform;
+        exact("ProcessInput(DXGI)", unsafe {
+            (transform.vtable().ProcessInput)(transform.as_raw(), pump.input, sample.as_raw(), 0)
+        })?;
+        drop(sample);
+        loop {
+            match api(
+                "waiting for HaveOutput",
+                pump.poll(deadline, &mut budget, evidence),
+            )? {
+                Some(Event::HaveOutput) => break,
+                Some(_) => (),
+                None => api("waiting for HaveOutput", wait(deadline))?,
+            }
+        }
+        let output = output_event(transform, output_id, MAX_FRAME, true)?;
+        let ready = Instant::now();
+        api(
+            "ProcessOutput completion",
+            deadline.remaining(ready).map_err(unexpected),
+        )?;
+        let sample = output.sample()?;
+        let pts = api("output GetSampleTime", unsafe { sample.GetSampleTime() })?;
+        let duration = api("output GetSampleDuration", unsafe {
+            sample.GetSampleDuration()
+        })?;
+        pump.flow.check_output((pts, duration)).map_err(|error| {
+            unsupported(&format!(
+                "{error}: expected {timing:?}, got ({pts}, {duration})"
+            ))
+        })?;
+        match unsafe { sample.GetUINT64(&MFSampleExtension_DecodeTimestamp) } {
+            Ok(dts) if dts == pts as u64 => (),
+            Ok(_) => return Err(unsupported("output DTS differs from submitted PTS")),
+            Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => (),
+            Err(error) => return api("read output DTS", Err(error)),
+        }
+        let len = preflight_output_sample(sample, |bytes| {
+            if bytes > MAX_FRAME || bytes > remaining {
+                return Err(unsupported("compressed frame or case byte limit exceeded"));
+            }
+            Ok(())
+        })?;
+        let data = copy_output_sample(sample, len, &mut evidence.cleanup_errors)?;
+        pump.flow.complete_output();
+        let current = self.format.verify_output(transform, output_id)?;
+        let frame = Frame {
+            prepare_us: prepared.duration_since(start).as_micros() as u64,
+            encode_us: ready.duration_since(prepared).as_micros() as u64,
+            data,
+        };
+        Ok((frame, current))
+    }
+}
+
+fn phase(now: Instant) -> Deadline {
+    Deadline::new(now, now + PHASE_BUDGET, PHASE_BUDGET)
+}
+
+fn encode(
+    active: &mut ActiveEncoder,
+    format: Format,
+    evidence: &mut EncoderEvidence,
+) -> Result<Encoded> {
+    prepare_transform(&active.transform, &mut evidence.async_runtime)?;
+    let attributes = unsafe { active.transform.GetAttributes()? };
+    api("set MF_LOW_LATENCY", unsafe {
+        attributes.SetUINT32(&MF_LOW_LATENCY, 1)
+    })?;
+    let mut pipeline = Pipeline::new(active, format)?;
+    let mut header = None;
+    let clsid = active.clsid.to_u128();
+    // Mirror the live H.264 baseline's verified Qualcomm scenario only.
+    codec::start_stream_encoder(
+        active,
+        pipeline.format.output == MFVideoFormat_H264,
+        clsid,
+        |active| set_camera_record(&active.transform),
+        |active| {
+            pipeline
+                .format
+                .negotiate(active, pipeline.input, pipeline.output)?;
+            let output = pipeline
+                .format
+                .verify_output(&active.transform, pipeline.output)?;
+            header = raw_header(&output)?;
+            if api("read MF_LOW_LATENCY", unsafe {
+                attributes.GetUINT32(&MF_LOW_LATENCY)
+            })? != 1
+            {
+                return Err(unsupported("MFT did not retain MF_LOW_LATENCY"));
+            }
+            Ok(())
+        },
+        |_, camera| verify_camera_record(camera, &mut evidence.cleanup_errors),
+        |active, _| active.start(),
+    )?;
+    let mut bgra = vec![0; WIDTH * HEIGHT * 4];
+    let mut frames = Vec::with_capacity(FRAMES);
+    let mut remaining = MAX_CASE - header.as_ref().map_or(0, Vec::len);
+    for index in 0..FRAMES {
+        render(index, &mut bgra);
+        let (frame, current) = pipeline
+            .frame(active, evidence, index, &bgra, remaining)
+            .map_err(|error| Error::new(error.code(), format!("frame {index}: {error}")))?;
+        remaining -= frame.data.len();
+        // Some MFTs publish the sequence header only after the first output.
+        // Strict ProcessOutput rejects stream changes or fragmented samples.
+        if (index == 0 || index + 1 == FRAMES)
+            && let Some(observed) = raw_header(&current)?
+        {
+            match &header {
+                Some(expected) if expected != &observed => {
+                    return Err(unsupported("MFT changed its sequence header"));
+                }
+                Some(_) => (),
+                None => {
+                    remaining = remaining
+                        .checked_sub(observed.len())
+                        .ok_or_else(|| unsupported("sequence header exceeds case limit"))?;
+                    header = Some(observed);
+                }
+            }
+        }
+        frames.push(frame);
+    }
+    api(
+        "drain after final output",
+        pipeline.pump(active).drain(phase(Instant::now()), evidence),
+    )?;
+    Ok(Encoded {
+        encoder: evidence.clsid.take().expect("activated hardware MFT"),
+        header: header.unwrap_or_default(),
+        frames,
+    })
+}

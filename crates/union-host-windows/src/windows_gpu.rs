@@ -1,6 +1,5 @@
-//! GPU-only live input. The WGC lease has already been closed: both the
-//! application-owned BGRA copy and the encoder's NV12 pool use the capture
-//! device. Only the compressed output ever has to be read by the CPU.
+//! GPU-only input. The owned BGRA texture and encoder pool share a device.
+//! Live input uses NV12; the offline Main10 benchmark requires P010.
 use super::{api, sample_from_buffer, unexpected};
 use std::mem::ManuallyDrop;
 use std::ptr;
@@ -28,11 +27,12 @@ pub(super) struct GpuInput {
     manager: IMFDXGIDeviceManager,
     allocator: Option<IMFVideoSampleAllocatorEx>,
     size: (u32, u32),
+    format: DXGI_FORMAT,
 }
 
 // The projected methods erase positive statuses. In particular, never submit
 // an old pool surface unless this picture's blit actually returned S_OK.
-fn exact(name: &str, status: HRESULT) -> Result<()> {
+pub(super) fn exact(name: &str, status: HRESULT) -> Result<()> {
     api(name, status.ok())?;
     if status != S_OK {
         return Err(unexpected(&format!(
@@ -61,6 +61,7 @@ impl GpuInput {
         width: u32,
         height: u32,
         fps: super::ViewRate,
+        format: DXGI_FORMAT,
     ) -> Result<Self> {
         let attributes = api("GPU MFT.GetAttributes", unsafe {
             transform.GetAttributes()
@@ -110,7 +111,7 @@ impl GpuInput {
         let enumerator = api("CreateVideoProcessorEnumerator", unsafe {
             video.CreateVideoProcessorEnumerator(&desc)
         })?;
-        let processor = configure(&video, &context, &enumerator, width, height)?;
+        let processor = configure(&video, &context, &enumerator, width, height, format)?;
         let (mut token, mut manager) = (0, None);
         api("MFCreateDXGIDeviceManager", unsafe {
             MFCreateDXGIDeviceManager(&mut token, &mut manager)
@@ -133,6 +134,7 @@ impl GpuInput {
             manager,
             allocator: None,
             size: (width, height),
+            format,
         })
     }
 
@@ -159,7 +161,7 @@ impl GpuInput {
             attrs.SetUINT32(&MF_SA_D3D11_USAGE, D3D11_USAGE_DEFAULT.0 as u32)?;
             attrs.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
         }
-        api("InitializeSampleAllocatorEx(DXGI NV12)", unsafe {
+        api("InitializeSampleAllocatorEx(DXGI)", unsafe {
             allocator.InitializeSampleAllocatorEx(SURFACES, SURFACES, &attrs, media)
         })?;
         self.allocator = Some(allocator);
@@ -235,11 +237,11 @@ impl GpuInput {
     ) -> Result<IMFSample> {
         let input = self.input_view(capture)?;
         let allocator = self.allocator.as_ref().expect("negotiated GPU input");
-        let lease = api("AllocateSample(bounded DXGI NV12 pool)", unsafe {
+        let lease = api("AllocateSample(bounded DXGI pool)", unsafe {
             allocator.AllocateSample()
         })?;
         if unsafe { lease.GetBufferCount()? } != 1 {
-            return Err(unexpected("expected one allocator NV12 buffer"));
+            return Err(unexpected("expected one allocator DXGI buffer"));
         }
         let buffer = unsafe { lease.GetBufferByIndex(0)? };
         let dxgi: IMFDXGIBuffer = api("allocator IMFDXGIBuffer", buffer.cast())?;
@@ -249,14 +251,14 @@ impl GpuInput {
             dxgi.GetResource(&ID3D11Texture2D::IID, &mut raw)
         })?;
         if raw.is_null() {
-            return Err(unexpected("missing allocator NV12 texture"));
+            return Err(unexpected("missing allocator DXGI texture"));
         }
         // SAFETY: GetResource transferred an owned ID3D11Texture2D reference.
-        let nv12 = unsafe { ID3D11Texture2D::from_raw(raw) };
-        let array_size = self.check_texture(&nv12, DXGI_FORMAT_NV12)?;
+        let texture = unsafe { ID3D11Texture2D::from_raw(raw) };
+        let array_size = self.check_texture(&texture, self.format)?;
         // Exactly one mip, so the MF subresource index is the array slice.
         if slice >= array_size {
-            return Err(unexpected("allocator returned an invalid NV12 subresource"));
+            return Err(unexpected("allocator returned an invalid DXGI subresource"));
         }
         let output_desc = if array_size == 1 {
             D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
@@ -275,9 +277,9 @@ impl GpuInput {
                 },
             }
         };
-        self.blit(input, &nv12, &output_desc)?;
-        let surface = api("MFCreateDXGISurfaceBuffer(NV12)", unsafe {
-            MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &nv12, slice, false)
+        self.blit(input, &texture, &output_desc)?;
+        let surface = api("MFCreateDXGISurfaceBuffer", unsafe {
+            MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &texture, slice, false)
         })?;
         // A texture AddRef alone would NOT keep the allocator from recycling
         // this slot. Retain the original tracked sample on the new buffer, not
@@ -293,19 +295,19 @@ impl GpuInput {
     fn blit(
         &self,
         input: ID3D11VideoProcessorInputView,
-        nv12: &ID3D11Texture2D,
+        texture: &ID3D11Texture2D,
         output_desc: &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
     ) -> Result<()> {
         let mut output = None;
-        api("CreateVideoProcessorOutputView(NV12)", unsafe {
+        api("CreateVideoProcessorOutputView", unsafe {
             self.video.CreateVideoProcessorOutputView(
-                nv12,
+                texture,
                 &self.enumerator,
                 output_desc,
                 Some(&mut output),
             )
         })?;
-        let output = output.ok_or_else(|| unexpected("missing NV12 output view"))?;
+        let output = output.ok_or_else(|| unexpected("missing video processor output view"))?;
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: BOOL(1),
             pInputSurface: ManuallyDrop::new(Some(input)),
@@ -325,7 +327,7 @@ impl GpuInput {
             )
         };
         drop(ManuallyDrop::into_inner(stream.pInputSurface));
-        exact("VideoProcessorBlt(BGRA8 -> NV12)", status)?;
+        exact("VideoProcessorBlt(BGRA8 -> YUV)", status)?;
         // Submit before handing off to MF. This is not a CPU completion wait:
         // the protected immediate context orders access on the shared device.
         unsafe { self.immediate.Flush() };
@@ -341,6 +343,7 @@ fn configure(
     enumerator: &ID3D11VideoProcessorEnumerator,
     width: u32,
     height: u32,
+    format: DXGI_FORMAT,
 ) -> Result<ID3D11VideoProcessor> {
     let conversion: ID3D11VideoProcessorEnumerator1 =
         api("ID3D11VideoProcessorEnumerator1", enumerator.cast())?;
@@ -351,8 +354,8 @@ fn configure(
     let input = api("CheckVideoProcessorFormat(BGRA8)", unsafe {
         enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)
     })?;
-    let output = api("CheckVideoProcessorFormat(NV12)", unsafe {
-        enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_NV12)
+    let output = api("CheckVideoProcessorFormat(output)", unsafe {
+        enumerator.CheckVideoProcessorFormat(format)
     })?;
     if caps.MaxInputStreams == 0
         || caps.MaxStreamStates == 0
@@ -362,14 +365,14 @@ fn configure(
             conversion.CheckVideoProcessorFormatConversion(
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 RGB,
-                DXGI_FORMAT_NV12,
+                format,
                 YUV,
             )
         })?
         .as_bool()
     {
         return Err(unexpected(
-            "unsupported BGRA8 -> BT.709 limited NV12 conversion",
+            "unsupported BGRA8 -> BT.709 limited YUV conversion",
         ));
     }
     let mut rate = None;

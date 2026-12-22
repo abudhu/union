@@ -346,6 +346,57 @@ GPU conversion capabilities. It captures nothing and sends no frames.
 `scripts/video_decode_capabilities.swift` queries codec support on Mac.
 Neither proves HEVC streaming, 4:4:4 output or native-panel throughput.
 
+### Hardware codec comparison (offline, synthetic only)
+
+This benchmark does **not** change the live H.264 session or require an
+installation. Stop sharing first. Use a release build on the ARM64 Windows
+machine, with AC connected. In a normal PowerShell window:
+
+```powershell
+.\union-host.exe --codec-benchmark .\results
+```
+
+Use a new directory on a fixed local drive each time, not a share or
+redirected folder. The hardware-only encoder trials run in
+separate processes with a 45-second watchdog each. `windows.jsonl` records
+success or a reason per case. A failed case gives a nonzero final exit
+without discarding the others. Copy the **whole** results folder to the Mac
+after the tool exits. Only synthesized pictures are encoded: no
+desktop capture, clipboard, pairing, input or Union network session.
+
+On Apple Silicon, from the repo root, point the reader at those results:
+
+```sh
+cargo run --offline --locked --release --manifest-path crates/union-client-macos/Cargo.toml \
+  --bin union-codec-compare -- /path/to/results > target/codec-comparison.jsonl
+```
+
+Use only recordings from your own benchmark. The reader reports one JSON
+row per case, including errors for missing or invalid files. Exit 0 requires
+all nine cases. Neither program falls back to software. To check the Mac
+decoder independently of Windows, use the opt-in local synthetic test:
+
+```sh
+cargo test --offline --locked --manifest-path crates/union-client-macos/Cargo.toml \
+  --bin union-codec-compare decoder::tests::synthetic_hardware_round_trip -- --ignored --exact --nocapture
+```
+
+- Each case has the same 180 pictures at 2496 × 1664, nominal 60 Hz:
+  fine light/dark text, scrolling, a moving panel, textured motion, then a
+  cut to a still desktop. H.264 Baseline and HEVC Main use NV12. HEVC Main10
+  uses P010. Each targets 12, 16 and 24 Mbit/s. All start from the same
+  8-bit BGRA source; this does not test HDR or 4:4:4.
+- Compare **actual payload**, keyframe sizes, p95/p99 delays, counts above
+  one frame period and text-edge luma error (RMSE in 8-bit steps, lower
+  is better). Compare both the first picture and the rest. Luma error
+  does not measure color fringing or replace looking at real text.
+- Preparation includes the synthetic texture upload and GPU blit submission.
+  Encode includes input-credit wait through output; decode ends at the
+  VideoToolbox callback. Serial active-time rates exclude pattern generation,
+  file access and quality scoring. They aren't sustained live FPS. The codec
+  sum is **not** network or input-to-screen latency. A switch requires
+  Windows output, Mac decode and a separate supervised live comparison.
+
 To test Sharper Fit with synthetic images on an Apple Silicon Mac, without
 opening a viewer or capturing a desktop, run
 `cargo test --offline --locked --manifest-path crates/union-client-macos/Cargo.toml --test native_exception_cleanup -- --ignored --exact metal_sharper_fit --nocapture`.

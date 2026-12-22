@@ -112,6 +112,24 @@ fn desktop_owner_relay_returns_the_real_worker_platform_refusal() {
 }
 
 #[test]
+fn synthetic_comparison_cannot_be_combined_with_capture_or_launch_a_worker_by_accident() {
+    let flag = "--codec-benchmark";
+    for args in [
+        &[flag][..],
+        &[flag, "--probe"],
+        &[flag, "--monitor-index", "0"],
+        &["--probe", flag, "results"],
+        &["--video-capabilities", flag, "--json"],
+        &[WORKER_FLAG, flag, "h264-24"],
+        &["--union-desktop-owner-v1", flag, "results"],
+    ] {
+        let result = invoke(args);
+        assert!(!result.status.success(), "{args:?}");
+        assert!(result.stdout.is_empty());
+    }
+}
+
+#[test]
 fn worker_rejects_missing_wrong_truncated_and_extra_preludes() {
     for (name, stdin) in [
         ("null stdin", Stdio::null()),

@@ -164,14 +164,15 @@ fn attribute<T>(name: &str, result: Result<T>, errors: &mut Vec<String>) -> Opti
 }
 
 fn enumerate_hardware_encoders<'owner>(
+    input_subtype: Option<GUID>,
     output_subtype: GUID,
     _: &'owner ComMta,
     _: &'owner MediaFoundation,
 ) -> Result<Activations<'owner>> {
-    let input = MFT_REGISTER_TYPE_INFO {
+    let input = input_subtype.map(|subtype| MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_NV12,
-    };
+        guidSubtype: subtype,
+    });
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: output_subtype,
@@ -187,7 +188,7 @@ fn enumerate_hardware_encoders<'owner>(
         MFTEnumEx(
             MFT_CATEGORY_VIDEO_ENCODER,
             MFT_ENUM_FLAG_HARDWARE,
-            Some(&input),
+            input.as_ref().map(ptr::from_ref),
             Some(&output),
             &mut array.ptr,
             &mut array.count,
@@ -199,6 +200,39 @@ fn enumerate_hardware_encoders<'owner>(
     Ok(array)
 }
 
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn benchmark(
+    codec: union_core::codec_bench::Codec,
+    mbps: u32,
+) -> std::result::Result<union_core::codec_bench::Encoded, String> {
+    use union_core::codec_bench::{Codec, RATES};
+
+    if !RATES.contains(&mbps) {
+        return Err("unsupported benchmark bitrate".into());
+    }
+    let output = match codec {
+        Codec::H264 => MFVideoFormat_H264,
+        Codec::Hevc | Codec::Main10 => MFVideoFormat_HEVC,
+    };
+    let com = ComMta::new().map_err(|error| evidence("CoInitializeEx", error))?;
+    let mf = MediaFoundation::new().map_err(|error| evidence("MFStartup", error))?;
+    // A hardware registration can omit P010 even when the encoder accepts it.
+    // Filter only on compressed output, then require the exact input at runtime.
+    let result = enumerate_hardware_encoders(None, output, &com, &mf)
+        .map_err(|error| evidence("MFTEnumEx(HARDWARE)", error))
+        .and_then(|list| {
+            if list.count == 0 {
+                return Err(format!("no hardware {} encoder registered", codec.name()));
+            }
+            encoder::stream_encoder::benchmark(&list, codec, output, mbps * 1_000_000)
+        });
+    match (result, mf.close()) {
+        (result, Ok(())) => result,
+        (Ok(_), Err(error)) => Err(evidence("MFShutdown", error)),
+        (Err(detail), Err(error)) => Err(format!("{detail}; MFShutdown: {error}")),
+    }
+}
+
 fn inventory<'owner>(
     report: &mut Report,
     com: &'owner ComMta,
@@ -208,11 +242,11 @@ fn inventory<'owner>(
     // release all HEVC references here, without reading attributes or activating.
     report.hardware_nv12_hevc_inventory =
         crate::report::hevc_inventory::inventory(report.mode, || {
-            enumerate_hardware_encoders(MFVideoFormat_HEVC, com, mf)
+            enumerate_hardware_encoders(Some(MFVideoFormat_NV12), MFVideoFormat_HEVC, com, mf)
                 .map(|array| array.count)
                 .map_err(|error| error.code().0)
         });
-    let array = enumerate_hardware_encoders(MFVideoFormat_H264, com, mf)?;
+    let array = enumerate_hardware_encoders(Some(MFVideoFormat_NV12), MFVideoFormat_H264, com, mf)?;
     let stream = matches!(
         report.mode,
         Mode::SyntheticStream | Mode::SyntheticVideoLoopback | Mode::ServeView | Mode::ServeControl

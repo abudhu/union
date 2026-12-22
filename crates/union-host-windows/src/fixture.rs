@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 #[cfg(windows)]
 #[path = "fixture_windows_path.rs"]
 mod windows_path;
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub(crate) use windows_path::BenchmarkDir;
 
 pub const SOURCE: &str = "WINDOWS_SYNTHETIC_TEXT_CARD";
 pub const WIDTH: u32 = 1920;

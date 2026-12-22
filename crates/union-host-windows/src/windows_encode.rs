@@ -457,6 +457,12 @@ fn sequence_header(transform: &IMFTransform, id: u32) -> Result<Option<CodecConf
 }
 
 fn header_from_type(media: &IMFMediaType) -> Result<Option<CodecConfig>> {
+    raw_header(media)?
+        .map(|bytes| codec::parse_config(&bytes).map_err(unexpected))
+        .transpose()
+}
+
+fn raw_header(media: &IMFMediaType) -> Result<Option<Vec<u8>>> {
     let len = match unsafe { media.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) } {
         Ok(len) if len > 0 && len as usize <= codec::MAX_CONFIG_BYTES => len,
         Ok(_) => return Err(unexpected("empty/oversized MF_MT_MPEG_SEQUENCE_HEADER")),
@@ -471,7 +477,7 @@ fn header_from_type(media: &IMFMediaType) -> Result<Option<CodecConfig>> {
     if actual != len {
         return Err(unexpected("sequence header size changed"));
     }
-    codec::parse_config(&bytes).map(Some).map_err(unexpected)
+    Ok(Some(bytes))
 }
 
 // Match the SDK's MFT_OUTPUT_DATA_BUFFER, but keep the interface slots raw:
@@ -632,7 +638,7 @@ fn copy_output_sample(
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(expected_length)
-        .map_err(|_| unexpected("could not allocate bounded native H.264 buffer"))?;
+        .map_err(|_| unexpected("could not allocate bounded native output buffer"))?;
     let buffer = api("ConvertToContiguousBuffer(output)", unsafe {
         sample.ConvertToContiguousBuffer()
     })?;
@@ -816,12 +822,7 @@ fn verify_camera_record(camera: ICodecAPI, cleanup_errors: &mut Vec<String>) -> 
     codec::validate_camera_record_readback(value).map_err(|detail| unexpected(&detail))
 }
 
-fn negotiate(
-    transform: &IMFTransform,
-    (size, width, height): (u32, u32, u32),
-    rate: ViewRate,
-    bitrate: crate::cli::Bitrate,
-) -> Result<(IMFMediaEventGenerator, u32, u32)> {
+fn stream_ids(transform: &IMFTransform) -> Result<(IMFMediaEventGenerator, u32, u32)> {
     let events: IMFMediaEventGenerator =
         api("QueryInterface(IMFMediaEventGenerator)", transform.cast())?;
     let (mut input_ids, mut output_ids) = ([0], [0]);
@@ -835,7 +836,16 @@ fn negotiate(
         }
         Err(error) => return Err(error),
     }
-    let (input_id, output_id) = (input_ids[0], output_ids[0]);
+    Ok((events, input_ids[0], output_ids[0]))
+}
+
+fn negotiate(
+    transform: &IMFTransform,
+    (size, width, height): (u32, u32, u32),
+    rate: ViewRate,
+    bitrate: crate::cli::Bitrate,
+) -> Result<(IMFMediaEventGenerator, u32, u32)> {
+    let (events, input_id, output_id) = stream_ids(transform)?;
     let output = video_type(&MFVideoFormat_H264, width, height, rate)?;
     unsafe {
         output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate.bits_per_second())?;

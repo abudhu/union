@@ -36,6 +36,39 @@ pub(super) fn write_fixture(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
+    with_parent(path, |parent, leaf| {
+        write_new(open_native(leaf, Open::Leaf(parent))?, remove_owned, write)
+    })
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) struct BenchmarkDir(File);
+
+#[cfg(target_arch = "aarch64")]
+impl BenchmarkDir {
+    pub(crate) fn create(path: &Path) -> io::Result<Self> {
+        with_parent(path, |parent, leaf| {
+            let directory = open_native(leaf, Open::NewDirectory(parent))?;
+            verify_plain_directory(&directory)?;
+            Ok(Self(directory))
+        })
+    }
+
+    pub(crate) fn create_file(&self, name: &str) -> io::Result<File> {
+        open_native(name, Open::Leaf(&self.0))
+    }
+
+    pub(crate) fn publish(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        write_new(self.create_file(name)?, remove_owned, |file| {
+            super::write_checked(file, bytes)
+        })
+    }
+}
+
+fn with_parent<T>(
+    path: &Path,
+    operation: impl FnOnce(&File, &str) -> io::Result<T>,
+) -> io::Result<T> {
     let absolute;
     let path = if path.is_absolute() {
         path
@@ -72,7 +105,7 @@ pub(super) fn write_fixture(
             verify_plain_directory(&child)?;
             Ok(child)
         },
-        |parent| write_new(open_native(leaf, Open::Leaf(parent))?, remove_owned, write),
+        |parent| operation(parent, leaf),
     )
 }
 
@@ -139,18 +172,22 @@ fn verify_plain_directory(file: &File) -> io::Result<()> {
 enum Open<'a> {
     Root,
     Child(&'a File),
+    NewDirectory(&'a File),
     Leaf(&'a File),
 }
 
 fn open_native(name: &str, how: Open<'_>) -> io::Result<File> {
     let parent = match how {
         Open::Root => HANDLE::default(),
-        Open::Child(parent) | Open::Leaf(parent) => HANDLE(parent.as_raw_handle()),
+        Open::Child(parent) | Open::Leaf(parent) | Open::NewDirectory(parent) => {
+            HANDLE(parent.as_raw_handle())
+        }
     };
     if !matches!(how, Open::Root) && (parent.is_invalid() || !unambiguous_component(name)) {
         return Err(not_local());
     }
     let leaf = matches!(how, Open::Leaf(_));
+    let new_directory = matches!(how, Open::NewDirectory(_));
     let (access, attributes, share, disposition, options, expected) = if leaf {
         // Share nothing until write/flush/length checks or owned deletion finish.
         (
@@ -166,9 +203,17 @@ fn open_native(name: &str, how: Open<'_>) -> io::Result<File> {
             SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
             FILE_FLAGS_AND_ATTRIBUTES(0),
             FILE_SHARE_READ, // No share-delete: retain each ancestor's name.
-            FILE_OPEN,
+            if new_directory {
+                FILE_CREATE
+            } else {
+                FILE_OPEN
+            },
             FILE_DIRECTORY_FILE,
-            FILE_OPENED,
+            if new_directory {
+                FILE_CREATED
+            } else {
+                FILE_OPENED
+            },
         )
     };
     let mut utf16: Vec<_> = name.encode_utf16().collect();

@@ -18,10 +18,11 @@ fn main() {
         Ok("x86_64") => "x86_64",
         _ => panic!("unsupported Mac architecture"),
     };
-    for unit in ["probe", "clipboard"] {
+    let compile = |unit: &str, extra: &[&str]| {
         let status = Command::new("xcrun")
             .args(["clang", "-c"])
             .arg(format!("native/{unit}.m"))
+            .args(extra)
             .args([
                 "-fobjc-arc",
                 "-fobjc-arc-exceptions",
@@ -38,15 +39,25 @@ fn main() {
             .status()
             .expect("Xcode clang required");
         assert!(status.success(), "native SDK bridge compilation failed");
+    };
+    let archive = |name: &str, units: &[&str], extra: &[&str]| {
+        let mut ar = Command::new("xcrun");
+        ar.args(["ar", "crs"]).arg(out.join(format!("lib{name}.a")));
+        for unit in units {
+            compile(unit, extra);
+            ar.arg(out.join(format!("{unit}.o")));
+        }
+        assert!(
+            ar.status().expect("Xcode ar required").success(),
+            "native bridge archive failed"
+        );
+    };
+    archive("union_probe", &["probe", "clipboard"], &[]);
+    if arch == "arm64" {
+        // Only the offline benchmark's decoder module requests this archive.
+        println!("cargo:rerun-if-changed=native/codec_bench.m");
+        archive("union_codec_bench", &["codec_bench"], &["-O2"]);
     }
-    let status = Command::new("xcrun")
-        .args(["ar", "crs"])
-        .arg(out.join("libunion_probe.a"))
-        .arg(out.join("probe.o"))
-        .arg(out.join("clipboard.o"))
-        .status()
-        .expect("Xcode ar required");
-    assert!(status.success(), "native bridge archive failed");
     println!("cargo:rustc-link-search=native={}", out.display());
     println!("cargo:rustc-link-lib=static=union_probe");
     // Rust otherwise advertises its default 11.0 despite the bridge's APIs.

@@ -465,8 +465,8 @@ fn terminate_and_reap(child: &mut Child, cause: &str) -> String {
     }
 }
 
-#[cfg(test)]
-fn supervise(
+#[cfg(any(test, all(windows, target_arch = "aarch64")))]
+pub(crate) fn supervise(
     command: Command,
     budget: Duration,
     stdout_limit: usize,

@@ -1,6 +1,11 @@
 //! Owner-thread async hardware MFT producer. No callback, detached worker,
 //! capture, file payload or network. COM calls can block: the CLI watchdog
 //! remains the outer bound on the driver, not a graceful-cleanup substitute.
+#[cfg(target_arch = "aarch64")]
+#[path = "windows_benchmark.rs"]
+mod benchmark;
+#[cfg(target_arch = "aarch64")]
+pub(in crate::windows_probe) use benchmark::run as benchmark;
 #[path = "windows_loopback.rs"]
 mod loopback;
 
@@ -26,6 +31,7 @@ use union_core::{
 };
 use windows::Win32::Foundation::E_NOTIMPL;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{Error, GUID, Result};
 
@@ -208,6 +214,7 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
                     w,
                     h,
                     rate,
+                    DXGI_FORMAT_NV12,
                 )?);
                 deadline.remaining(Instant::now()).map_err(unexpected)?;
             }
@@ -272,6 +279,23 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
     }
 
     fn check_type(&self, media: &IMFMediaType, subtype: &GUID) -> Result<()> {
+        VideoType {
+            width: self.width.into(),
+            height: self.height.into(),
+            rate: self.rate,
+        }
+        .check(media, subtype)
+    }
+}
+
+struct VideoType {
+    width: u32,
+    height: u32,
+    rate: ViewRate,
+}
+
+impl VideoType {
+    fn check(&self, media: &IMFMediaType, subtype: &GUID) -> Result<()> {
         // The new mode must not degrade to 30 Hz at negotiation or after
         // the MFT publishes its output type. Legacy probes did not require
         // a rate attribute to survive negotiation.
@@ -303,11 +327,11 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
         ] {
             match unsafe { media.GetUINT32(attr) } {
                 Ok(value) if value == expected as u32 => (),
-                // These are optional in H.264 media types. The producer knows
-                // its declared NV12 interpretation and also checks explicit SPS VUI.
+                // Compressed media types can omit color attributes. Require
+                // the full progressive BT.709 contract on the raw input.
                 Err(error)
-                    if error.code() == MF_E_ATTRIBUTENOTFOUND && *subtype == MFVideoFormat_H264 => {
-                }
+                    if error.code() == MF_E_ATTRIBUTENOTFOUND
+                        && (*subtype == MFVideoFormat_H264 || *subtype == MFVideoFormat_HEVC) => {}
                 Ok(_) => {
                     return Err(unsupported(
                         "MFT changed negotiated progressive BT.709 limited video attributes",
@@ -323,7 +347,9 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
         }
         Ok(())
     }
+}
 
+impl HardwareEncoder<'_, '_> {
     fn refresh_output_type(&mut self) -> Result<()> {
         let output = api("GetOutputCurrentType", unsafe {
             self.active.transform.GetOutputCurrentType(self.output)
@@ -408,6 +434,7 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
         window.prepare(
             &mut (self, evidence, MAX_EVENTS_PER_PHASE),
             |(encoder, evidence, budget)| match encoder
+                .pump()
                 .poll_admitted(deadline, budget, evidence)
                 .map_err(|e| e.to_string())?
             {
@@ -518,7 +545,7 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
                 loop {
                     let event = {
                         let _permit = admit_submission()?;
-                        self.poll(deadline, &mut budget, evidence)?
+                        self.pump().poll(deadline, &mut budget, evidence)?
                     };
                     match event {
                         Some(_) => (),
@@ -547,7 +574,7 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
         drop(input);
         wait_for_submitted_output(
             &admit_submission,
-            || self.poll(deadline, &mut event_budget, evidence),
+            || self.pump().poll(deadline, &mut event_budget, evidence),
             || {
                 // The MFT owns its NV12 sample. Only an empty event queue
                 // yields to the capture owner; after work, immediately run
@@ -608,6 +635,28 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
         Ok(produced)
     }
 
+    fn pump(&mut self) -> Pump<'_> {
+        Pump {
+            active: &self.active,
+            events: self.events.as_ref(),
+            input: self.input,
+            flow: &mut self.flow,
+            benchmark: false,
+        }
+    }
+}
+
+// Borrow the sole event reader and credit ledger together. Both the stream
+// and the offline benchmark permit only one pending sample.
+struct Pump<'a> {
+    active: &'a ActiveEncoder,
+    events: Option<&'a IMFMediaEventGenerator>,
+    input: u32,
+    flow: &'a mut Flow,
+    benchmark: bool,
+}
+
+impl Pump<'_> {
     fn poll(
         &mut self,
         deadline: Deadline,
@@ -626,7 +675,6 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
     ) -> Result<Option<Event>> {
         let events = self
             .events
-            .as_ref()
             .ok_or_else(|| unexpected("MFT event source already closed"))?;
         let event = unsafe { events.GetEvent(MF_EVENT_FLAG_NO_WAIT) };
         deadline.remaining(Instant::now()).map_err(unexpected)?;
@@ -648,13 +696,18 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
                 Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => None,
                 Err(error) => return api("NeedInput.MF_EVENT_MFT_INPUT_STREAM_ID", Err(error)),
             };
-            codec::validate_need_input_stream(
-                self.active.clsid.to_u128(),
-                1,
-                self.input,
-                requested,
-            )
-            .map_err(unsupported)?;
+            // Only offline: prepare_transform verified exactly one input, so
+            // an omitted stream ID is unambiguous even for a new HEVC MFT.
+            // An explicit mismatch always fails. Live keeps its CLSID rule.
+            if !self.benchmark || requested.is_some() {
+                codec::validate_need_input_stream(
+                    self.active.clsid.to_u128(),
+                    1,
+                    self.input,
+                    requested,
+                )
+                .map_err(unsupported)?;
+            }
             Event::NeedInput
         } else if kind == METransformHaveOutput.0 as u32 {
             evidence.have_output += 1;
@@ -670,11 +723,6 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
     }
 
     fn drain(&mut self, deadline: Deadline, evidence: &mut EncoderEvidence) -> Result<()> {
-        if self.state != EncodeState::Running {
-            return Err(unexpected(
-                "failed encoder generation cannot drain normally",
-            ));
-        }
         deadline.remaining(Instant::now()).map_err(unexpected)?;
         // No outstanding sample. Drivers requiring >1 input for one output,
         // header-only samples or final samples produced only at drain fail.
@@ -703,7 +751,9 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
             }
         }
     }
+}
 
+impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
     pub(in crate::windows_probe) fn close(&mut self, evidence: &mut EncoderEvidence) {
         self.state = EncodeState::Failed;
         self.events = None;
@@ -804,7 +854,13 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
         evidence: &mut EncoderEvidence,
     ) -> Result<ClosedEncoder<'a, 'owner>> {
         let deadline = Deadline::new(Instant::now(), overall, PHASE_BUDGET);
-        let drained = self.drain(deadline, evidence);
+        let drained = if self.state == EncodeState::Running {
+            self.pump().drain(deadline, evidence)
+        } else {
+            Err(unexpected(
+                "failed encoder generation cannot drain normally",
+            ))
+        };
         self.close(evidence);
         drained?;
         if !evidence.cleanup_errors.is_empty() {

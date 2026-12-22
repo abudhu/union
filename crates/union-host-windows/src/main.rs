@@ -1,6 +1,7 @@
 mod cli;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod clipboard;
+mod codec_benchmark;
 #[cfg(any(windows, test))]
 mod control_stop;
 mod desktop_pipe;
@@ -94,6 +95,21 @@ fn run_cli_with_checks(
         {
             return std::process::ExitCode::from(2);
         }
+    }
+    if arguments
+        .as_slice()
+        .iter()
+        .any(|arg| arg == codec_benchmark::FLAG)
+    {
+        if *desktop_pipe::MANAGED
+            || arguments
+                .as_slice()
+                .iter()
+                .any(|arg| arg == "--video-capabilities")
+        {
+            return std::process::ExitCode::from(2);
+        }
+        return codec_benchmark::run(arguments.as_slice());
     }
     if arguments
         .as_slice()

@@ -9,6 +9,7 @@ use union_net::{Fingerprint, ShiftTapPair};
 
 pub const HELP: &str = "union-host --inventory-only [--json]
 union-host --video-capabilities --json
+union-host --codec-benchmark NEW_DIRECTORY
 union-host --probe [--seconds 10] [--monitor-index N] [--json]
 union-host --synthetic-fixture <new-path.h264> --json
 union-host --synthetic-stream --json
@@ -34,6 +35,8 @@ directions for this control session only. Off by default. The paired Mac must
 also opt in and may request only permitted directions.
 --until-disconnect permits a single desktop session until the paired Mac
 disconnects or you press Ctrl+C. It is not a timed trial or a background service.
+--codec-benchmark writes nine independent synthetic hardware trials to a new
+directory. No display capture, network session, pairing or input.
 --video-capabilities --json inspects local video capabilities without capture,
 input, network, or access to the paired identities.
 No file transfer, desktop recording or software codec fallback.
