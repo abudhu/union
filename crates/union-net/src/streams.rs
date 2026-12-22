@@ -2,7 +2,10 @@
 use std::{
     future::poll_fn,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, Wake, Waker, ready},
 };
 
@@ -20,6 +23,7 @@ use union_core::{
 
 use crate::{
     Role,
+    files::FileLane,
     session::{ClipboardLink, IO_LIMIT, TextOwner},
     tls::{INTERACTIVE_ALPN, STREAM_WINDOW, inbound_uni_limit},
     video::VideoFailure,
@@ -174,6 +178,7 @@ struct State {
     lanes: Lanes,
     incoming: Incoming,
     clipboard: Option<TextOwner>,
+    file_sharing: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Clone, Copy)]
@@ -451,6 +456,7 @@ impl DataStreams {
                 lanes: Lanes::default(),
                 incoming: Incoming::default(),
                 clipboard: None,
+                file_sharing: None,
             }),
             changed,
             close_waker,
@@ -495,6 +501,32 @@ impl DataStreams {
         Some(link)
     }
 
+    /// Claim the optional file extension on this paired interactive admission.
+    /// Off by default; exactly one claim per side, never via bulk capability.
+    pub fn file_sharing(&self, directions: Directions) -> Option<FileLane> {
+        if !self.0.interactive || !directions.enabled() {
+            return None;
+        }
+        let mut state = self.state();
+        if state.file_sharing.is_some() {
+            return None;
+        }
+        let info = SessionInfo {
+            generation: state.current().ok()?,
+            ..self.0.binding
+        };
+        let link = state.live().ok()?.clone();
+        let valid = Arc::new(AtomicBool::new(true));
+        state.file_sharing = Some(valid.clone());
+        Some(FileLane::claim(link, valid, self.0.role, info, directions))
+    }
+
+    pub(crate) fn fence_files(&self) {
+        if let Some(valid) = &self.state().file_sharing {
+            valid.store(false, Ordering::Release);
+        }
+    }
+
     /// End application access before the terminal receipt, retaining the
     /// stream until peer close. Dropping it now would send a premature RESET.
     pub(crate) fn fence_clipboard(&self) {
@@ -527,6 +559,9 @@ impl DataStreams {
                     Generation::Advancing(_) => None,
                 });
             }
+            if let Some(valid) = &state.file_sharing {
+                valid.store(false, Ordering::Release);
+            }
             state.generation = generation;
             // Drops idle and active streams, sending RESET/STOP as appropriate.
             // Keep bounded candidates until exact verification, expiry, or a
@@ -554,6 +589,9 @@ impl DataStreams {
         {
             let mut state = self.state();
             state.clipboard = None;
+            if let Some(valid) = state.file_sharing.take() {
+                valid.store(false, Ordering::Release);
+            }
             let link = state.link.take();
             fence_control();
             state.lanes = Lanes::default();

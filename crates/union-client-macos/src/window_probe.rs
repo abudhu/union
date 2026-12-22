@@ -476,6 +476,7 @@ pub(crate) async fn run_live(
     placement: ScreenHalf,
     mode: ConnectMode,
     clipboard: union_core::clipboard::Directions,
+    files: union_core::clipboard::Directions,
     mut desktop: Option<crate::connect_view::Desktop<'_>>,
 ) -> (ViewReport, Result<(), String>) {
     let admitted = WallInstant::now();
@@ -529,6 +530,7 @@ pub(crate) async fn run_live(
                 if clipboard.enabled() {
                     adapter.enable_clipboard(&control, clipboard);
                 }
+                if files.enabled() { adapter.enable_file_clipboard(&control, files); }
                 input = Some(adapter);
                 (window, output)
             }

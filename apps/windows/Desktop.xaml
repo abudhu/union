@@ -64,6 +64,16 @@
           <ToggleSwitch Grid.Column="2" x:Name="Clipboard" MinWidth="0" AutomationProperties.Name="Share clipboard" OffContent="Off" OnContent="On" VerticalAlignment="Center"/>
         </Grid>
       </Border>
+      <Border x:Name="FilesCard" Style="{StaticResource Card}">
+        <StackPanel Spacing="2">
+          <TextBlock Text="File clipboard"/>
+          <TextBlock Text="Send and accept files in the File Clipboard panel. Off on reconnect." Style="{StaticResource Detail}"/>
+          <StackPanel Orientation="Horizontal" Spacing="12">
+            <CheckBox x:Name="FilesToMac" Content="Windows → Mac"/>
+            <CheckBox x:Name="FilesToWindows" Content="Mac → Windows"/>
+          </StackPanel>
+        </StackPanel>
+      </Border>
       <Expander x:Name="Video" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
         <Expander.Header>
           <Grid ColumnSpacing="14" Padding="0,6">

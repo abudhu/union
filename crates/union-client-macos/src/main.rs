@@ -49,7 +49,7 @@ const SHIFT_TAP_BUTTON: &str = "--connect-isolated-shift-tap-button";
 const PREPARE_TAP: &str = "--prepare-isolated-shift-tap-identity";
 const TAP_USAGE: &str = "union-client-macos --connect-isolated-shift-tap <MAC_IPV4:PORT> <GUEST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256>";
 const VIEW_USAGE: &str = "union-client-macos --connect-view <LOCAL_IPV4> <HOST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256> [--placement left-half|right-half] [--json]";
-const CONTROL_USAGE: &str = "union-client-macos --connect-control <LOCAL_IPV4> <HOST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256> [--placement left-half|right-half] [--clipboard to-mac|to-windows|both] [--json]";
+const CONTROL_USAGE: &str = "union-client-macos --connect-control <LOCAL_IPV4> <HOST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256> [--placement left-half|right-half] [--clipboard to-mac|to-windows|both] [--file-clipboard to-mac|to-windows|both] [--json]";
 const EXPORT_USAGE: &str = "union-client-macos --pair-export <NEW_PUBLIC_CERT>";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +66,7 @@ struct ViewOptions {
     pin: String,
     placement: ScreenHalf,
     clipboard: Directions,
+    files: Directions,
     json: bool,
 }
 
@@ -133,6 +134,7 @@ fn view_options(args: &[OsString], mode: ConnectMode) -> Result<ViewOptions, Str
     let mut flags = flags.iter();
     let mut placement = None;
     let mut clipboard = Directions::default();
+    let mut files = Directions::default();
     let mut json = false;
     while let Some(flag) = flags.next() {
         match flag.to_str() {
@@ -142,6 +144,12 @@ fn view_options(args: &[OsString], mode: ConnectMode) -> Result<ViewOptions, Str
                     .next()
                     .and_then(|v| Directions::parse(v.to_str()?, false))
                     .ok_or("--clipboard requires to-mac, to-windows or both")?;
+            }
+            Some("--file-clipboard") if mode == ConnectMode::Control && !files.enabled() => {
+                files = flags
+                    .next()
+                    .and_then(|v| Directions::parse(v.to_str()?, false))
+                    .ok_or("--file-clipboard requires to-mac, to-windows or both")?;
             }
             Some("--placement") if placement.is_none() => {
                 placement = Some(match flags.next().and_then(|v| v.to_str()) {
@@ -183,6 +191,7 @@ fn view_options(args: &[OsString], mode: ConnectMode) -> Result<ViewOptions, Str
         pin: pin.into(),
         placement: placement.unwrap_or_default(),
         clipboard,
+        files,
         json,
     })
 }
@@ -516,6 +525,7 @@ fn run_connect_view(view: ViewOptions) -> Result<ExitCode, String> {
         view.pin,
         view.placement,
         view.clipboard,
+        view.files,
         view.json,
     );
     Err("native viewing requires macOS 14.4 or newer".into())
@@ -575,7 +585,7 @@ fn prepare_shift_tap(_: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONNECT_CONTROL, CONNECT_VIEW, ConnectMode, Mode, ScreenHalf, mode};
+    use super::{CONNECT_CONTROL, CONNECT_VIEW, ConnectMode, Mode, ScreenHalf, mode, view_options};
     use std::{
         ffi::OsString,
         path::{Path, PathBuf},
@@ -714,6 +724,26 @@ mod tests {
             invalid_args[i] = invalid;
             assert!(parse(&invalid_args).is_err(), "accepted {invalid_args:?}");
         }
+    }
+
+    #[test]
+    fn file_clipboard_consent_is_separate_directional_and_off_in_view() {
+        let mut args: Vec<OsString> = ["10.1.2.3", "10.1.2.4:5", "peer.der", &"0".repeat(64)]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        assert!(
+            !view_options(&args, ConnectMode::Control)
+                .unwrap()
+                .files
+                .enabled()
+        );
+        args.extend(["--file-clipboard".into(), "to-windows".into()]);
+        let control = view_options(&args, ConnectMode::Control).unwrap();
+        assert!(control.files.send && !control.files.receive && !control.clipboard.enabled());
+        assert!(view_options(&args, ConnectMode::View).is_err());
+        args.extend(["--file-clipboard".into(), "both".into()]);
+        assert!(view_options(&args, ConnectMode::Control).is_err());
     }
 
     #[test]

@@ -225,6 +225,8 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
     private let explanation = label("", .callout, secondary: true)
     private let toMac = NSButton(checkboxWithTitle: SessionRequest.Clipboard.toMac.direction, target: nil, action: nil)
     private let toWindows = NSButton(checkboxWithTitle: SessionRequest.Clipboard.toWindows.direction, target: nil, action: nil)
+    private let filesToMac = NSButton(checkboxWithTitle: SessionRequest.Clipboard.toMac.direction, target: nil, action: nil)
+    private let filesToWindows = NSButton(checkboxWithTitle: SessionRequest.Clipboard.toWindows.direction, target: nil, action: nil)
     private let action = NSButton(title: "Connect…", target: nil, action: #selector(sessionAction))
     private let reconnectButton = NSButton(title: "Reconnect…", target: nil, action: #selector(reconnectSession))
     private let menuAction = NSMenuItem(title: "Connect…", action: #selector(sessionAction), keyEquivalent: "")
@@ -358,9 +360,13 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         placement.widthAnchor.constraint(equalTo: access.widthAnchor).isActive = true
         toMac.setAccessibilityLabel("Share plain text from Windows to this Mac for this session")
         toWindows.setAccessibilityLabel("Share plain text from this Mac to Windows for this session")
-        let clipboard = group([row([symbol("doc.on.clipboard"), label("Clipboard", .headline), NSView(),
-                                    toWindows, toMac], gap: 12)])
-        return column([settings, column([clipboard, label("Plain text only. Sharing ends with this session.", .callout,
+        filesToMac.setAccessibilityLabel("Allow file clipboard from Windows to this Mac for this session")
+        filesToWindows.setAccessibilityLabel("Allow file clipboard from this Mac to Windows for this session")
+        let clipboard = group([row([symbol("doc.on.clipboard"), label("Plain text", .headline), NSView(),
+                                    toWindows, toMac], gap: 12),
+                               row([symbol("folder"), label("File clipboard", .headline), NSView(),
+                                    filesToWindows, filesToMac], gap: 12)])
+        return column([settings, column([clipboard, label("File copies need approval in the File Clipboard panel.", .callout,
                                                          secondary: true)], gap: 7)], gap: 16)
     }
 
@@ -561,6 +567,8 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
     private func resetSharing() {
         toMac.state = .off
         toWindows.state = .off
+        filesToMac.state = .off
+        filesToWindows.state = .off
     }
 
     @objc private func changeAccess() {
@@ -594,6 +602,8 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         let canShare = configured && access.selectedSegment == 1
         toMac.isEnabled = canShare
         toWindows.isEnabled = canShare
+        filesToMac.isEnabled = canShare
+        filesToWindows.isEnabled = canShare
         menuReport.isEnabled = editing && report != nil
         menuFinder.isEnabled = trialURL != nil
         reportButton.isHidden = !menuReport.isEnabled
@@ -609,7 +619,8 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         guard var peer = selection.peer else { editPairing(); return }
         peer.placement = position
         let mode: Access = access.selectedSegment == 1 ? .control : .view
-        let request = SessionRequest(mode, toMac: toMac.state == .on, toWindows: toWindows.state == .on)
+        let request = SessionRequest(mode, toMac: toMac.state == .on, toWindows: toWindows.state == .on,
+                                     filesToMac: filesToMac.state == .on, filesToWindows: filesToWindows.state == .on)
         confirm(peer, request)
     }
 

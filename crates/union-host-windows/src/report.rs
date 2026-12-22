@@ -1906,6 +1906,7 @@ mod tests {
                         bitrate: crate::cli::Bitrate::BASELINE,
                         local_cursor: false,
                         clipboard: Default::default(),
+                        files: Default::default(),
                         client_pin: "0".repeat(64).parse().unwrap(),
                         seconds: Some(1),
                         monitor_index: 0,

@@ -9,6 +9,7 @@ pub mod geometry;
 pub mod hevc;
 pub mod lease;
 pub mod session;
+pub mod transfer;
 pub mod video;
 pub mod wire;
 

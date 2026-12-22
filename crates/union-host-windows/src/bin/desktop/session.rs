@@ -51,20 +51,72 @@ impl fmt::Display for Video {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum FileDirections {
+    ToMac,
+    ToWindows,
+    Both,
+}
+
+impl FileDirections {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::ToMac => "to-mac",
+            Self::ToWindows => "to-windows",
+            Self::Both => "both",
+        }
+    }
+
+    pub(super) fn description(self) -> &'static str {
+        match self {
+            Self::ToMac => "Windows → Mac",
+            Self::ToWindows => "Mac → Windows",
+            Self::Both => "Mac ↔ Windows",
+        }
+    }
+}
+
 // Grant one immutable set of permissions. Neither a file nor a subsequent
 // command can change it between listeners. Only Video is serializable.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Group {
     pub video: Video,
     pub clipboard: bool,
+    pub files: Option<FileDirections>,
     pub remaining: u8,
 }
 
+#[cfg(test)]
+#[test]
+fn file_clipboard_requires_new_windows_approval_after_disconnect() {
+    let mut group = Group::review(Video::default(), true).unwrap();
+    group.files = Some(FileDirections::Both);
+    let setup = store::tests::Setup::new("file-clipboard-listener");
+    let profile = store::Import::read(&setup.profile(), &setup.0)
+        .unwrap()
+        .profile;
+    let first = group.command(
+        Path::new("union-host.exe"),
+        &profile,
+        Path::new("mac.union-peer"),
+    );
+    let first: Vec<_> = first.get_args().collect();
+    assert!(
+        first
+            .windows(2)
+            .any(|args| args == ["--file-clipboard", "both"])
+    );
+    let reconnected = group.reconnect(End::Disconnected, false).unwrap();
+    assert!(reconnected.files.is_none());
+    assert!(reconnected.clipboard);
+}
 impl Group {
     pub fn review(video: Video, clipboard: bool) -> Result<Self, &'static str> {
         Ok(Self {
             video: video.validate()?,
             clipboard,
+            files: None,
             remaining: LIMIT,
         })
     }
@@ -72,6 +124,8 @@ impl Group {
     pub fn reconnect(self, end: End, stopped: bool) -> Option<Self> {
         (end == End::Disconnected && !stopped && self.remaining > 1).then(|| Self {
             remaining: self.remaining - 1,
+            // File transfer requires fresh approval on Windows too.
+            files: None,
             ..self
         })
     }
@@ -98,6 +152,9 @@ impl Group {
             ]);
         if self.clipboard {
             cmd.args(["--clipboard", "both"]);
+        }
+        if let Some(files) = self.files {
+            cmd.args(["--file-clipboard", files.argument()]);
         }
         cmd.args(["--until-disconnect", "--json"]);
         cmd

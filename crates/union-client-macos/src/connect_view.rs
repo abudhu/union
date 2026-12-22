@@ -260,7 +260,7 @@ fn view(
             writeln!(out, "{{\"event\":\"admitted\"}}").and_then(|()| out.flush())
                 .map_err(|e| format!("launcher channel: {e}"))?;
         }
-        Ok(window_probe::run_live(control, deadline, options.placement, options.mode, options.clipboard, desktop).await)
+        Ok(window_probe::run_live(control, deadline, options.placement, options.mode, options.clipboard, options.files, desktop).await)
     });
     // A blocked decoder cannot be interrupted. On an unsuccessful join, do
     // not let dropping the runtime wait forever; the CLI exits as failed.

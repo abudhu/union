@@ -23,15 +23,26 @@ struct SessionRequest {
 
     let access: Access
     let clipboard: Clipboard?
+    let files: Clipboard?
 
-    init(_ access: Access, toMac: Bool = false, toWindows: Bool = false) {
+    init(_ access: Access, toMac: Bool = false, toWindows: Bool = false,
+         filesToMac: Bool = false, filesToWindows: Bool = false) {
         self.access = access
-        switch (access, toMac, toWindows) {
-        case (.control, true, true): clipboard = .both
-        case (.control, true, false): clipboard = .toMac
-        case (.control, false, true): clipboard = .toWindows
-        default: clipboard = nil
+        func selected(_ mac: Bool, _ windows: Bool) -> Clipboard? {
+            switch (access, mac, windows) {
+            case (.control, true, true): .both
+            case (.control, true, false): .toMac
+            case (.control, false, true): .toWindows
+            default: nil
+            }
         }
+        clipboard = selected(toMac, toWindows)
+        files = selected(filesToMac, filesToWindows)
+    }
+
+    private var fileNotice: String {
+        guard let files else { return "" }
+        return "\n\nFile clipboard: \(files.direction) for this session, if Windows allows it. Files are never shared automatically. Accept incoming copies into Union Received Files before putting them on your clipboard."
     }
 
     func confirmation(for build: LauncherBuild) -> String {
@@ -40,14 +51,14 @@ struct SessionRequest {
         }
         let input = "Keyboard and mouse input can reach the entire Windows desktop, including the foreground app. Wait for green in the viewer before typing."
         guard let clipboard else {
-            return input + " Control–Option–Escape pauses input. Clipboard off." + build.reconnectNotice
+            return input + " Control–Option–Escape pauses input. Plain text off." + fileNotice + build.reconnectNotice
         }
         return """
         \(input)
 
         Clipboard: \(clipboard.direction) for this session only, if Windows allows it. Newly copied plain text (up to 32 KiB) from any app is shared automatically and replaces the receiving clipboard. This can include passwords.
 
-        Leaving the picture does not pause sharing. Control–Option–Escape pauses input and sharing.\(build.reconnectNotice)
+        Leaving the picture does not pause sharing. Control–Option–Escape pauses input and sharing.\(fileNotice)\(build.reconnectNotice)
         """
     }
 
@@ -60,9 +71,9 @@ struct SessionRequest {
             input += "\nRed border: Windows pointer position is unconfirmed. Input is still sent. Stop typing and check the Surface."
         }
         guard let clipboard else {
-            return input + "\nClipboard off. Control–Option–Escape pauses input." + build.reconnectNotice
+            return input + "\nPlain text off. Control–Option–Escape pauses input." + fileNotice + build.reconnectNotice
         }
-        return input + "\nPlain text requested: \(clipboard.direction), even outside the picture. Control–Option–Escape pauses input and sharing." + build.reconnectNotice
+        return input + "\nPlain text requested: \(clipboard.direction), even outside the picture. Control–Option–Escape pauses input and sharing." + fileNotice + build.reconnectNotice
     }
 }
 
@@ -147,6 +158,7 @@ struct Peer: Equatable {
         if let clipboard = request.clipboard {
             arguments += ["--clipboard", clipboard.rawValue]
         }
+        if let files = request.files { arguments += ["--file-clipboard", files.rawValue] }
         arguments.append("--json")
         return arguments
     }

@@ -2,6 +2,8 @@
 pub mod callback;
 #[cfg(target_os = "macos")]
 mod clipboard;
+#[cfg(target_os = "macos")]
+mod files;
 pub mod h264;
 #[cfg(target_os = "macos")]
 pub mod interaction;

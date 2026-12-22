@@ -6,7 +6,7 @@ See the [Union roadmap](docs/roadmap.md) for the approved development order, lat
 
 ## Status: paired video and supervised interactive control verified at a 30 FPS ceiling
 
-[Phase A native feasibility](docs/validation/gate-a.md), [B1 loopback pairing](docs/validation/phase-b1-pairing.md), and [B2 loopback session transport](docs/validation/phase-b2-session.md) have passed. Control and plain-text clipboard sharing require separate opt-ins on **both** devices. File transfer is not enabled. See the [implementation plan](.hermes/plans/2026-12-14_102846-lean-native-remote-desktop.md) for what remains.
+[Phase A native feasibility](docs/validation/gate-a.md), [B1 loopback pairing](docs/validation/phase-b1-pairing.md), and [B2 loopback session transport](docs/validation/phase-b2-session.md) have passed. Control, plain-text clipboard and experimental file clipboard sharing require separate opt-ins. See the [implementation plan](.hermes/plans/2026-12-14_102846-lean-native-remote-desktop.md) for what remains.
 
 In a five-minute GPU control trial, the Surface published 4,077 frames at
 2496 × 1664. The Mac hardware-decoded and enqueued all of them. The operator
@@ -51,7 +51,7 @@ observe the system clipboard.
   Move out and back in, wait for green and make a fresh copy. Leaving the
   picture by itself releases input, not clipboard permission.
 - Only plain text is supported, up to 32 KiB of UTF-8 including line
-  breaks. No file or image transfer, formatted text, embedded NUL or
+  breaks. No image transfer, formatted text, embedded NUL or
   truncation. If two copies race, make a fresh copy in the intended direction.
 
 For a supervised check, start with different disposable text on each side.
@@ -63,6 +63,37 @@ session end. Check `live_view.clipboard` on Windows and the Mac Clipboard
 summary: sent counts acknowledged offers, received counts native writes,
 not application pastes. A successful video trial alone does not prove text
 sharing. Test reconnect and each one-way setting in new approved sessions.
+
+## File clipboard (experimental)
+
+File clipboard is off by default and independent of plain text. In **Interactive**,
+select the same **File clipboard** direction on both devices before approving.
+Both builds must support it. A reconnect needs fresh approval on both devices.
+For the CLI, add `--file-clipboard to-mac`, `--file-clipboard to-windows`, or
+`--file-clipboard both` after any `--clipboard` option and before the duration
+or `--json`. View only does not support it.
+
+1. Copy files or folders in Finder or Explorer. On that same device, choose
+   **Send copied files** in the Union File Clipboard panel. No clipboard file
+   selection is sampled or sent automatically.
+2. In the receiving panel, review the count and size and choose **Accept incoming
+   files**. The receiver saves copies to its local Union Received Files folder.
+   **Cancel receiving** declines the offer or cancels an incomplete copy.
+3. After verification, choose **Put received files on clipboard**, switch to a
+   destination folder in Finder or Explorer, then press **Command–V** or
+   **Control–V**. Union does not paste or inject keys. Use Copy, not Cut.
+
+The limit is 1,024 entries including folders, up to 32 levels deep and 1 GiB
+per offer. Links, special files, reparse points, network paths and nonportable
+names are rejected. Nothing is silently renamed or overwritten by Union.
+Cancel, a lost connection, a Windows desktop interruption, a video restart
+or the Mac pause chord stops an incomplete copy; sharing does not resume in
+that session after an interruption. Complete copies stay in
+`~/Library/Application Support/Union/Received Files` on Mac or
+`%LOCALAPPDATA%\Union\Received Files` on Windows. Remove them manually only after
+pasting and when nothing still references them. Ordinary Finder or Explorer
+collision handling applies to the eventual native paste. Live two-device
+Finder↔Explorer paste is not verified by the offline checks.
 
 ## Paired control (experimental)
 
@@ -267,7 +298,9 @@ Windows or policy blocks it, stop. Do not change protections to continue.
    launcher defaults to H.264, 24 Mbps, 60 fps. These settings stay fixed
    through reconnects. **Stop sharing** to change them. Both codecs
    require GPU conversion and hardware encoding and decoding. Leave
-   **Share clipboard** off or explicitly opt into plain text. Choose
+   **Share clipboard** off or explicitly opt into plain text. Choose any
+   **File clipboard** directions separately; they apply only to the first
+   connection of this Windows approval. Choose
    **Review sharing**. Review the desktop, clipboard and report destinations.
    The approved video settings are remembered; clipboard permission is
    locked only for this group. The Mac opts in per connection. Declining

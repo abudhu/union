@@ -129,7 +129,7 @@ fn supervise_session(
     } else {
         Admission::new()
     };
-    if args.access == Access::Control && args.clipboard.enabled() {
+    if args.access == Access::Control && (args.clipboard.enabled() || args.files.enabled()) {
         live.enable_clipboard();
     }
     let accept = Instant::now() + Duration::from_secs(admission_seconds(args.access));
@@ -183,11 +183,17 @@ fn supervise_session(
                  control,
                  #[cfg(target_arch = "aarch64")]
                  clipboard,
+                 #[cfg(target_arch = "aarch64")]
+                 files,
              },
              startup| {
                 #[cfg(target_arch = "aarch64")]
                 if let Some(link) = clipboard {
                     clipboard_owner = crate::live_clipboard::spawn(scope, authority, link).ok();
+                }
+                #[cfg(target_arch = "aarch64")]
+                if let Some(lane) = files {
+                    crate::files::spawn(scope, authority, lane);
                 }
                 let frequency =
                     qpc_frequency().map_err(|error| evidence("QPC frequency", error))?;
@@ -335,6 +341,8 @@ struct AdmittedLane {
     control: HostControl,
     #[cfg(target_arch = "aarch64")]
     clipboard: Option<union_net::ClipboardLink>,
+    #[cfg(target_arch = "aarch64")]
+    files: Option<union_net::files::FileLane>,
 }
 
 #[derive(Default)]
@@ -563,6 +571,8 @@ async fn session(
         } else {
             None
         };
+        #[cfg(target_arch = "aarch64")]
+        let files = data.file_sharing(args.files);
         let done = async { finished.await.ok() };
         let revoke = || live.revoke();
         let mut control = std::pin::pin!(async {
@@ -616,6 +626,8 @@ async fn session(
                 control: commands,
                 #[cfg(target_arch = "aarch64")]
                 clipboard,
+                #[cfg(target_arch = "aarch64")]
+                files,
             })
             .map_err(|_| "native owner stopped before lane handoff".to_owned())?;
         if args.seconds.is_none() {

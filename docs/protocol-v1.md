@@ -342,14 +342,26 @@ cleanup vectors are `must_use`; the caller owns them and must retain/retry any
 native release failures. Draining a ledger is not proof of actual native key
 release, and no native release behavior has been tested in B2.
 
-## Deferred manifest protocol (C4)
+## Optional file clipboard extension
 
-Before any authorization/open of destination files: receive declared bounded
-totals, pages of complete encoded control payload **at most 48 KiB**, then an
-end marker/digest; validate the complete manifest, hierarchy, IDs, totals and
-digest. Limits are **1024 entries**, **1 GiB per offer**, **depth 32**, checked
-before authorizing transfer. Reject incomplete pages, duplicates, missing
-parents and conflicting totals. No silent truncation. These are future C4
-requirements, **not implemented** by this subset; do not introduce an unbounded
-postcard `Vec` when adding manifest pages. File/media framing bounds above do
-not implement file authorization, chunks, clipboard, codecs, audio or drag.
+File clipboard requires an interactive session and separate opt-in on both
+endpoints. A client grants one host-initiated bidirectional stream only when
+opted in. The preface is `UF`, extension version `1`, extension identifier
+`0x08`, session ID (16 bytes), generation (u64 big endian) and a local direction
+mask (1 = send, 2 = receive). The peers intersect opposite permissions before
+sending any offers. This is separate from the base capabilities, DU/1 text,
+and the unidirectional video lane. View-only and ordinary sessions are unchanged.
+
+The File (`3`) header scopes every turn to the generation and exact sequence.
+Each client record permits one host response; peers do not pipeline turns.
+Records contain bounded manifest/transfer data, a decision, acknowledgement or
+idle marker. `OfferBegin` declares count and bytes, `OfferEntries` carries
+complete entries (pages no larger than 8 KiB), and `OfferEnd` carries SHA-256.
+The receiver validates the whole manifest, including names, parent hierarchy and
+totals (1,024 entries, 1 GiB, depth 32), before offering local approval. No
+absolute path crosses the wire. Only the authorized transfer can open staging.
+A chunk contains an offer ID, file ID and at most 8 KiB; completion requires
+exact byte count and SHA-256 per file, durable close, and a verified tree.
+Cancel, a stalled turn or a retired session/generation discards incomplete
+staging. There is no retry or resume across sessions. Clipboard publication of
+verified local copies remains a separate local action.

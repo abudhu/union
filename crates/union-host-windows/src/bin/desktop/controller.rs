@@ -1,5 +1,5 @@
 use super::{
-    session::{End, Group, LIMIT, Receipt, Session, Stage, Video},
+    session::{End, FileDirections, Group, LIMIT, Receipt, Session, Stage, Video},
     store::{self, Import, Profile, Store},
 };
 use serde::{Deserialize, Serialize};
@@ -32,6 +32,7 @@ enum Request {
         mbps: u8,
         fps: u8,
         clipboard: bool,
+        files: Option<FileDirections>,
     },
     Start {},
     Cancel {},
@@ -70,6 +71,7 @@ struct Snapshot<'a> {
     #[serde(flatten)]
     video: Video,
     clipboard: bool,
+    files: Option<FileDirections>,
     remaining: u8,
     saved: bool,
 }
@@ -92,6 +94,7 @@ impl<'a> Snapshot<'a> {
             reports: folder.and_then(Path::to_str).unwrap_or_default(),
             video: group.map_or(video, |g| g.video),
             clipboard: group.is_some_and(|g| g.clipboard),
+            files: group.and_then(|g| g.files),
             remaining: group.map_or(LIMIT, |g| g.remaining),
             saved: profile.is_some(),
         }
@@ -258,10 +261,16 @@ impl Controller {
         Ok(message)
     }
 
-    fn review(&mut self, video: Video, clipboard: bool) -> Result<String, &'static str> {
+    fn review(
+        &mut self,
+        video: Video,
+        clipboard: bool,
+        files: Option<FileDirections>,
+    ) -> Result<String, &'static str> {
         let p = self.profile.as_ref().ok_or(NO_MAC)?;
         self.store.peer(p)?;
-        let group = Group::review(video, clipboard)?;
+        let mut group = Group::review(video, clipboard)?;
+        group.files = files;
         let text = if clipboard {
             "New plain text copied in ANY app, including passwords, can replace either clipboard. The Mac must opt in each time."
         } else {
@@ -275,6 +284,10 @@ impl Controller {
             &p.pin[32..],
             self.store.local.display()
         );
+        if let Some(files) = files {
+            use std::fmt::Write;
+            write!(message, "\n\nFile clipboard: {} for the first connection only, if the Mac opts in. Copy deliberately in each direction. Accept incoming files into this account's Union Received Files, then separately put them on the clipboard.", files.description()).unwrap();
+        }
         if let Some(dir) = &self.shared {
             use std::fmt::Write;
             write!(
@@ -351,9 +364,10 @@ impl Controller {
                     mbps,
                     fps,
                     clipboard,
+                    files,
                 },
                 Phase::Idle,
-            ) => self.review(Video { codec, mbps, fps }, clipboard),
+            ) => self.review(Video { codec, mbps, fps }, clipboard, files),
             (Request::Start {}, Phase::Review(group)) => self.next(group),
             (Request::Cancel {} | Request::Stop {}, _) => {
                 Ok(if self.profile.is_some() { OFF } else { NO_MAC }.into())

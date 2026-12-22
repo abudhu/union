@@ -1560,6 +1560,7 @@ impl HostConnection<'_> {
                         // The viewer retires its text stream on receipt, before
                         // QUIC close. That reset must not look like a live fault.
                         self.data.fence_clipboard();
+                        self.data.fence_files();
                         self.runtime
                             .send(
                                 &self.owner,
@@ -3330,6 +3331,7 @@ impl ClientConnection {
                 .publish_generation(self.core.info().generation, || {});
         } else if matches!(update, ClientUpdate::ViewFinished(_)) {
             self.data.stop_clipboard();
+            self.data.fence_files();
         }
         Ok(update)
     }

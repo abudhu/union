@@ -85,7 +85,13 @@ struct Checks {
         let restored = LauncherPreset(info: ["UnionInteractiveTestPeer": trial])
         let reconnect = SessionRequest(restored.access(for: restored.restore(nil)!))
         precondition(!packaged.arguments(for: reconnect).contains("--clipboard"))
-        precondition(reconnect.admitted(for: .trial).contains("Clipboard off"))
+        precondition(reconnect.admitted(for: .trial).contains("Plain text off"))
+        precondition(!packaged.arguments(for: reconnect).contains("--file-clipboard"))
+        let files = SessionRequest(.control, filesToMac: true)
+        precondition(peer.arguments(for: files).suffix(3) == ["--file-clipboard", "to-mac", "--json"])
+        precondition(!peer.arguments(for: files).contains("--clipboard"))
+        precondition(files.confirmation(for: .desktop).contains("Files are never shared automatically"))
+        precondition(!peer.arguments(for: SessionRequest(.view, filesToWindows: true)).contains("--file-clipboard"))
         precondition(!reconnect.confirmation(for: .trial).contains("2 minutes"))
         for (key, value) in [("host", "172.32.0.1"), ("host", "172.16.0.9"), ("local", "127.0.0.1"),
                              ("host", "192.168.001.1"), ("port", "0"), ("port", "65536"), ("pin", "abcd"),
@@ -387,7 +393,7 @@ struct Checks {
         precondition(state.confirmation(canceled) == nil)
         let fresh = state.confirmation(current)!
         precondition(fresh.access == .control && !peer.arguments(for: fresh).contains("--clipboard"))
-        precondition(fresh.confirmation(for: .desktop).contains("Clipboard off"))
+        precondition(fresh.confirmation(for: .desktop).contains("Plain text off"))
         precondition(state.confirmation(current) == nil && state.ended(clean) == nil)
     }
 

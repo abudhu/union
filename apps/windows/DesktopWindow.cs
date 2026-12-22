@@ -17,6 +17,7 @@ internal sealed partial class DesktopWindow : Window
     private readonly Button import, forget, action;
     private readonly ComboBox codec, bitrate, frames;
     private readonly ToggleSwitch clipboard;
+    private readonly CheckBox filesToMac, filesToWindows;
     private readonly Expander details, video;
     private Snapshot? current;
     private bool waiting, closed;
@@ -37,6 +38,8 @@ internal sealed partial class DesktopWindow : Window
         action = Find<Button>("Action");
         details = Find<Expander>("Details");
         clipboard = Find<ToggleSwitch>("Clipboard");
+        filesToMac = Find<CheckBox>("FilesToMac");
+        filesToWindows = Find<CheckBox>("FilesToWindows");
         video = Find<Expander>("Video");
         // Expanding fires before the new controls contribute to the scroll extent.
         foreach (var section in new[] { details, video })
@@ -60,7 +63,9 @@ internal sealed partial class DesktopWindow : Window
         {
             if (current?.State == "idle")
                 await Send(new { op = "review", codec = codec.SelectedIndex == 0 ? "h264" : "hevc",
-                    mbps = Rates[bitrate.SelectedIndex], fps = frames.SelectedIndex == 0 ? 30 : 60, clipboard = clipboard.IsOn });
+                    mbps = Rates[bitrate.SelectedIndex], fps = frames.SelectedIndex == 0 ? 30 : 60, clipboard = clipboard.IsOn,
+                    files = (filesToMac.IsChecked == true, filesToWindows.IsChecked == true) switch
+                    { (true, true) => "both", (true, false) => "to-mac", (false, true) => "to-windows", _ => (string?)null } });
             else await Send(new { op = "stop" });
         };
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
@@ -154,7 +159,7 @@ internal sealed partial class DesktopWindow : Window
     private void EnableActions()
     {
         bool idle = !waiting && current?.State == "idle";
-        import.IsEnabled = forget.IsEnabled = clipboard.IsEnabled = video.IsEnabled = idle;
+        import.IsEnabled = forget.IsEnabled = clipboard.IsEnabled = filesToMac.IsEnabled = filesToWindows.IsEnabled = video.IsEnabled = idle;
         action.IsEnabled = idle && current!.Mac.Length > 0 || !waiting && current?.State is "ready" or "starting" or "connected" or "saving";
     }
 
@@ -169,6 +174,7 @@ internal sealed partial class DesktopWindow : Window
         details.IsExpanded = video.IsExpanded = clipboard.IsOn = false;
         details.Visibility = Visibility.Collapsed;
         Find<Border>("ClipboardCard").Visibility = Visibility.Collapsed;
+        Find<Border>("FilesCard").Visibility = Visibility.Collapsed;
         Label("Peer", "Connection unavailable");
         Label("Address", "");
         Label("Pin", "");
@@ -212,6 +218,8 @@ internal sealed partial class DesktopWindow : Window
         import.Content = paired ? "Change" : "Choose profile";
         action.Content = idle || reviewing ? "Review sharing" : "Stop sharing";
         clipboard.IsOn = snapshot.Clipboard;
+        filesToMac.IsChecked = snapshot.Files is "to-mac" or "both";
+        filesToWindows.IsChecked = snapshot.Files is "to-windows" or "both";
         codec.SelectedIndex = snapshot.Codec == "hevc" ? 1 : 0;
         bitrate.SelectedIndex = Array.IndexOf(Rates, snapshot.Mbps);
         frames.SelectedIndex = snapshot.Fps == 30 ? 0 : 1;

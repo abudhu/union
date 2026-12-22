@@ -12,6 +12,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod files;
 mod identity;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native_store;

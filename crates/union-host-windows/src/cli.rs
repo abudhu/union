@@ -19,7 +19,7 @@ union-host --pair-export <NEW_PUBLIC_CERT>
 union-host --check-host-lock
 union-host --check-host-desktop
 union-host --serve-view <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--seconds 60] --json
-union-host --serve-control <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--gpu-input [--codec h264|hevc] [--fps 30|60] [--mbps 8|12|16|24|40]] [--local-cursor] [--clipboard to-mac|to-windows|both] [--seconds N|--until-disconnect] --json
+union-host --serve-control <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--gpu-input [--codec h264|hevc] [--fps 30|60] [--mbps 8|12|16|24|40]] [--local-cursor] [--clipboard to-mac|to-windows|both] [--file-clipboard to-mac|to-windows|both] [--seconds N|--until-disconnect] --json
 
 No mode: no capture and exit 2. --probe explicitly consents to capture the
 selected monitor (default: primary). Monitor indices are zero-based in the
@@ -181,6 +181,7 @@ pub struct ViewArgs {
     pub bitrate: Bitrate,
     pub local_cursor: bool,
     pub clipboard: Directions,
+    pub files: Directions,
     pub seconds: Option<u64>,
 }
 
@@ -368,7 +369,15 @@ fn cert_path(value: &str) -> Result<PathBuf, String> {
 
 impl ViewArgs {
     pub(crate) fn clipboard_argument(&self) -> Option<&'static str> {
-        match (self.clipboard.send, self.clipboard.receive) {
+        Self::direction_argument(self.clipboard)
+    }
+
+    pub(crate) fn files_argument(&self) -> Option<&'static str> {
+        Self::direction_argument(self.files)
+    }
+
+    fn direction_argument(dir: Directions) -> Option<&'static str> {
+        match (dir.send, dir.receive) {
             (false, false) => None,
             (true, false) => Some("to-mac"),
             (false, true) => Some("to-windows"),
@@ -481,6 +490,21 @@ impl ViewArgs {
             }
             _ => (Directions::default(), tail),
         };
+        let (files, tail) = match tail {
+            [flag, value, rest @ ..] if flag == "--file-clipboard" && access == Access::Control => {
+                (
+                    Directions::parse(value, true)
+                        .ok_or("--file-clipboard requires to-mac, to-windows or both")?,
+                    rest,
+                )
+            }
+            [flag, ..] if flag == "--file-clipboard" => {
+                return Err(
+                    "expected --file-clipboard to-mac, to-windows or both in control mode".into(),
+                );
+            }
+            _ => (Directions::default(), tail),
+        };
         let seconds = match tail {
             [json] if json == "--json" => Some(FULL_VIEW_SECONDS),
             [flag, json]
@@ -517,6 +541,7 @@ impl ViewArgs {
             bitrate,
             local_cursor,
             clipboard,
+            files,
             seconds,
             client_cert: cert_path(client_cert)?,
             client_pin: client_pin
@@ -532,6 +557,39 @@ mod tests {
 
     fn parse(values: &[&str]) -> Result<ParseResult, String> {
         Args::parse(values.iter().map(|value| (*value).to_owned()))
+    }
+
+    #[test]
+    fn file_clipboard_consent_is_separate_directional_and_off_in_view() {
+        let base = [
+            "--serve-control",
+            "192.168.1.10:4433",
+            "192.168.1.11",
+            "mac.der",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--monitor-index",
+            "0",
+        ];
+        let parse_mode = |args: &[&str]| match parse(args).unwrap() {
+            ParseResult::Run(Args {
+                invocation: Invocation::ServeView(v),
+                ..
+            }) => v,
+            _ => panic!("expected live session"),
+        };
+        assert!(
+            !parse_mode(&[&base[..], &["--json"]].concat())
+                .files
+                .enabled()
+        );
+        let mut direction = [&base[..], &["--file-clipboard", "to-mac", "--json"]].concat();
+        let v = parse_mode(&direction);
+        assert!(v.files.send && !v.files.receive && !v.clipboard.enabled());
+        direction[0] = "--serve-view";
+        assert!(parse(&direction).is_err());
+        direction[0] = "--serve-control";
+        direction.splice(9..9, ["--file-clipboard", "both"]);
+        assert!(parse(&direction).is_err());
     }
 
     #[test]
