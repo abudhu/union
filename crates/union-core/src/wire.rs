@@ -15,6 +15,15 @@ pub const MAX_OFFER_FILE_BYTES: u32 = 1024 * 1024 * 1024;
 pub type SessionId = [u8; 16];
 pub type InstanceId = [u8; 16];
 
+/// Identifies the particular text write that a physical paste follows.
+/// Scoped to the control frame's session, generation and current input lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasteStamp {
+    pub source: u64,
+    pub target: u64,
+    pub id: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardFormat {
     Utf8,
@@ -27,6 +36,60 @@ pub enum DragPhase {
     Ready,
     Committed,
     Cancelled,
+}
+
+/// Minimum full trial and maximum read-only view duration.
+pub const FULL_VIEW_SECONDS: u64 = 60;
+/// Includes time to close the lid before ten minutes of sustained use.
+pub const MAX_CONTROL_SECONDS: u64 = 720;
+pub const CONTROL_ADMISSION_SECONDS: u64 = 120;
+
+/// Host-only evidence for an explicitly admitted view. This carries no authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewFinished {
+    pub session: SessionId,
+    pub requested_seconds: u64,
+    pub capture_elapsed_us: u64,
+    pub frames_published: u64,
+}
+
+impl ViewFinished {
+    pub fn is_full_trial(self) -> bool {
+        (FULL_VIEW_SECONDS..=MAX_CONTROL_SECONDS).contains(&self.requested_seconds)
+            && self.capture_elapsed_us >= self.requested_seconds * 1_000_000
+            && self.frames_published >= 2
+    }
+}
+
+/// Host-to-client outcome for a continuous input receiver.
+/// These acknowledge a lease transition, not native OS delivery.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InputReceipt {
+    Renewed(u64),
+    Released(u64),
+    /// Retired lease and inclusive pre-interruption video capture watermark.
+    DesktopPaused(u64, u64),
+    /// Same watermark with no host lease to retire.
+    DesktopUnavailable(u64),
+    /// Local outcome of a matching host CancelAcquire, never a bare wire receipt.
+    #[serde(skip)]
+    PictureUnavailable,
+}
+
+/// System pointers or a lease-local warning. Never carries coordinates,
+/// a process identity, bitmap or cursor handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CursorShape {
+    Arrow = 1,
+    Text,
+    Hand,
+    Cross,
+    Horizontal,
+    Vertical,
+    /// Repeated settled Windows positions differ from the requested point.
+    /// Advisory only; not evidence of elevation or permission to inject.
+    Unconfirmed,
 }
 
 /// Variant order and field order are protocol v1. Never silently reorder.
@@ -85,6 +148,8 @@ pub enum Control {
         session: SessionId,
         capabilities: u32,
     },
+    /// Client cancellation, or an interactive host declining this exact
+    /// request while the picture is unavailable.
     CancelAcquire {
         session: SessionId,
         request_id: u64,
@@ -116,6 +181,43 @@ pub enum Control {
         session: SessionId,
         generation: u64,
     },
+    ViewFinished(ViewFinished),
+    InputReceipt {
+        session: SessionId,
+        receipt: InputReceipt,
+    },
+    Text {
+        session: SessionId,
+        lease_id: u64,
+        scalar: u32,
+    },
+    Wheel {
+        session: SessionId,
+        lease_id: u64,
+        dx: i32,
+        dy: i32,
+    },
+    /// Interactive host only: accepted the exact ordered Release and drained
+    /// the input owner. Unlike Released this can never describe an expiry.
+    ReleaseAck {
+        session: SessionId,
+        lease_id: u64,
+    },
+    /// Interactive viewer and host exchange while a desktop is quiet.
+    /// Not an input heartbeat; cannot create or renew an input lease.
+    DesktopPulse {
+        session: SessionId,
+    },
+    Cursor {
+        session: SessionId,
+        lease_id: u64,
+        shape: CursorShape,
+    },
+    Paste {
+        session: SessionId,
+        lease_id: u64,
+        stamp: PasteStamp,
+    },
 }
 
 impl Control {
@@ -130,8 +232,24 @@ impl Control {
                 }
                 capabilities & !(CAP_VIDEO | CAP_INPUT) == 0
             }
+            Self::DesktopPulse { session } => session != [0; 16],
+            Self::Paste {
+                session,
+                lease_id,
+                stamp,
+            } => {
+                session != [0; 16]
+                    && lease_id != 0
+                    && stamp.id != 0
+                    && stamp.source != 0
+                    && stamp.target != 0
+            }
             Self::Heartbeat { session, lease_id }
+            | Self::Cursor {
+                session, lease_id, ..
+            }
             | Self::Release { session, lease_id }
+            | Self::ReleaseAck { session, lease_id }
             | Self::Key {
                 session, lease_id, ..
             }
@@ -141,6 +259,27 @@ impl Control {
             | Self::Pointer {
                 session, lease_id, ..
             } => session != [0; 16] && lease_id != 0,
+            Self::Text {
+                session,
+                lease_id,
+                scalar,
+            } => {
+                session != [0; 16]
+                    && lease_id != 0
+                    && char::from_u32(scalar).is_some_and(|c| !c.is_control())
+            }
+            Self::Wheel {
+                session,
+                lease_id,
+                dx,
+                dy,
+            } => {
+                session != [0; 16]
+                    && lease_id != 0
+                    && (dx, dy) != (0, 0)
+                    && dx.unsigned_abs() <= 12_000
+                    && dy.unsigned_abs() <= 12_000
+            }
             Self::Acquire {
                 session,
                 request_id,
@@ -154,7 +293,22 @@ impl Control {
                 request_id,
                 lease_id,
             } => session != [0; 16] && request_id != 0 && lease_id != 0,
-            Self::Pause { session } => session != [0; 16],
+            Self::Pause { session }
+            | Self::InputReceipt {
+                session,
+                receipt: InputReceipt::DesktopUnavailable(_),
+            } => session != [0; 16],
+            Self::InputReceipt {
+                receipt: InputReceipt::PictureUnavailable,
+                ..
+            } => false,
+            Self::InputReceipt {
+                session,
+                receipt:
+                    InputReceipt::Renewed(id)
+                    | InputReceipt::Released(id)
+                    | InputReceipt::DesktopPaused(id, _),
+            } => session != [0; 16] && id != 0,
             Self::Open {
                 version,
                 instance,
@@ -200,6 +354,12 @@ impl Control {
                 session,
                 generation,
             } => session != [0; 16] && generation != 0,
+            Self::ViewFinished(view) => {
+                view.session != [0; 16]
+                    && (1..=MAX_CONTROL_SECONDS).contains(&view.requested_seconds)
+                    && view.capture_elapsed_us != 0
+                    && view.frames_published != 0
+            }
         };
         if valid {
             Ok(())
@@ -276,6 +436,13 @@ impl ReceiveOrder {
     /// Gate before body dispatch (and preferably before reading it). A later
     /// malformed body terminates the stream; it must not reset this validator.
     pub fn accept(&mut self, header: &Header) -> Result<(), WireError> {
+        self.check(header)?;
+        self.last = Some(header.sequence);
+        Ok(())
+    }
+
+    /// Validate without consuming an order slot.
+    pub(crate) fn check(&self, header: &Header) -> Result<(), WireError> {
         header.validate()?;
         if header.kind != self.kind {
             return Err(WireError::WrongKind);
@@ -286,7 +453,6 @@ impl ReceiveOrder {
         if self.last.is_some_and(|last| header.sequence <= last) {
             return Err(WireError::StaleSequence);
         }
-        self.last = Some(header.sequence);
         Ok(())
     }
 }

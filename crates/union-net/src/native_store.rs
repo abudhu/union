@@ -6,6 +6,7 @@ use zeroize::Zeroizing;
 use crate::{Identity, IdentityError, Role, identity::MAX_CERT_DER_LEN};
 
 const SERVICE: &str = "org.union-remote-desktop.identity.v1";
+const SHIFT_TAP_SERVICE: &str = "org.union-remote-desktop.shift-tap.identity.v1";
 const MAGIC: &[u8] = b"UNION-ID\x01";
 const MAX_KEY_DER_LEN: usize = 384;
 // Includes both certificates and PKCS#8 keys without exceeding the Windows generic
@@ -32,7 +33,7 @@ impl NativeIdentityStore {
     /// Read and validate an identity. Absent, inaccessible and invalid records are
     /// errors; loading never generates an identity or writes the store.
     pub fn load(role: Role) -> Result<Identity, NativeStoreError> {
-        let entry = native_entry(role)?;
+        let entry = native_entry(SERVICE, role)?;
         let bytes = Zeroizing::new(entry.get_secret().map_err(store_error)?);
         decode(role, &bytes)
     }
@@ -43,21 +44,39 @@ impl NativeIdentityStore {
     /// the Windows account and policy. Do not treat this as machine-bound storage.
     pub fn save(identity: &Identity) -> Result<(), NativeStoreError> {
         let record = encode(identity)?;
-        native_entry(identity.public_peer().role())?
+        native_entry(SERVICE, identity.public_peer().role())?
             .set_secret(&record)
             .map_err(store_error)
     }
 }
 
-fn native_entry(role: Role) -> Result<Entry, NativeStoreError> {
+/// Separate trial-only role slots. No fallback to ordinary pairing.
+pub struct ShiftTapIdentityStore;
+
+impl ShiftTapIdentityStore {
+    pub fn load(role: Role) -> Result<Identity, NativeStoreError> {
+        let entry = native_entry(SHIFT_TAP_SERVICE, role)?;
+        let bytes = Zeroizing::new(entry.get_secret().map_err(store_error)?);
+        decode(role, &bytes)
+    }
+
+    pub(super) fn save(identity: &Identity) -> Result<(), NativeStoreError> {
+        let record = encode(identity)?;
+        native_entry(SHIFT_TAP_SERVICE, identity.public_peer().role())?
+            .set_secret(&record)
+            .map_err(store_error)
+    }
+}
+
+fn native_entry(service: &str, role: Role) -> Result<Entry, NativeStoreError> {
     let account = match role {
         Role::Host => "host",
         Role::Client => "client",
     };
     #[cfg(target_os = "macos")]
-    let credential = keyring::macos::MacCredential::new_with_target(None, SERVICE, account);
+    let credential = keyring::macos::MacCredential::new_with_target(None, service, account);
     #[cfg(target_os = "windows")]
-    let credential = keyring::windows::WinCredential::new_with_target(None, SERVICE, account);
+    let credential = keyring::windows::WinCredential::new_with_target(None, service, account);
     Ok(Entry::new_with_credential(Box::new(
         credential.map_err(store_error)?,
     )))

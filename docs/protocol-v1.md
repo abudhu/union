@@ -52,7 +52,7 @@ Semantic validation is applied on both send and receive. The decoder also
 revalidates kind, header version/length limits and exact body/header length.
 
 Postcard enum tags and unsigned integers use its varint representation; signed
-pointer integers use its signed representation (zigzag varints). Arrays are
+pointer and wheel integers use zigzag varints. Arrays are
 fixed-width with no length prefix. The following variant and field order is
 part of v1 and must not silently change:
 
@@ -75,6 +75,81 @@ part of v1 and must not silently change:
 | 14 | TransferAuthorize | session:[u8;16], offer_id:u64, ticket_id:u64 |
 | 15 | DragState | session:[u8;16], ticket_id:u64, phase |
 | 16 | GenerationChanged | session:[u8;16], generation:u64 |
+| 17 | ViewFinished | session:[u8;16], requested_seconds:u64, capture_elapsed_us:u64, frames_published:u64 |
+| 18 | InputReceipt | session:[u8;16], receipt (Renewed=0 or Released=1, then lease_id:u64; DesktopPaused=2 then lease_id:u64, through_capture_us:u64; DesktopUnavailable=3 then through_capture_us:u64) |
+| 19 | Text | session:[u8;16], lease_id:u64, scalar:u32 |
+| 20 | Wheel | session:[u8;16], lease_id:u64, dx:i32, dy:i32 |
+| 21 | ReleaseAck | session:[u8;16], lease_id:u64 |
+| 22 | DesktopPulse | session:[u8;16] |
+| 23 | Cursor | session:[u8;16], lease_id:u64, shape |
+| 24 | Paste | session:[u8;16], lease_id:u64, sender episode:u64, destination episode:u64, offer ID:u64 |
+
+`Cursor` is a coalesced host hint for the current generation and lease.
+The six system shapes retain their original tags. `Unconfirmed` (postcard
+index 6) indicates three consecutive settled pointer discrepancies. Once
+the lease has a pointer hint, a change can also arrive on the periodic
+eligibility sample. A hint never renews a lease, acknowledges an event or
+proves the foreground application's privilege level. Use matched builds.
+
+`Paste` represents a physical V down or repeat following a confirmed Mac
+text offer, not a request to type arbitrary text. It requires the interactive
+input lease, held Control, both current text episodes and the same installed
+offer and Windows clipboard sequence. A stale down is discarded. V up uses
+the normal physical ledger. This checks insertion, not when the target
+application reads the clipboard.
+
+`Text` and `Wheel` are client-to-host only, restricted at both ends to the
+in-memory input lab and paired control. They use the same session, generation, order and live
+lease checks as Pointer. Neither renews a lease nor creates a held input.
+Text carries one Unicode scalar value (not UTF-8 bytes); surrogates, values
+above U+10FFFF and control characters (U+0000–001F, U+007F–009F) are invalid.
+Wheel carries horizontal and vertical motion in units of 1/120 of a notch;
+each axis must be in −12,000..=12,000 and both cannot be zero. The logical
+receiver counts scalars without retaining text and accumulates signed wheel
+totals (saturating at i64 bounds). Only paired control routes these to Windows.
+The snapshot's `last_release` identifies the session, generation and lease
+of an accepted `Release` after its cleanup is applied. Other cleanup, including
+expiry, generation change and disconnect, clears this local witness.
+
+`ViewFinished` is the host's final-lane report for view-only and paired
+control. `InputReceipt` is host-only in the input lab and paired control,
+not enabled by the input capability alone. A confirmed heartbeat renews
+the corresponding active lease; release or watchdog expiry clears it. Late
+receipts consume their order slot without affecting any other lease.
+
+`DesktopPaused` is restricted to paired interactive control. It retires the
+matching lease when the original desktop stops accepting input. It can
+also settle a matching pending local release, but never confirms a voluntary
+leave. Unlike a temporary picture gap, it cancels automatic hover recovery.
+`DesktopUnavailable` is the paired-only notice when no host lease is
+active. It cancels any automatic re-entry and the viewer orders cancellation
+of a crossed Acquire. It cannot revoke an unrelated active lease.
+Both desktop notices fence every AU through the inclusive capture timestamp
+on the shared host video clock, including any already in flight. Only a
+strictly newer source can qualify for display after renderer removal.
+Use matched builds: older peers reject the unknown tags.
+
+Paired control negotiates `union-control/2` separately from the view-only
+profile and requires exactly video + input in both Open and Welcome. Pointer
+coordinates are zero-based pixels relative to the selected capture; a button
+or wheel action follows its own pointer position. The host supplies the
+physical desktop origin. A generation change retires the lease and requires
+fresh focus on the new picture. The host suspends input during video teardown
+and until the next generation's initial picture is published.
+
+In this profile only, a host can send `CancelAcquire` in response to an
+`Acquire` while the picture is unavailable. It echoes the session and
+request ID, consumes the request without issuing a lease and is not a
+release acknowledgement. A crossed refusal cannot cancel a later request.
+Desktop interruptions use the stronger desktop notices instead. The
+interactive profile has no fallback to revision 1, which lacked this reply.
+
+Only the paired control host sends `ReleaseAck`, after accepting an ordered
+Release for that lease and settling native release obligations. Watchdog
+expiry, cancellation and disconnect cannot stand in for that acknowledgement.
+A matching acknowledgement permits a still-current local focus return; it
+proves neither application delivery nor activation. Neither view-only peer
+sends the new input records.
 
 Button tags: Left=0, Right=1, Middle=2, X1=3, X2=4. Open and Welcome
 capabilities are video=1, input=2, bulk=4; zero is allowed, unknown bits are
@@ -108,6 +183,46 @@ its lease ID without restoring focus. `GenerationChanged` announces the exact
 successor in the previous generation; control sequences restart at 0 only
 after that transition.
 
+### Optional interactive text stream (DU/1)
+
+The host permits one additional client-initiated bidirectional stream only
+after interactive admission and explicit host consent. It has no input or
+file authority. Control and video never wait for text. The viewer requests
+a direction mask. The host returns its intersection with the local mask;
+empty or expanded permissions disable the optional stream. Bit 0 is
+Mac → Windows; bit 1 is Windows → Mac. Neither endpoint samples clipboard
+contents on connection. Each ready episode starts with a native counter.
+
+All integers are big endian. The 56-byte header is `DU`, version byte 1,
+tag byte, session ID (16 bytes), generation `u64`, sender episode `u64`,
+peer episode `u64`, ID `u64`, payload length `u32`. Only text can carry a
+payload. A final byte commits (1) or discards (0) the record. A canceled
+partial send can complete its declared length with zero padding and abort.
+
+| Tag | Meaning |
+| --- | --- |
+| 1 | Hello: ID is direction mask; both episodes zero |
+| 2, 3 | Paused or active: ID zero; nonzero sender episode, peer episode zero until learned |
+| 4 | Checkpoint: sample local changes before responding; never disclose unchanged text |
+| 5 | Text: 0–32,768 bytes UTF-8, no NUL; zero is valid empty text |
+| 6, 7 | Negative or positive receipt for the supplied ID; a checkpoint ends with tag 6 (no correlated text) |
+| 8 | Native baseline taken for these episodes, ID zero |
+
+Requests and offers use increasing, nonzero IDs within a sender episode.
+Both peers must announce active state and echo the other's episode in the
+current video generation, then exchange baseline confirmations before
+publishing changes. A pause, generation cut or expired peer state
+revokes pending text. Ordinary pointer exit is not a clipboard pause.
+A write requires a matching native counter and live authority at the
+destination. Only a confirmed new native generation earns a positive
+receipt; recording that generation suppresses echoes, not future copies of
+identical text. Neither transport acceptance nor a write receipt means an
+application consumed the clipboard. No clipboard activity renews an input
+lease. Session teardown retires the text stream without clearing clipboard
+contents. DU/1 uses no B2 `ClipboardOffer`, bulk or file-transfer records.
+
+### Video and bulk streams
+
 Video (host to client, once per generation) and bulk (one active lane per
 direction) use unidirectional QUIC streams, independently of control. Their
 25-byte preamble is one byte of kind (Video=2, Bulk=3), 16 session bytes, then
@@ -125,6 +240,18 @@ accept discards retained preamble candidates.
 | Concurrent incoming bidi/uni streams | Host 1/1; client 0/2 |
 | Send priorities (control/video/bulk) | 2/1/0 |
 | Idle timeout | 10 seconds |
+
+Host-to-viewer credit is bounded separately for the two LAN routes.
+View-only uses 64 KiB per stream and 192 KiB for the connection. Paired
+control uses 640 KiB per stream and 2 MiB for the connection. This allows a
+540 kB restart keyframe without waiting for a stream credit update while
+still backpressuring a 1.77 MB keyframe. Each connection limit applies
+to viewer receive credit and host send allowance, leaving 64 KiB beyond
+two video grants and, for control, one optional text stream grant. The
+reverse direction, B2 mixed sessions and tap route
+retain their own limits. This
+does not change the 16 KiB record body, control body cap, application
+deadlines or wire encoding. Local write completion is not peer delivery.
 
 Datagrams and audio are disabled. Priority schedules buffered data; it does
 not reserve bandwidth. Host retirement clears the published lease and drops

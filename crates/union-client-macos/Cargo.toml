@@ -5,8 +5,22 @@ edition = "2024"
 rust-version = "1.96"
 publish = false
 
-# Standalone while the Phase A workspace is assembled in parallel.
+# Standalone native package; uses the reviewed portable workspace as path deps.
 [workspace]
+
+# macOS release debug stripping can produce unloadable proc-macro dylibs.
+[profile.release.build-override]
+strip = "none"
+
+[dependencies]
+union-core = { path = "../union-core" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+union-net = { path = "../union-net" }
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["test-util"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -2,9 +2,14 @@
 //! No native execution evidence can be obtained from a macOS cargo check.
 #[path = "windows_encode.rs"]
 mod encoder;
+#[path = "windows_live.rs"]
+mod live;
 
-use crate::cli::{CaptureArgs, Invocation};
-use crate::report::{MftInfo, MonitorInfo, Report, Stage, after_capture_close};
+use crate::cli::{CaptureArgs, Invocation, Mode};
+use crate::report::{
+    LiveCandidate, MftInfo, MonitorInfo, Report, Stage, after_capture_close,
+    capture_queue::CapturePool, live_boundary::Permit,
+};
 use std::mem::size_of;
 use std::ptr;
 use std::time::{Duration, Instant};
@@ -99,11 +104,14 @@ impl Drop for MediaFoundation {
 }
 
 /// IMFActivate references and the array have different ownership obligations.
-struct Activations {
+struct Activations<'owner> {
     ptr: *mut Option<IMFActivate>,
     count: u32,
+    _runtime: std::marker::PhantomData<(&'owner ComMta, &'owner MediaFoundation)>,
+    stream_generation: u64,
+    stream_poisoned: bool,
 }
-impl Drop for Activations {
+impl Drop for Activations<'_> {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
@@ -155,18 +163,25 @@ fn attribute<T>(name: &str, result: Result<T>, errors: &mut Vec<String>) -> Opti
     }
 }
 
-fn inventory(report: &mut Report) -> Result<Activations> {
+fn enumerate_hardware_encoders<'owner>(
+    output_subtype: GUID,
+    _: &'owner ComMta,
+    _: &'owner MediaFoundation,
+) -> Result<Activations<'owner>> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_NV12,
     };
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
+        guidSubtype: output_subtype,
     };
     let mut array = Activations {
         ptr: ptr::null_mut(),
         count: 0,
+        _runtime: std::marker::PhantomData,
+        stream_generation: 0,
+        stream_poisoned: false,
     };
     unsafe {
         MFTEnumEx(
@@ -180,6 +195,32 @@ fn inventory(report: &mut Report) -> Result<Activations> {
     }
     if array.count > 0 && array.ptr.is_null() {
         return Err(unexpected("MFTEnumEx returned count with null array"));
+    }
+    Ok(array)
+}
+
+fn inventory<'owner>(
+    report: &mut Report,
+    com: &'owner ComMta,
+    mf: &'owner MediaFoundation,
+) -> Result<Activations<'owner>> {
+    // Once under the startup permit, before capture. Keep only the count;
+    // release all HEVC references here, without reading attributes or activating.
+    report.hardware_nv12_hevc_inventory =
+        crate::report::hevc_inventory::inventory(report.mode, || {
+            enumerate_hardware_encoders(MFVideoFormat_HEVC, com, mf)
+                .map(|array| array.count)
+                .map_err(|error| error.code().0)
+        });
+    let array = enumerate_hardware_encoders(MFVideoFormat_H264, com, mf)?;
+    let stream = matches!(
+        report.mode,
+        Mode::SyntheticStream | Mode::SyntheticVideoLoopback | Mode::ServeView | Mode::ServeControl
+    );
+    if stream && array.count > 16 {
+        return Err(unexpected(
+            "excessive hardware activation count for stream probe",
+        ));
     }
     for index in 0..array.count as usize {
         let activation = unsafe { &*array.ptr.add(index) }
@@ -197,11 +238,15 @@ fn inventory(report: &mut Report) -> Result<Activations> {
             attribute_string(activation, &MFT_FRIENDLY_NAME_Attribute),
             &mut errors,
         );
-        let hardware_url = attribute(
-            "MFT_ENUM_HARDWARE_URL_Attribute",
-            attribute_string(activation, &MFT_ENUM_HARDWARE_URL_Attribute),
-            &mut errors,
-        );
+        let hardware_url = if stream {
+            None
+        } else {
+            attribute(
+                "MFT_ENUM_HARDWARE_URL_Attribute",
+                attribute_string(activation, &MFT_ENUM_HARDWARE_URL_Attribute),
+                &mut errors,
+            )
+        };
         let async_transform = attribute(
             "MF_TRANSFORM_ASYNC",
             unsafe { activation.GetUINT32(&MF_TRANSFORM_ASYNC) }.map(|value| value != 0),
@@ -233,6 +278,32 @@ pub fn run(invocation: &Invocation, report: &mut Report) -> Option<Vec<u8>> {
     }
     report.architecture =
         Stage::succeeded("GetNativeSystemInfo reports ARM64; executable target_arch=aarch64");
+    if let Invocation::ServeView(view) = invocation {
+        live::run(view, report);
+        return None;
+    }
+    with_media(report, None, |activations, report| match invocation {
+        Invocation::Probe(capture) => {
+            run_capture(capture, activations, report);
+            None
+        }
+        Invocation::SyntheticFixture(_) => encode_synthetic(activations, report),
+        Invocation::SyntheticStream | Invocation::SyntheticVideoLoopback => {
+            encoder::stream_encoder::probe(activations, report);
+            None
+        }
+        Invocation::InventoryOnly => None,
+        Invocation::ServeView(_) => unreachable!("live mode owns admission before media setup"),
+    })
+    .flatten()
+    .filter(|_| report.synthetic_ready())
+}
+
+fn with_media<T>(
+    report: &mut Report,
+    startup: Option<Permit<'_>>,
+    work: impl FnOnce(&mut Activations<'_>, &mut Report) -> T,
+) -> Option<T> {
     let com = match ComMta::new() {
         Ok(value) => value,
         Err(error) => {
@@ -244,16 +315,24 @@ pub fn run(invocation: &Invocation, report: &mut Report) -> Option<Vec<u8>> {
         Ok(value) => value,
         Err(error) => {
             report.runtime = Stage::failed(evidence("MFStartup(LITE)", error));
+            drop(startup);
             drop(com);
             report.shutdown =
                 Stage::succeeded("CoUninitialize balanced COM; MFStartup did not succeed");
             return None;
         }
     };
-    report.runtime =
-        Stage::succeeded("COM MTA and MFStartup(LITE); no networking subsystem requested");
-    let fixture = match inventory(report) {
-        Ok(activations) => {
+    report.runtime = Stage::succeeded(
+        if report.mode == Mode::SyntheticVideoLoopback || report.mode.live() {
+            "COM MTA and MFStartup(LITE); QUIC driver is separate from Media Foundation"
+        } else {
+            "COM MTA and MFStartup(LITE); no networking subsystem requested"
+        },
+    );
+    let result = match inventory(report, &com, &mf) {
+        Ok(mut activations) => {
+            // Reserve synchronous startup only; streaming takes its own permits.
+            drop(startup);
             // Activation-store attributes are diagnostic only. In particular,
             // runtime ASYNC must be queried from the activated IMFTransform;
             // its absence on IMFActivate is not an inventory failure.
@@ -261,16 +340,10 @@ pub fn run(invocation: &Invocation, report: &mut Report) -> Option<Vec<u8>> {
                 "MFTEnumEx hardware VIDEO_ENCODER NV12 -> H264: {} entries; optional activation attributes may be unavailable; enumeration alone is not encoding proof",
                 report.hardware_mfts.len()
             ));
-            match invocation {
-                Invocation::Probe(capture) => {
-                    run_capture(capture, &activations, report);
-                    None
-                }
-                Invocation::SyntheticFixture(_) => encode_synthetic(&activations, report),
-                Invocation::InventoryOnly => None,
-            }
+            Some(work(&mut activations, report))
         }
         Err(error) => {
+            drop(startup);
             report.inventory = Stage::failed(evidence("MFTEnumEx", error));
             None
         }
@@ -283,7 +356,7 @@ pub fn run(invocation: &Invocation, report: &mut Report) -> Option<Vec<u8>> {
         report.cleanup_errors.push(evidence("MFShutdown", error));
     }
     report.finish_shutdown();
-    fixture.filter(|_| report.synthetic_ready())
+    result
 }
 
 fn run_capture(args: &CaptureArgs, activations: &Activations, report: &mut Report) {
@@ -370,6 +443,41 @@ struct CaptureResources {
     close_attempted: bool,
 }
 impl CaptureResources {
+    fn new(device: &IDirect3DDevice, size: windows::Graphics::SizeInt32) -> Result<Self> {
+        Ok(Self {
+            session: None,
+            pool: Direct3D11CaptureFramePool::CreateFreeThreaded(
+                device,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                CAPTURE_POOL_SIZE,
+                size,
+            )?,
+            close_attempted: false,
+        })
+    }
+
+    fn start<P>(
+        &mut self,
+        item: &GraphicsCaptureItem,
+        local_cursor: bool,
+        admit: impl Fn() -> Result<P>,
+    ) -> Result<()> {
+        self.session = Some({
+            let _permit = admit()?;
+            self.pool.CreateCaptureSession(item)?
+        });
+        let session = self.session.as_ref().expect("session just created");
+        if local_cursor {
+            let _permit = admit()?;
+            session.SetIsCursorCaptureEnabled(false)?;
+            if session.IsCursorCaptureEnabled()? {
+                return Err(unexpected("capture did not disable the composited cursor"));
+            }
+        }
+        let _permit = admit()?;
+        session.StartCapture()
+    }
+
     fn finish<T>(&mut self, capture: Result<T>, errors: &mut Vec<String>) -> Result<Option<T>> {
         self.close_attempted = true;
         let copied = capture.is_ok();
@@ -419,7 +527,6 @@ fn try_frame(pool: &Direct3D11CaptureFramePool) -> Result<Option<Direct3D11Captu
 
 struct OwnedCapture {
     texture: ID3D11Texture2D,
-    device: ID3D11Device,
     context: ID3D11DeviceContext,
 }
 
@@ -428,85 +535,157 @@ fn capture_owned(
     report: &mut Report,
     deadline: Instant,
 ) -> Result<Option<OwnedCapture>> {
-    let _winrt = WinRtMta::new()?;
-    if !GraphicsCaptureSession::IsSupported()? {
-        return Err(Error::new(
-            windows::Win32::Foundation::E_NOTIMPL,
-            "WGC IsSupported=false (policy/OS/session may prohibit capture)",
-        ));
+    let (mut source, ()) = CaptureSource::prepare(args.monitor_index, report, false, |_| Ok(()))?;
+    let result = (|| {
+        source.start(|| Ok(()))?;
+        while Instant::now() < deadline {
+            if source
+                .with_candidate(
+                    report,
+                    false,
+                    || Ok(Some(())),
+                    |_, _| Ok(()),
+                    |source, (frame, _), (), report| {
+                        source.copy(
+                            frame,
+                            Instant::now() + Duration::from_millis(500),
+                            &|| Ok(()),
+                            report,
+                        )?;
+                        Ok(Some(LiveCandidate::Copied(())))
+                    },
+                )?
+                .is_some()
+            {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        report.stop_reason = Some("capture_deadline_without_frame".into());
+        Err(unexpected("no real frames copied before capture deadline"))
+    })();
+    let closed = source
+        .resources
+        .finish(result, &mut report.cleanup_errors)?;
+    if closed.is_none() {
+        return Ok(None);
     }
-    let mut monitors = MonitorEnumeration::default();
-    let enumerated = unsafe {
-        EnumDisplayMonitors(
-            None,
-            None,
-            Some(monitor_callback),
-            LPARAM((&mut monitors as *mut MonitorEnumeration) as isize),
-        )
-    };
-    report.monitors = monitors.information;
-    if let Some(error) = monitors.error {
-        return Err(unexpected(&error));
+    let texture = source
+        .owned
+        .take()
+        .ok_or_else(|| unexpected("missing owned capture texture"))?;
+    Ok(Some(OwnedCapture {
+        texture,
+        context: source.context.clone(),
+    }))
+}
+
+const CAPTURE_POOL_SIZE: i32 = 2;
+
+// Own the pool, session and serial immediate context on the native thread.
+// WinRT is declared last so capture references drop before its apartment guard.
+struct CaptureSource {
+    resources: CaptureResources,
+    monitor: HMONITOR,
+    item: GraphicsCaptureItem,
+    close_notice: Option<(i64, std::sync::mpsc::Receiver<()>)>,
+    size: windows::Graphics::SizeInt32,
+    owned: Option<ID3D11Texture2D>,
+    query: ID3D11Query,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    winrt_device: IDirect3DDevice,
+    gpu_input: bool,
+    local_cursor: bool,
+    _winrt: WinRtMta,
+}
+
+impl CapturePool for CaptureSource {
+    type Frame = (Direct3D11CaptureFrame, Instant);
+    type Error = Error;
+
+    fn dequeue(&mut self) -> Result<Option<Self::Frame>> {
+        Ok(try_frame(&self.resources.pool)?.map(|frame| (frame, Instant::now())))
     }
-    if !enumerated.as_bool() {
-        return Err(Error::from_win32());
+
+    fn close((frame, _): Self::Frame) -> Result<()> {
+        frame.Close()
     }
-    let selected = match args.monitor_index {
-        Some(index) if index < monitors.handles.len() => index,
-        Some(_) => return Err(unexpected("--monitor-index out of range; see monitors")),
-        None => report
-            .monitors
-            .iter()
-            .position(|monitor| monitor.primary)
-            .ok_or_else(|| unexpected("no primary monitor"))?,
-    };
-    report.selected_monitor_index = Some(selected);
-    let interop: IGraphicsCaptureItemInterop =
-        windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-    let item: GraphicsCaptureItem =
-        unsafe { interop.CreateForMonitor(monitors.handles[selected])? };
-    let size = item.Size()?;
-    if size.Width <= 0 || size.Height <= 0 {
-        return Err(unexpected("capture item has empty dimensions"));
-    }
-    let mut device = None;
-    let mut context = None;
-    unsafe {
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )?;
-    }
-    let device = device.ok_or_else(|| unexpected("D3D11CreateDevice returned no device"))?;
-    let context = context.ok_or_else(|| unexpected("D3D11CreateDevice returned no context"))?;
-    let dxgi: IDXGIDevice = device.cast()?;
-    let winrt_device: IDirect3DDevice =
-        unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
-    let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-        &winrt_device,
-        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-        2,
-        size,
-    )?;
-    let mut resources = CaptureResources {
-        session: None,
-        pool,
-        close_attempted: false,
-    };
-    let outcome = (|| {
-        resources.session = Some(resources.pool.CreateCaptureSession(&item)?);
-        resources
-            .session
-            .as_ref()
-            .expect("session just created")
-            .StartCapture()?;
+}
+
+impl CaptureSource {
+    fn prepare<T>(
+        monitor_index: Option<usize>,
+        report: &mut Report,
+        gpu_input: bool,
+        validate: impl FnOnce(windows::Graphics::SizeInt32) -> Result<T>,
+    ) -> Result<(Self, T)> {
+        let winrt = WinRtMta::new()?;
+        if !GraphicsCaptureSession::IsSupported()? {
+            return Err(Error::new(
+                windows::Win32::Foundation::E_NOTIMPL,
+                "WGC IsSupported=false (policy/OS/session may prohibit capture)",
+            ));
+        }
+        let mut monitors = MonitorEnumeration::default();
+        let enumerated = unsafe {
+            EnumDisplayMonitors(
+                None,
+                None,
+                Some(monitor_callback),
+                LPARAM((&mut monitors as *mut MonitorEnumeration) as isize),
+            )
+        };
+        report.monitors = monitors.information;
+        if let Some(error) = monitors.error {
+            return Err(unexpected(&error));
+        }
+        if !enumerated.as_bool() {
+            return Err(Error::from_win32());
+        }
+        let selected = match monitor_index {
+            Some(index) if index < monitors.handles.len() => index,
+            Some(_) => return Err(unexpected("--monitor-index out of range; see monitors")),
+            None => report
+                .monitors
+                .iter()
+                .position(|monitor| monitor.primary)
+                .ok_or_else(|| unexpected("no primary monitor"))?,
+        };
+        report.selected_monitor_index = Some(selected);
+        let interop: IGraphicsCaptureItemInterop =
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+        let item: GraphicsCaptureItem =
+            unsafe { interop.CreateForMonitor(monitors.handles[selected])? };
+        let size = item.Size()?;
+        if size.Width <= 0 || size.Height <= 0 {
+            return Err(unexpected("capture item has empty dimensions"));
+        }
+        let validated_size = validate(size)?;
+        let mut device = None;
+        let mut context = None;
+        let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        if gpu_input {
+            flags |= D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        }
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )?;
+        }
+        let device = device.ok_or_else(|| unexpected("D3D11CreateDevice returned no device"))?;
+        let context = context.ok_or_else(|| unexpected("D3D11CreateDevice returned no context"))?;
+        let dxgi: IDXGIDevice = device.cast()?;
+        let winrt_device: IDirect3DDevice =
+            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
         let mut query = None;
         unsafe {
             device.CreateQuery(
@@ -518,49 +697,220 @@ fn capture_owned(
             )?;
         }
         let query = query.ok_or_else(|| unexpected("CreateQuery returned no event query"))?;
-        let mut owned: Option<ID3D11Texture2D> = None;
-        while Instant::now() < deadline {
-            let Some(frame) = try_frame(&resources.pool)? else {
-                std::thread::sleep(Duration::from_millis(4));
-                continue;
-            };
-            report.capture_frames_received += 1;
-            let copied = copy_frame(&frame, &device, &context, &query, &mut owned, report);
-            // Every source surface/texture borrow has ended inside copy_frame.
-            // Release the WGC lease before CPU conversion or encoding can see
-            // our owned texture. A failed Close prevents all downstream use.
-            let closed = frame.Close();
-            drop(frame);
-            if let Err(error) = &closed {
-                report
-                    .cleanup_errors
-                    .push(evidence("CaptureFrame.Close", error));
-            } else {
-                report.capture_frames_released += 1;
-            }
-            copied?;
-            if closed.is_err() {
-                return Err(unexpected("frame close failed"));
-            }
-            return owned.ok_or_else(|| unexpected("missing owned capture texture"));
+        let resources = CaptureResources::new(&winrt_device, size)?;
+        Ok((
+            Self {
+                resources,
+                item,
+                monitor: monitors.handles[selected],
+                size,
+                close_notice: None,
+                owned: None,
+                query,
+                device,
+                context,
+                winrt_device,
+                gpu_input,
+                local_cursor: report
+                    .live_view
+                    .as_ref()
+                    .is_some_and(|live| live.local_cursor),
+                _winrt: winrt,
+            },
+            validated_size,
+        ))
+    }
+
+    fn watch_item(&mut self, closed: impl Fn() + Send + 'static) -> Result<()> {
+        use windows::Foundation::TypedEventHandler;
+        // The last COM reference to the delegate owns the only sender.
+        // Disconnect, not just RemoveClosed, proves the delegate is gone.
+        let (lifetime, released) = std::sync::mpsc::channel();
+        let handler = TypedEventHandler::<GraphicsCaptureItem, windows::core::IInspectable>::new(
+            move |_, _| {
+                let _keep_alive = &lifetime;
+                closed(); // Atomic store only. No locks, WinRT calls or unwind.
+                Ok(())
+            },
+        );
+        let token = self.item.Closed(&handler)?;
+        self.close_notice = Some((token, released));
+        Ok(())
+    }
+
+    fn unwatch_item(&mut self, errors: &mut Vec<String>) -> bool {
+        let Some((token, released)) = self.close_notice.take() else {
+            return true;
+        };
+        if let Err(error) = self.item.RemoveClosed(token) {
+            errors.push(evidence("GraphicsCaptureItem.RemoveClosed", error));
+            return false;
         }
-        report.stop_reason = Some("capture_deadline_without_frame".into());
-        Err(unexpected("no real frames copied before capture deadline"))
-    })();
-    let texture = resources.finish(outcome, &mut report.cleanup_errors)?;
-    // On return the pool, WinRT device wrapper, capture item and apartment
-    // guard are dropped. The independent D3D copy and device/context may escape.
-    Ok(texture.map(|texture| OwnedCapture {
-        texture,
-        device,
-        context,
-    }))
+        if !matches!(
+            released.recv_timeout(Duration::from_millis(500)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ) {
+            errors.push("capture item callback did not quiesce".into());
+            return false;
+        }
+        true
+    }
+
+    fn start<P>(&mut self, admit: impl Fn() -> Result<P>) -> Result<()> {
+        self.resources.start(&self.item, self.local_cursor, admit)
+    }
+
+    /// Only between leases. Bind to the original capture item and device,
+    /// never reselect a display by index or reset the QPC watermark.
+    fn refresh<P>(
+        &mut self,
+        admit: impl Fn() -> Result<P>,
+        errors: &mut Vec<String>,
+    ) -> Result<()> {
+        let mut next = {
+            let _permit = admit()?;
+            CaptureResources::new(&self.winrt_device, self.size)?
+        };
+        if let Err(error) = next.start(&self.item, self.local_cursor, admit) {
+            let _ = next.finish::<()>(Err(unexpected("refresh abandoned")), errors);
+            return Err(error);
+        }
+        let mut old = std::mem::replace(&mut self.resources, next);
+        if old.close_attempted {
+            // A verified desktop pause closed both resources before return.
+            return Ok(());
+        }
+        old.finish(Ok(()), errors)?
+            .ok_or_else(|| unexpected("previous WGC session did not close"))
+    }
+
+    fn with_frame<T, P>(
+        &mut self,
+        report: &mut Report,
+        latest: bool,
+        admit: impl Fn() -> Result<Option<P>>,
+        handle: impl FnMut(
+            &mut Self,
+            &(Direct3D11CaptureFrame, Instant),
+            i64,
+            &mut Report,
+        ) -> Result<Option<LiveCandidate<T>>>,
+    ) -> Result<Option<LiveCandidate<T>>> {
+        self.with_candidate(
+            report,
+            latest,
+            admit,
+            |source, (frame, _)| {
+                live::check_source_size(source, frame.ContentSize()?)?;
+                Ok(frame.SystemRelativeTime()?.Duration)
+            },
+            handle,
+        )
+    }
+
+    fn copy<P>(
+        &mut self,
+        frame: &Direct3D11CaptureFrame,
+        gpu_deadline: Instant,
+        admit: &impl Fn() -> Result<P>,
+        report: &mut Report,
+    ) -> Result<()> {
+        let content = frame.ContentSize()?;
+        let surface = frame.Surface()?;
+        let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
+        let source: ID3D11Texture2D = unsafe { access.GetInterface()? };
+        let mut description = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            source.GetDesc(&mut description);
+        }
+        if content.Width != self.size.Width
+            || content.Height != self.size.Height
+            || content.Width as u32 != description.Width
+            || content.Height as u32 != description.Height
+        {
+            return Err(unexpected(
+                "empty or resized frame; dynamic resize/recreation not implemented",
+            ));
+        }
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+        if description.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            || description.ArraySize != 1
+            || description.MipLevels != 1
+            || description.SampleDesc.Count != 1
+        {
+            return Err(unexpected(
+                "unsupported capture texture layout; expected single-plane BGRA8",
+            ));
+        }
+        if self.owned.is_none() {
+            let _permit = admit()?;
+            // The GPU path never maps WGC pixels. The protected immediate
+            // context orders reuse of this BGRA target after the prior blit
+            // to a separate NV12 allocator lease, even while MF encodes it.
+            if self.gpu_input {
+                description.Usage = D3D11_USAGE_DEFAULT;
+                description.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
+                description.CPUAccessFlags = 0;
+            } else {
+                description.Usage = D3D11_USAGE_STAGING;
+                description.BindFlags = 0;
+                description.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            }
+            description.MiscFlags = 0;
+            unsafe {
+                self.device
+                    .CreateTexture2D(&description, None, Some(&mut self.owned))?;
+            }
+        }
+        let texture = self
+            .owned
+            .as_ref()
+            .ok_or_else(|| unexpected("CreateTexture2D returned no owned texture"))?;
+        {
+            let _permit = admit()?;
+            unsafe {
+                self.context.CopyResource(texture, &source);
+                self.context.End(&self.query);
+                self.context.Flush();
+            }
+        }
+        // Give an already-started copy its bounded wait even if authority is
+        // lost mid-copy: the WGC lease must survive until the GPU stops using it.
+        loop {
+            let mut complete = BOOL(0);
+            unsafe {
+                self.context.GetData(
+                    &self.query,
+                    Some((&mut complete as *mut BOOL).cast()),
+                    size_of::<BOOL>() as u32,
+                    0,
+                )?;
+            }
+            if complete.as_bool() {
+                break;
+            }
+            let remaining = gpu_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(unexpected(
+                    "GPU copy did not complete before bounded deadline",
+                ));
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(1)));
+        }
+        report.copy_gpu_completions += 1;
+        report.capture_frames_copied += 1;
+        report.last_frame_width = Some(description.Width);
+        report.last_frame_height = Some(description.Height);
+        report
+            .capture_pixel_format
+            .get_or_insert_with(|| "BGRA8".into());
+        Ok(())
+    }
 }
 
 fn encode_owned(captured: &OwnedCapture, activations: &Activations, report: &mut Report) {
     let deadline = Instant::now() + Duration::from_secs(5);
     match encoder::encode_captured(
-        &captured.device,
         &captured.context,
         &captured.texture,
         activations,
@@ -578,92 +928,4 @@ fn encode_owned(captured: &OwnedCapture, activations: &Activations, report: &mut
             report.stop_reason = Some("encoding_error".into());
         }
     }
-}
-
-fn copy_frame(
-    frame: &Direct3D11CaptureFrame,
-    device: &ID3D11Device,
-    context: &ID3D11DeviceContext,
-    query: &ID3D11Query,
-    owned: &mut Option<ID3D11Texture2D>,
-    report: &mut Report,
-) -> Result<()> {
-    let content = frame.ContentSize()?;
-    let surface = frame.Surface()?;
-    let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
-    let source: ID3D11Texture2D = unsafe { access.GetInterface()? };
-    let mut description = D3D11_TEXTURE2D_DESC::default();
-    unsafe {
-        source.GetDesc(&mut description);
-    }
-    if content.Width <= 0
-        || content.Height <= 0
-        || content.Width as u32 != description.Width
-        || content.Height as u32 != description.Height
-    {
-        return Err(unexpected(
-            "empty or resized frame; dynamic resize/recreation not implemented",
-        ));
-    }
-    if let Some(texture) = owned.as_ref() {
-        let mut prior = D3D11_TEXTURE2D_DESC::default();
-        unsafe {
-            texture.GetDesc(&mut prior);
-        }
-        if prior.Width != description.Width
-            || prior.Height != description.Height
-            || prior.Format != description.Format
-        {
-            return Err(unexpected(
-                "texture layout changed; recreation not implemented",
-            ));
-        }
-    } else {
-        description.Usage = D3D11_USAGE_DEFAULT;
-        description.BindFlags = 0;
-        description.CPUAccessFlags = 0;
-        description.MiscFlags = 0;
-        unsafe {
-            device.CreateTexture2D(&description, None, Some(owned))?;
-        }
-    }
-    let texture = owned
-        .as_ref()
-        .ok_or_else(|| unexpected("CreateTexture2D returned no owned texture"))?;
-    unsafe {
-        context.CopyResource(texture, &source);
-        context.End(query);
-        context.Flush();
-    }
-    // GetData's projection discards S_FALSE; use the EVENT's BOOL payload so
-    // S_FALSE cannot be mistaken for GPU completion. No CPU pixel readback.
-    // Finish an already accepted frame within a bounded grace period, rather
-    // than randomly failing a good copy that began at the capture cutoff.
-    let gpu_deadline = Instant::now() + Duration::from_millis(500);
-    loop {
-        let mut complete = BOOL(0);
-        unsafe {
-            context.GetData(
-                query,
-                Some((&mut complete as *mut BOOL).cast()),
-                size_of::<BOOL>() as u32,
-                0,
-            )?;
-        }
-        if complete.as_bool() {
-            break;
-        }
-        if Instant::now() >= gpu_deadline {
-            return Err(unexpected(
-                "GPU copy did not complete before bounded deadline",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    report.copy_gpu_completions += 1;
-    report.capture_frames_copied += 1;
-    report.last_frame_width = Some(description.Width);
-    report.last_frame_height = Some(description.Height);
-    report.capture_pixel_format = Some("BGRA8".into());
-    Ok(())
 }

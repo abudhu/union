@@ -101,6 +101,11 @@ impl BgraLayout {
         Ok(self)
     }
 
+    pub fn nv12_len(self) -> usize {
+        // Both dimensions are even, checked and bounded at construction.
+        self.width * self.height * 3 / 2
+    }
+
     pub fn active_row(self, index: usize) -> Option<std::ops::Range<usize>> {
         // The layout check bounds both the offset and end by pitch*height.
         (index < self.height).then(|| {
@@ -125,52 +130,69 @@ pub fn bgra_to_nv12(
 /// No scaling, cropping, odd-dimension padding or performance claims.
 pub fn bgra_rows_to_nv12<'a>(
     layout: BgraLayout,
-    mut row: impl FnMut(usize) -> Option<&'a [u8]>,
+    row: impl FnMut(usize) -> Option<&'a [u8]>,
 ) -> Result<Vec<u8>, &'static str> {
+    let mut nv12 = vec![0; layout.nv12_len()];
+    convert_rows(layout, row, &mut nv12, std::convert::identity)?;
+    Ok(nv12)
+}
+
+/// Write every Y and interleaved UV byte, including when the destination is
+/// uninitialized MF storage. On error the caller must discard the entire input.
+pub fn write_nv12<'a>(
+    layout: BgraLayout,
+    row: impl FnMut(usize) -> Option<&'a [u8]>,
+    nv12: &mut [std::mem::MaybeUninit<u8>],
+) -> Result<(), &'static str> {
+    convert_rows(layout, row, nv12, std::mem::MaybeUninit::new)
+}
+
+fn convert_rows<'a, B>(
+    layout: BgraLayout,
+    mut row: impl FnMut(usize) -> Option<&'a [u8]>,
+    nv12: &mut [B],
+    byte: impl Fn(u8) -> B,
+) -> Result<(), &'static str> {
+    if nv12.len() != layout.nv12_len() {
+        return Err("wrong NV12 destination length");
+    }
     let (w, h) = (layout.width, layout.height);
     let mut active_row = |index| {
         row(index)
             .filter(|bytes| bytes.len() == layout.row_bytes)
             .ok_or("missing or incorrectly sized active BGRA row")
     };
-    let mut nv12 = vec![0; w * h * 3 / 2];
-    let quantize = |value: i32, offset: i32, shift: u32| -> u8 {
-        ((value + (1 << (shift - 1))) / (1 << shift) + offset)
-            .clamp(16, if offset == 16 { 235 } else { 240 }) as u8
-    };
+    let (luma, uv) = nv12.split_at_mut(w * h);
     // Use arithmetic shift, not truncation toward zero, for signed chroma.
     let chroma = |value: i32| -> u8 { (((value + 131_072) >> 18) + 128).clamp(16, 240) as u8 };
     for y in (0..h).step_by(2) {
         let rows = [active_row(y)?, active_row(y + 1)?];
         for (dy, row) in rows.iter().enumerate() {
-            for (x, p) in row.chunks_exact(4).enumerate() {
-                nv12[(y + dy) * w + x] = quantize(
-                    11966 * p[2] as i32 + 40254 * p[1] as i32 + 4064 * p[0] as i32,
-                    16,
-                    16,
-                );
+            let start = (y + dy) * w;
+            for (out, p) in luma[start..start + w].iter_mut().zip(row.chunks_exact(4)) {
+                let value = 11966 * p[2] as i32 + 40254 * p[1] as i32 + 4064 * p[0] as i32;
+                *out = byte((((value + 32768) >> 16) + 16) as u8);
             }
         }
-        for x in (0..w).step_by(2) {
-            let (mut r, mut g, mut b) = (0, 0, 0);
-            for row in rows {
-                for p in row[x * 4..(x + 2) * 4].chunks_exact(4) {
-                    r += p[2] as i32;
-                    g += p[1] as i32;
-                    b += p[0] as i32;
-                }
-            }
-            let uv = w * h + (y / 2) * w + x;
-            nv12[uv] = chroma(-6596 * r - 22189 * g + 28785 * b);
-            nv12[uv + 1] = chroma(28785 * r - 26145 * g - 2640 * b);
+        let start = (y / 2) * w;
+        for ((pair, a), b) in uv[start..start + w]
+            .chunks_exact_mut(2)
+            .zip(rows[0].chunks_exact(8))
+            .zip(rows[1].chunks_exact(8))
+        {
+            let sum = |i: usize| a[i] as i32 + a[i + 4] as i32 + b[i] as i32 + b[i + 4] as i32;
+            let (r, g, b) = (sum(2), sum(1), sum(0));
+            pair[0] = byte(chroma(-6596 * r - 22189 * g + 28785 * b));
+            pair[1] = byte(chroma(28785 * r - 26145 * g - 2640 * b));
         }
     }
-    Ok(nv12)
+    Ok(())
 }
 
 #[derive(Debug)]
 pub struct ParsedH264<'a> {
     pub layout: &'static str,
+    pub nals: Vec<&'a [u8]>,
     pub nal_types: Vec<u8>,
     pub sps: Vec<Vec<u8>>,
     pub pps: Vec<Vec<u8>>,
@@ -304,12 +326,13 @@ pub fn parse_h264(
     }
     let mut parsed = ParsedH264 {
         layout,
+        nals: Vec::new(),
         nal_types: Vec::new(),
         sps: Vec::new(),
         pps: Vec::new(),
         first_idr: None,
     };
-    for nal in nals {
+    for &nal in &nals {
         let kind = nal[0] & 31;
         parsed.nal_types.push(kind);
         if kind == 7 {
@@ -322,6 +345,7 @@ pub fn parse_h264(
             parsed.first_idr = Some(nal);
         }
     }
+    parsed.nals = nals;
     Ok(parsed)
 }
 
@@ -435,6 +459,8 @@ impl EncodeState {
     }
 }
 
+const SURFACE_QUALCOMM_H264_CLSID: u128 = 0x7790_EE16_08E3_426D_AADA_F967_7430_8EA1;
+
 pub fn validate_need_input_stream(
     encoder_clsid: u128,
     input_count: u32,
@@ -446,11 +472,65 @@ pub fn validate_need_input_stream(
         Some(_) => Err("NeedInput stream ID mismatch"),
         // The Surface's Qualcomm H.264 transform omitted the required ID.
         // Route only to the uniquely negotiated input of that exact MFT.
-        None if input_count == 1 && encoder_clsid == 0x7790_EE16_08E3_426D_AADA_F967_7430_8EA1 => {
-            Ok(())
-        }
+        None if input_count == 1 && encoder_clsid == SURFACE_QUALCOMM_H264_CLSID => Ok(()),
         None => Err("NeedInput missing required input stream ID"),
     }
+}
+
+pub const CAMERA_RECORD_VALUE: u32 = 5;
+
+#[derive(Clone, Copy)]
+pub enum CameraRecordReadback {
+    Ui4(u32),
+    OtherType(u16),
+}
+
+pub fn require_camera_s_ok(operation: &str, status: i32) -> Result<(), String> {
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(format!(
+            "{operation} [CODECAPI_AVScenarioInfo]: expected S_OK, got 0x{:08X}",
+            status as u32
+        ))
+    }
+}
+
+pub fn validate_camera_record_readback(value: CameraRecordReadback) -> Result<(), String> {
+    let returned = match value {
+        CameraRecordReadback::Ui4(CAMERA_RECORD_VALUE) => return Ok(()),
+        CameraRecordReadback::Ui4(value) => format!("VT_UI4 {value}"),
+        CameraRecordReadback::OtherType(tag) => format!("VARTYPE {tag}"),
+    };
+    Err(format!(
+        "ICodecAPI::GetValue [CODECAPI_AVScenarioInfo]: expected VT_UI4 {CAMERA_RECORD_VALUE} (CameraRecord), got {returned}"
+    ))
+}
+
+/// Called after async unlock. Only the exact live candidate sets a property
+/// before media types and must verify it (including cleanup) before streaming.
+pub fn start_stream_encoder<T, P, E>(
+    encoder: &mut T,
+    live: bool,
+    activated_clsid: u128,
+    set_camera: impl FnOnce(&mut T) -> Result<P, E>,
+    set_types: impl FnOnce(&mut T) -> Result<(), E>,
+    verify_camera: impl FnOnce(&mut T, P) -> Result<(), E>,
+    start: impl FnOnce(&mut T, bool) -> Result<(), E>,
+) -> Result<(), E> {
+    let camera = if live && activated_clsid == SURFACE_QUALCOMM_H264_CLSID {
+        Some(set_camera(encoder)?)
+    } else {
+        None
+    };
+    set_types(encoder)?;
+    let verified = if let Some(camera) = camera {
+        verify_camera(encoder, camera)?;
+        true
+    } else {
+        false
+    };
+    start(encoder, verified)
 }
 
 const SHUTDOWN_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
@@ -494,6 +574,146 @@ pub fn wait_for_encoder_shutdown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct CameraRecordDouble {
+        steps: Vec<&'static str>,
+        fail_at: Option<(&'static str, i32)>,
+        value: Option<CameraRecordReadback>,
+        streaming: Option<bool>,
+    }
+
+    impl CameraRecordDouble {
+        fn call(&mut self, step: &'static str) -> Result<(), String> {
+            self.steps.push(step);
+            let status = self
+                .fail_at
+                .filter(|&(operation, _)| operation == step)
+                .map_or(0, |(_, status)| status);
+            require_camera_s_ok(step, status)
+        }
+
+        fn start(&mut self, live: bool, clsid: u128) -> Result<(), String> {
+            start_stream_encoder(
+                self,
+                live,
+                clsid,
+                |encoder| {
+                    for step in [
+                        "QueryInterface(ICodecAPI)",
+                        "IsSupported",
+                        "IsModifiable",
+                        "SetValue",
+                    ] {
+                        encoder.call(step)?;
+                    }
+                    Ok(())
+                },
+                |encoder| {
+                    encoder.steps.push("media types");
+                    Ok(())
+                },
+                |encoder, ()| {
+                    encoder.call("GetValue")?;
+                    let value = encoder.value.take().unwrap_or(CameraRecordReadback::Ui4(5));
+                    encoder.call("VariantClear")?;
+                    validate_camera_record_readback(value)
+                },
+                |encoder, verified| {
+                    encoder.steps.push("streaming");
+                    encoder.streaming = Some(verified);
+                    Ok(())
+                },
+            )
+        }
+    }
+
+    const EXACT_SURFACE: u128 = 0x7790_EE16_08E3_426D_AADA_F967_7430_8EA1;
+
+    #[test]
+    fn camera_record_only_targets_live_exact_surface_and_verifies_before_streaming() {
+        for (live, clsid) in [(false, EXACT_SURFACE), (true, EXACT_SURFACE ^ 1)] {
+            let mut other = CameraRecordDouble::default();
+            assert_eq!(other.start(live, clsid), Ok(()));
+            assert_eq!(other.steps, ["media types", "streaming"]);
+            assert_eq!(other.streaming, Some(false));
+        }
+        let mut surface = CameraRecordDouble::default();
+        assert_eq!(surface.start(true, EXACT_SURFACE), Ok(()));
+        assert_eq!(
+            surface.steps,
+            [
+                "QueryInterface(ICodecAPI)",
+                "IsSupported",
+                "IsModifiable",
+                "SetValue",
+                "media types",
+                "GetValue",
+                "VariantClear",
+                "streaming"
+            ]
+        );
+        assert_eq!(surface.streaming, Some(true));
+    }
+
+    #[test]
+    fn camera_record_rejects_non_s_ok_at_every_required_call() {
+        assert!(
+            require_camera_s_ok("SetValue", 1).is_err(),
+            "S_FALSE is not success"
+        );
+        let steps = [
+            "QueryInterface(ICodecAPI)",
+            "IsSupported",
+            "IsModifiable",
+            "SetValue",
+            "media types",
+            "GetValue",
+            "VariantClear",
+        ];
+        for (index, &step) in steps
+            .iter()
+            .enumerate()
+            .filter(|&(_, step)| *step != "media types")
+        {
+            for status in [1, 2, i32::MIN] {
+                let mut surface = CameraRecordDouble {
+                    fail_at: Some((step, status)),
+                    ..Default::default()
+                };
+                let error = surface.start(true, EXACT_SURFACE).unwrap_err();
+                assert!(error.contains(step), "{error}");
+                assert!(
+                    error.contains(&format!("0x{:08X}", status as u32)),
+                    "{error}"
+                );
+                assert_eq!(surface.steps, steps[..=index]);
+                assert_eq!(surface.streaming, None);
+            }
+        }
+    }
+
+    #[test]
+    fn camera_record_rejects_wrong_type_and_value_after_clearing_owned_readback() {
+        for (value, rejected) in [
+            (CameraRecordReadback::OtherType(3), "VARTYPE 3"),
+            (CameraRecordReadback::Ui4(4), "VT_UI4 4"),
+        ] {
+            assert!(
+                validate_camera_record_readback(value).is_err(),
+                "unverified readback: {rejected}"
+            );
+            let mut surface = CameraRecordDouble {
+                value: Some(value),
+                ..Default::default()
+            };
+            let error = surface.start(true, EXACT_SURFACE).unwrap_err();
+            assert!(error.contains("GetValue"), "{error}");
+            assert!(error.contains(rejected), "{error}");
+            assert!(surface.steps.ends_with(&["GetValue", "VariantClear"]));
+            assert_eq!(surface.streaming, None);
+        }
+    }
 
     const SURFACE_QCOM_H264: u128 = 0x7790_EE16_08E3_426D_AADA_F967_7430_8EA1;
 
@@ -585,6 +805,45 @@ mod tests {
                 |_| panic!("terminal failure must not be polled"),
             );
             assert!(result.unwrap_err().contains(expected));
+        }
+    }
+
+    #[test]
+    fn direct_nv12_fills_exact_active_destination_and_rejects_wrong_extents() {
+        // Nonuniform blocks, nonzero row padding, no last-row padding.
+        let layout = BgraLayout::packed(4, 4).unwrap().with_pitch(20).unwrap();
+        let mut pixels = [0x5a; 76];
+        for (i, row) in pixels.chunks_mut(20).enumerate() {
+            for (x, p) in row[..16].chunks_exact_mut(4).enumerate() {
+                let bgra = match (i / 2, x / 2) {
+                    (0, 0) => [0, 0, 255, 1],
+                    (0, 1) => [0, 255, 0, 2],
+                    (1, 0) => [255, 0, 0, 3],
+                    _ => [255, 255, 255, 4],
+                };
+                p.copy_from_slice(&bgra);
+            }
+        }
+        let rows = |i| pixels.get(layout.active_row(i)?);
+        let mut out = [0u8; 26];
+        convert_rows(layout, rows, &mut out[1..25], std::convert::identity).unwrap();
+        assert_eq!(
+            out,
+            [
+                0, 63, 63, 173, 173, 63, 63, 173, 173, 32, 32, 235, 235, 32, 32, 235, 235, 102,
+                240, 42, 26, 240, 118, 128, 128, 0
+            ]
+        );
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 25];
+        for n in [23, 25] {
+            assert!(
+                write_nv12(
+                    layout,
+                    |_| panic!("short or long allocation"),
+                    &mut buffer[..n]
+                )
+                .is_err()
+            );
         }
     }
 

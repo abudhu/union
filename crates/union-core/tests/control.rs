@@ -84,6 +84,32 @@ fn messages() -> [Control; 9] {
 }
 
 #[test]
+fn stamped_paste_is_bounded_and_never_unscoped() {
+    use union_core::wire::PasteStamp;
+    let mut out = [0; MAX_CONTROL_BODY];
+    let max = u64::MAX;
+    for (source, target, id, lease_id) in [
+        (max, max, max, max),
+        (0, 1, 1, 1),
+        (1, 0, 1, 1),
+        (1, 1, 0, 1),
+        (1, 1, 1, 0),
+    ] {
+        let message = Control::Paste {
+            session: SESSION,
+            lease_id,
+            stamp: PasteStamp { source, target, id },
+        };
+        let encoded = encode_control(&message, &mut out);
+        if id == max {
+            assert_eq!(decode(encoded.unwrap()), Ok(message));
+        } else {
+            assert_eq!(encoded, Err(WireError::InvalidControl));
+        }
+    }
+}
+
+#[test]
 fn closed_control_subset_roundtrips_with_fixed_buffers() {
     for message in messages() {
         let mut out = [0; MAX_CONTROL_BODY];
@@ -113,6 +139,85 @@ fn control_golden_bytes_pin_variant_and_field_order() {
     expected.extend_from_slice(&SESSION);
     expected.extend([1, 29, 1, 0]);
     assert_eq!(encode_control(&message, &mut out).unwrap(), expected);
+}
+
+#[test]
+fn lab_text_and_wheel_have_exact_tags_and_bounded_payloads() {
+    let text = |scalar| Control::Text {
+        session: SESSION,
+        lease_id: 1,
+        scalar,
+    };
+    let wheel = |dx, dy| Control::Wheel {
+        session: SESSION,
+        lease_id: 1,
+        dx,
+        dy,
+    };
+    let mut out = [0; MAX_CONTROL_BODY];
+    for (message, tag, tail) in [
+        (text(0x10000), 19, [0x80, 0x80, 4]),
+        (wheel(-120, 1), 20, [0xef, 1, 2]),
+    ] {
+        let bytes = [&[tag][..], &SESSION, &[1], &tail].concat();
+        assert_eq!(encode_control(&message, &mut out).unwrap(), bytes);
+        assert_eq!(decode(&bytes), Ok(message));
+        assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+    }
+    for message in [text(32), text(0x10ffff), wheel(12000, -12000), wheel(0, 1)] {
+        assert_eq!(
+            decode(encode_control(&message, &mut out).unwrap()),
+            Ok(message)
+        );
+    }
+    for message in [
+        text(0),
+        text(10),
+        text(0x7f),
+        text(0x9f),
+        text(0xd800),
+        text(0x110000),
+        wheel(0, 0),
+        wheel(12001, 0),
+        wheel(0, -12001),
+        wheel(i32::MIN, i32::MAX),
+    ] {
+        assert_eq!(
+            encode_control(&message, &mut out),
+            Err(WireError::InvalidControl)
+        );
+        let unchecked = postcard::to_slice(&message, &mut out).unwrap();
+        assert_eq!(decode(unchecked), Err(WireError::InvalidControl));
+    }
+}
+
+#[test]
+fn desktop_pause_receipt_has_its_own_tag_and_requires_a_real_lease() {
+    use union_core::wire::InputReceipt;
+    let mut out = [0; MAX_CONTROL_BODY];
+    let message = |lease| Control::InputReceipt {
+        session: SESSION,
+        receipt: InputReceipt::DesktopPaused(lease, 91),
+    };
+    let mut frame = vec![18];
+    frame.extend_from_slice(&SESSION);
+    frame.extend([2, 42, 91]);
+    assert_eq!(encode_control(&message(42), &mut out).unwrap(), frame);
+    assert_eq!(decode(&frame), Ok(message(42)));
+    frame[18] = 0;
+    assert_eq!(decode(&frame), Err(WireError::InvalidControl));
+    assert_eq!(
+        encode_control(&message(0), &mut out),
+        Err(WireError::InvalidControl)
+    );
+    let idle = Control::InputReceipt {
+        session: SESSION,
+        receipt: InputReceipt::DesktopUnavailable(91),
+    };
+    frame.remove(18);
+    frame[17] = 3;
+    assert_eq!(encode_control(&idle, &mut out).unwrap(), frame);
+    assert_eq!(decode(&frame), Ok(idle));
 }
 
 fn b2_golden() -> [(Control, Vec<u8>); 8] {

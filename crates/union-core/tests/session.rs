@@ -172,6 +172,142 @@ fn request(session: [u8; 16], request_id: u64) -> Control {
 }
 
 #[test]
+fn client_input_uses_the_captured_scope_and_existing_record_types() {
+    let (mut host, token) = admitted(CAP_INPUT);
+    let mut client = client(CAP_INPUT);
+    assert!(client.input_scope().is_none());
+    let acquire = client.enter_focus().unwrap();
+    assert!(client.input_scope().is_none());
+    let HostAction::Acquire(pending) = dispatch(&mut host, token, 1, 0, acquire, 0).unwrap() else {
+        panic!("expected a pending acquire");
+    };
+    let grant = host.grant(pending, 0).unwrap();
+    assert_eq!(
+        client.receive(&frame(1, 1, grant), grant),
+        Ok(ClientUpdate::Acquired)
+    );
+    let scope = client.input_scope().unwrap();
+    let button = Control::Button {
+        session: SID,
+        lease_id: 1,
+        button: MouseButton::Left,
+        pressed: true,
+    };
+    for (sequence, event, expected) in [
+        (1, InputEvent::Down(HELD_KEY), key(1, true)),
+        (
+            2,
+            InputEvent::Down(HeldInput::Button(MouseButton::Left)),
+            button,
+        ),
+        (
+            3,
+            InputEvent::Pointer { x: -45, y: 27 },
+            Control::Pointer {
+                session: SID,
+                lease_id: 1,
+                x: -45,
+                y: 27,
+            },
+        ),
+        (4, InputEvent::Up(HELD_KEY), key(1, false)),
+    ] {
+        let message = client.input_message(&scope, event).unwrap();
+        assert_eq!(message, expected);
+        let mut bytes = [0; 64];
+        let body = encode_control(&message, &mut bytes).unwrap();
+        let header = Header::new(
+            Kind::Control,
+            client.info().generation,
+            sequence,
+            body.len() as u32,
+        )
+        .unwrap();
+        let decoded = union_core::wire::decode_control(&header, body).unwrap();
+        let HostAction::Input(permit) = host.receive(token, &header, decoded, 1).unwrap() else {
+            panic!("matching record should reach the host permit");
+        };
+        assert_eq!(permit.event(), event);
+        permit.record_injected().unwrap(); // Synthetic successful sink, not native input.
+    }
+    let cleanup = client.leave_focus().unwrap();
+    assert!(
+        matches!(dispatch(&mut host, token, 1, 5, cleanup, 2).unwrap(), HostAction::Cleanup(ups) if ups == [HeldInput::Button(MouseButton::Left)])
+    );
+}
+
+#[test]
+fn client_input_never_rebinds_after_leave_or_generation_change() {
+    let mut client = client(CAP_INPUT);
+    let event = InputEvent::Down(HELD_KEY);
+    client.enter_focus().unwrap();
+    let first = ack(SID, 1, 1);
+    client.receive(&frame(1, 1, first), first).unwrap();
+    let first_scope = client.input_scope().unwrap();
+    assert_eq!(client.leave_focus(), Some(release(SID, 1)));
+    assert_eq!(
+        client.input_message(&first_scope, event),
+        Err(SessionError::NoLease)
+    );
+    client.enter_focus().unwrap();
+    assert!(client.input_scope().is_none());
+    let second = ack(SID, 2, 2);
+    client.receive(&frame(1, 2, second), second).unwrap();
+    let second_scope = client.input_scope().unwrap();
+    assert_eq!(
+        client.input_message(&first_scope, event),
+        Err(LeaseError::WrongId.into())
+    );
+    assert_eq!(client.input_message(&second_scope, event), Ok(key(2, true)));
+
+    let advance = Control::GenerationChanged {
+        session: SID,
+        generation: 2,
+    };
+    client.receive(&frame(1, 3, advance), advance).unwrap();
+    assert!(client.input_scope().is_none());
+    client.enter_focus().unwrap();
+    let third = ack(SID, 3, 3);
+    client.receive(&frame(2, 0, third), third).unwrap();
+    assert_eq!(
+        client.input_message(&second_scope, event),
+        Err(WireError::WrongGeneration.into())
+    );
+    assert_eq!(
+        client.input_message(&client.input_scope().unwrap(), event),
+        Ok(key(3, true))
+    );
+}
+
+#[test]
+fn client_input_rejects_another_owner_even_with_identical_wire_ids_and_rejects_view_only() {
+    let active = || {
+        let mut owner = client(CAP_INPUT);
+        owner.enter_focus().unwrap();
+        let grant = ack(SID, 1, 1);
+        owner.receive(&frame(1, 1, grant), grant).unwrap();
+        owner
+    };
+    let first = active();
+    let stale = first.input_scope().unwrap();
+    let second = active();
+    assert_eq!(first.info(), second.info());
+    assert_eq!(first.lease_id(), second.lease_id());
+    drop(first);
+    let event = InputEvent::Pointer { x: 10, y: -7 };
+    assert_eq!(
+        second.input_message(&stale, event),
+        Err(SessionError::InvalidToken)
+    );
+    let view = client(CAP_VIDEO);
+    assert!(view.input_scope().is_none());
+    assert_eq!(
+        view.input_message(&stale, event),
+        Err(SessionError::CapabilityDenied)
+    );
+}
+
+#[test]
 fn client_ignores_late_ack_after_leave_suspend_and_later_focus_request() {
     let mut client = client(CAP_INPUT);
     assert_eq!(client.enter_focus(), Ok(request(SID, 1)));
@@ -323,6 +459,207 @@ fn client_lease_watermark_survives_generation_and_ignores_out_of_scope_acks() {
 }
 
 #[test]
+fn input_receipts_cannot_grant_or_revoke_an_unrelated_lease() {
+    use union_core::wire::InputReceipt::{PictureUnavailable, Released, Renewed};
+    let record = |receipt| Control::InputReceipt {
+        session: SID,
+        receipt,
+    };
+    for invalid in [Released(0), Renewed(0), PictureUnavailable] {
+        assert_eq!(record(invalid).validate(), Err(WireError::InvalidControl));
+    }
+    let first = frame(1, 1, record(Released(1)));
+    let mut viewer = client(CAP_VIDEO);
+    assert_eq!(
+        viewer.receive_input_receipt(&first, SID, Released(1)),
+        Err(SessionError::CapabilityDenied)
+    );
+
+    let mut client = client(CAP_VIDEO | CAP_INPUT);
+    client.enter_focus().unwrap();
+    assert_eq!(
+        client.receive(&first, record(Released(1))),
+        Err(SessionError::WrongDirection)
+    );
+    assert_eq!(
+        client.receive_input_receipt(&first, OTHER, Released(1)),
+        Err(SessionError::WrongSession)
+    );
+    assert_eq!(
+        client.receive_input_receipt(&first, SID, Renewed(1)),
+        Ok(ClientUpdate::Ignored)
+    );
+    assert!(client.input_scope().is_none());
+    let grant = ack(SID, 1, 2);
+    assert_eq!(
+        client.receive(&frame(1, 2, grant), grant),
+        Ok(ClientUpdate::Acquired)
+    );
+    let stale = record(Released(1));
+    assert_eq!(
+        client.receive_input_receipt(&frame(1, 3, stale), SID, Released(1)),
+        Ok(ClientUpdate::Ignored)
+    );
+    let correct = record(Released(2));
+    for (generation, sequence, reason) in [
+        (2, 4, WireError::WrongGeneration),
+        (1, 3, WireError::StaleSequence),
+    ] {
+        assert_eq!(
+            client.receive_input_receipt(&frame(generation, sequence, correct), SID, Released(2)),
+            Err(SessionError::Wire(reason))
+        );
+        assert_eq!(client.lease_id(), Some(2));
+    }
+    assert_eq!(
+        client.receive_input_receipt(&frame(1, 4, correct), SID, Released(2)),
+        Ok(ClientUpdate::InputReceipt(Released(2)))
+    );
+    assert!(client.input_scope().is_none());
+}
+
+#[test]
+fn picture_refusal_retires_only_the_verified_request_and_never_revives_a_grant() {
+    use union_core::wire::InputReceipt::PictureUnavailable;
+    let (mut host, token) = admitted(CAP_VIDEO | CAP_INPUT);
+    let mut client = client(CAP_VIDEO | CAP_INPUT);
+    assert_eq!(client.enter_focus(), Ok(request(SID, 1)));
+    let first = pending(&mut host, token, 1, 0, 1);
+    let refusal = host.refuse_interactive_acquire(first).unwrap();
+    assert_eq!(host.grant(first, 0), Err(SessionError::WrongRequest));
+    assert_eq!(
+        dispatch(&mut host, token, 1, 1, request(SID, 1), 0).unwrap_err(),
+        SessionError::StaleRequest
+    );
+    let header = frame(1, 1, refusal);
+    assert_eq!(
+        client.receive_acquire_refusal(&header, OTHER, 1),
+        Err(SessionError::WrongSession)
+    );
+    assert_eq!(
+        client.receive_acquire_refusal(&frame(2, 1, refusal), SID, 1),
+        Err(SessionError::Wire(WireError::WrongGeneration))
+    );
+    assert_eq!(
+        client.receive_acquire_refusal(&header, SID, 1),
+        Ok(ClientUpdate::InputReceipt(PictureUnavailable))
+    );
+    assert_eq!(client.leave_focus(), None);
+    assert_eq!(client.enter_focus(), Ok(request(SID, 2)));
+    assert_eq!(
+        client.receive_acquire_refusal(&header, SID, 2),
+        Err(SessionError::Wire(WireError::StaleSequence))
+    );
+    let late = ack(SID, 1, 4);
+    assert_eq!(
+        client.receive(&frame(1, 2, late), late),
+        Ok(ClientUpdate::Ignored)
+    );
+    assert!(client.input_scope().is_none());
+    let fresh = ack(SID, 2, 5);
+    assert_eq!(
+        client.receive(&frame(1, 3, fresh), fresh),
+        Ok(ClientUpdate::Acquired)
+    );
+    assert_eq!(
+        client.receive_acquire_refusal(&frame(1, 4, refusal), SID, 2),
+        Ok(ClientUpdate::Ignored)
+    );
+    assert_eq!(client.lease_id(), Some(5));
+}
+
+#[test]
+fn desktop_cut_crossing_reentry_keeps_cancel_order_without_reviving_the_old_grant() {
+    use union_core::wire::InputReceipt::{DesktopPaused, DesktopUnavailable};
+    let mut client = client(CAP_VIDEO | CAP_INPUT);
+    client.enter_focus().unwrap();
+    let grant = ack(SID, 1, 4);
+    assert_eq!(
+        client.receive(&frame(1, 1, grant), grant),
+        Ok(ClientUpdate::Acquired)
+    );
+    assert!(client.leave_focus().is_some());
+    client.enter_focus().unwrap();
+    let pause = Control::InputReceipt {
+        session: SID,
+        receipt: DesktopPaused(4, 213),
+    };
+    assert_eq!(
+        client.receive_input_receipt(&frame(1, 2, pause), SID, DesktopPaused(4, 213)),
+        Ok(ClientUpdate::InputReceipt(DesktopUnavailable(213)))
+    );
+    assert_eq!(
+        client.leave_focus(),
+        Some(Control::CancelAcquire {
+            session: SID,
+            request_id: 2
+        })
+    );
+    let late = ack(SID, 2, 5);
+    assert_eq!(
+        client.receive(&frame(1, 3, late), late),
+        Ok(ClientUpdate::Ignored)
+    );
+    assert!(client.input_scope().is_none());
+}
+
+#[test]
+fn desktop_pause_ends_only_the_matching_episode_and_never_confirms_leave() {
+    use union_core::wire::InputReceipt::DesktopPaused;
+    let record = |id| Control::InputReceipt {
+        session: SID,
+        receipt: DesktopPaused(id, 32),
+    };
+    assert_eq!(record(0).validate(), Err(WireError::InvalidControl));
+    let first = frame(1, 1, record(1));
+    assert_eq!(
+        client(CAP_INPUT).receive_input_receipt(&first, SID, DesktopPaused(1, 32)),
+        Err(SessionError::CapabilityDenied)
+    );
+    let mut client = client(CAP_VIDEO | CAP_INPUT);
+    for (request, lease, sequence) in [(1, 4, 1), (2, 5, 5)] {
+        client.enter_focus().unwrap();
+        let grant = ack(SID, request, lease);
+        assert_eq!(
+            client.receive(&frame(1, sequence, grant), grant),
+            Ok(ClientUpdate::Acquired)
+        );
+        let stale = frame(1, sequence + 1, record(lease - 1));
+        assert_eq!(
+            client.receive_input_receipt(&stale, SID, DesktopPaused(lease - 1, 32)),
+            Ok(ClientUpdate::Ignored)
+        );
+        let pause = frame(1, sequence + 2, record(lease));
+        assert_eq!(
+            client.receive_input_receipt(&pause, OTHER, DesktopPaused(lease, 32)),
+            Err(SessionError::WrongSession)
+        );
+        assert_eq!(client.lease_id(), Some(lease));
+        if request == 2 {
+            assert!(client.leave_focus().is_some());
+        }
+        assert_eq!(
+            client.receive_input_receipt(&pause, SID, DesktopPaused(lease, 32)),
+            Ok(ClientUpdate::InputReceipt(DesktopPaused(lease, 32)))
+        );
+        assert!(client.input_scope().is_none());
+        let duplicate = frame(1, sequence + 3, record(lease));
+        assert_eq!(
+            client.receive_input_receipt(&duplicate, SID, DesktopPaused(lease, 32)),
+            Ok(ClientUpdate::Ignored)
+        );
+    }
+    let late = Control::ReleaseAck {
+        session: SID,
+        lease_id: 5,
+    };
+    client
+        .receive_release_ack(&frame(1, 9, late), SID, 5)
+        .unwrap();
+    assert_eq!(client.last_ordered_release(), None);
+}
+
+#[test]
 fn client_checks_direction_capability_session_generation_and_order() {
     let mut denied = client(CAP_VIDEO);
     let valid = ack(SID, 1, 1);
@@ -457,6 +794,40 @@ fn record_hold(
     };
     assert_eq!(permit.event(), InputEvent::Down(HELD_KEY));
     permit.record_injected().unwrap(); // Synthetic completion; no native call.
+}
+
+#[test]
+fn paste_requires_interactive_delivery_and_the_current_input_lease() {
+    let (mut host, token) = admitted(CAP_VIDEO | CAP_INPUT);
+    let acquire = pending(&mut host, token, 1, 1, 1);
+    host.grant(acquire, 0).unwrap();
+    let stamp = union_core::wire::PasteStamp {
+        source: 3,
+        target: 2,
+        id: 7,
+    };
+    let paste = |lease_id| Control::Paste {
+        session: SID,
+        lease_id,
+        stamp,
+    };
+    let header = frame(1, 2, paste(1));
+    assert!(matches!(
+        host.receive(token, &header, paste(1), 1),
+        Err(SessionError::CapabilityDenied)
+    ));
+    assert!(
+        matches!(host.receive_interactive(token, &header, paste(1), 1),
+        Ok(HostAction::Input(permit)) if permit.event() == InputEvent::Paste(stamp))
+    );
+    assert!(matches!(
+        host.receive_interactive(token, &frame(1, 3, paste(2)), paste(2), 2),
+        Err(SessionError::Lease(LeaseError::WrongId))
+    ));
+    assert!(matches!(
+        host.receive_interactive(token, &frame(1, 4, paste(1)), paste(1), 1_501),
+        Err(SessionError::Lease(LeaseError::Expired))
+    ));
 }
 
 #[test]

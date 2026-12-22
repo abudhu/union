@@ -3,6 +3,12 @@
 use std::{env, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=native/probe.m");
+    println!("cargo:rerun-if-changed=native/clipboard.m");
+    println!("cargo:rerun-if-changed=native/keyboard.h");
+    println!("cargo:rerun-if-changed=native/image_input.h");
+    println!("cargo:rerun-if-changed=native/display.h");
+    println!("cargo:rerun-if-changed=native/sharp_queue.h");
+    println!("cargo:rerun-if-changed=native/sharp_pass.h");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -12,30 +18,32 @@ fn main() {
         Ok("x86_64") => "x86_64",
         _ => panic!("unsupported Mac architecture"),
     };
-    let status = Command::new("xcrun")
-        .args([
-            "clang",
-            "-c",
-            "native/probe.m",
-            "-fobjc-arc",
-            "-fobjc-arc-exceptions",
-            "-fblocks",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-mmacosx-version-min=14.4",
-            "-arch",
-            arch,
-            "-o",
-        ])
-        .arg(out.join("probe.o"))
-        .status()
-        .expect("Xcode clang required");
-    assert!(status.success(), "native SDK bridge compilation failed");
+    for unit in ["probe", "clipboard"] {
+        let status = Command::new("xcrun")
+            .args(["clang", "-c"])
+            .arg(format!("native/{unit}.m"))
+            .args([
+                "-fobjc-arc",
+                "-fobjc-arc-exceptions",
+                "-fblocks",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-mmacosx-version-min=14.4",
+                "-arch",
+                arch,
+                "-o",
+            ])
+            .arg(out.join(format!("{unit}.o")))
+            .status()
+            .expect("Xcode clang required");
+        assert!(status.success(), "native SDK bridge compilation failed");
+    }
     let status = Command::new("xcrun")
         .args(["ar", "crs"])
         .arg(out.join("libunion_probe.a"))
         .arg(out.join("probe.o"))
+        .arg(out.join("clipboard.o"))
         .status()
         .expect("Xcode ar required");
     assert!(status.success(), "native bridge archive failed");
@@ -49,6 +57,8 @@ fn main() {
         "QuartzCore",
         "CoreMedia",
         "CoreVideo",
+        "CoreGraphics",
+        "Metal",
         "CoreFoundation",
         "VideoToolbox",
     ] {

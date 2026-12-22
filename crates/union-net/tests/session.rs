@@ -1,6 +1,10 @@
 mod common;
 
-use common::{CLIENT, Fixture, LOOPBACK, frame, within};
+use common::{
+    CLIENT, Fixture, LOOPBACK, frame,
+    video::{config, start_receiver, start_sender},
+    within,
+};
 use quinn::{ConnectionError, Endpoint};
 use union_core::{PROTOCOL_VERSION, wire::Control};
 use union_net::{ClientConnection, Reject, SessionFailure};
@@ -433,7 +437,9 @@ async fn cancelled_run_drains_without_polling_the_old_write_before_readmission()
         session::ClientUpdate,
         wire::{CAP_BULK, CAP_INPUT, CAP_VIDEO, HEADER_LEN},
     };
-    use union_net::{DATA_PREAMBLE_LEN, DataKind, STREAM_RECEIVE_WINDOW, StreamFailure};
+    use union_net::{
+        DATA_PREAMBLE_LEN, DataKind, STREAM_RECEIVE_WINDOW, StreamFailure, VideoClock, VideoFailure,
+    };
 
     within(async {
         let fixture = Fixture::new(CAP_BULK | CAP_INPUT | CAP_VIDEO);
@@ -454,13 +460,16 @@ async fn cancelled_run_drains_without_polling_the_old_write_before_readmission()
         }
         assert!(status.snapshot().lease_id.is_some());
 
-        let mut video = data.open(DataKind::Video).await.unwrap();
-        video.send(b"old session").await.unwrap();
-        let mut idle_reader = client.data().accept().await.unwrap();
-        assert_eq!(
-            idle_reader.receive().await.unwrap().unwrap().bytes,
-            b"old session"
-        );
+        let mut video = data
+            .open(DataKind::Video)
+            .await
+            .unwrap()
+            .into_video(VideoClock::new())
+            .unwrap();
+        let mut sender = start_sender(&mut video).await;
+        let mut idle_reader = client.data().accept().await.unwrap().into_video().unwrap();
+        assert_eq!(idle_reader.scope().session_id, old_id);
+        let _receiver = start_receiver(&mut idle_reader).await;
         let mut writer = data.open(DataKind::Bulk).await.unwrap();
         let body = vec![0; STREAM_RECEIVE_WINDOW - DATA_PREAMBLE_LEN - HEADER_LEN];
         writer.send(&body).await.unwrap();
@@ -488,28 +497,30 @@ async fn cancelled_run_drains_without_polling_the_old_write_before_readmission()
         assert_ne!(next_host.info().session, old_id);
         assert!(matches!(old_write.await, Err(StreamFailure::Closed)));
         assert!(matches!(
-            video.send(b"retired").await,
-            Err(StreamFailure::Closed)
+            video.send_config(&mut sender, config(video.scope())).await,
+            Err(VideoFailure::Stream(StreamFailure::Closed))
         ));
         assert!(matches!(
             data.open(DataKind::Video).await,
             Err(StreamFailure::Closed)
         ));
-        let mut next = next_host.data().open(DataKind::Video).await.unwrap();
-        next.send(b"new session").await.unwrap();
-        assert_eq!(
-            next_peer
-                .data()
-                .accept()
-                .await
-                .unwrap()
-                .receive()
-                .await
-                .unwrap()
-                .unwrap()
-                .bytes,
-            b"new session"
-        );
+        let mut next = next_host
+            .data()
+            .open(DataKind::Video)
+            .await
+            .unwrap()
+            .into_video(VideoClock::new())
+            .unwrap();
+        let _next_sender = start_sender(&mut next).await;
+        let mut next_reader = next_peer
+            .data()
+            .accept()
+            .await
+            .unwrap()
+            .into_video()
+            .unwrap();
+        assert_eq!(next_reader.scope().session_id, next_host.info().session);
+        let _next_receiver = start_receiver(&mut next_reader).await;
 
         drop(next_host);
         let (old_end, new_end) = tokio::join!(client.shutdown(), next_peer.shutdown());

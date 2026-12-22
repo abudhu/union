@@ -1,0 +1,432 @@
+use super::*;
+use union_core::lease::MouseButton;
+
+const LAYOUT: Layout = Layout {
+    monitor: PixelBounds {
+        left: -1024,
+        top: 100,
+        right: 0,
+        bottom: 1124,
+    },
+    desktop: PixelBounds {
+        left: -1024,
+        top: -924,
+        right: 1024,
+        bottom: 1124,
+    },
+};
+const CTRL: HeldInput = HeldInput::Key(Key {
+    scan: 0x1d,
+    extended: true,
+});
+const KEY: HeldInput = HeldInput::Key(Key {
+    scan: 0x1e,
+    extended: false,
+});
+const BUTTON: HeldInput = HeldInput::Button(MouseButton::X2);
+const POINT: InputEvent = InputEvent::Pointer { x: 512, y: 1023 };
+const AT: NormalizedPointer = NormalizedPointer { x: 16384, y: 65535 };
+
+fn up(input: HeldInput) -> Record {
+    Record::Physical {
+        input,
+        down: false,
+        repeat: false,
+        at: None,
+    }
+}
+
+#[test]
+fn stale_paste_never_becomes_a_repeat_or_literal_v_before_physical_release() {
+    let paste = |id| {
+        InputEvent::Paste(union_core::wire::PasteStamp {
+            source: 3,
+            target: 2,
+            id,
+        })
+    };
+    for accepted in [false, true] {
+        let mut press = PastePress::default();
+        assert_eq!(press.admit(paste(1), || accepted), accepted);
+        assert!(press.admit(InputEvent::Up(CTRL), || true));
+        assert!(!press.admit(InputEvent::Down(V), || true));
+        assert!(!press.admit(paste(2), || true));
+        assert!(!press.admit(paste(1), || true));
+        assert!(press.admit(InputEvent::Up(V), || true));
+        assert!(press.admit(paste(2), || true));
+        assert!(press.admit(paste(2), || true));
+    }
+}
+
+#[test]
+fn stamped_paste_requires_held_control_and_owes_one_physical_v_up() {
+    let mut ledger = Ledger::default();
+    let paste = InputEvent::Paste(union_core::wire::PasteStamp {
+        source: 1,
+        target: 1,
+        id: 1,
+    });
+    let v = HeldInput::Key(Key {
+        scan: 0x2f,
+        extended: false,
+    });
+    assert!(ledger.apply(paste, LAYOUT, |_| panic!("no Control down")));
+    assert!(ledger.apply(InputEvent::Up(v), LAYOUT, |_| panic!("unmatched up")));
+    assert!(ledger.apply(InputEvent::Down(CTRL), LAYOUT, |_| true));
+    let mut records = Vec::new();
+    for _ in 0..2 {
+        assert!(ledger.apply(paste, LAYOUT, |r| {
+            records.push(r);
+            true
+        }));
+    }
+    assert!(ledger.release(|r| {
+        records.push(r);
+        true
+    }));
+    assert_eq!(
+        records,
+        [
+            Record::Physical {
+                input: v,
+                down: true,
+                repeat: false,
+                at: None
+            },
+            Record::Physical {
+                input: v,
+                down: true,
+                repeat: true,
+                at: None
+            },
+            up(v),
+            up(CTRL),
+        ]
+    );
+}
+
+#[test]
+fn desktop_switch_allows_only_clean_custody_and_requires_new_layout_proof() {
+    let mut ledger = Ledger::default();
+    assert!(ledger.apply(POINT, LAYOUT, |_| true));
+    let mut access = Access::Ready;
+    let refused = access.check(Some(false), false, || true);
+    assert_eq!(refused, Delivery::Suspended);
+    assert!(access.settle(refused, &mut ledger));
+    assert_eq!(access, Access::Paused);
+    assert!(ledger.pointer.is_none());
+    assert_eq!(access.check(Some(true), false, || true), Delivery::Accepted);
+    assert_eq!(access, Access::Ready);
+    for (io, matches) in [(None, true), (Some(false), false), (Some(true), false)] {
+        let mut access = Access::Paused;
+        let failure = access.check(io, false, || matches);
+        assert_eq!(failure, Delivery::Failed);
+        assert!(!access.settle(failure, &mut ledger));
+        assert_eq!(access.check(Some(true), false, || true), Delivery::Failed);
+    }
+}
+
+#[test]
+fn desktop_switch_never_replays_an_unresolved_press_or_unicode_prefix() {
+    for key in [Some(CTRL), Some(BUTTON), None] {
+        let mut ledger = Ledger::default();
+        if let Some(input) = key {
+            ledger.held.push(input);
+        } else {
+            ledger.packet = Some(65);
+        }
+        let mut access = Access::Ready;
+        let refused = access.check(Some(false), false, || true);
+        assert!(!access.settle(refused, &mut ledger));
+        assert_eq!(access, Access::Lost);
+        assert!(!ledger.release(|_| access.check(Some(true), true, || true) == Delivery::Accepted));
+        assert_eq!(ledger.counts(), (0, 0, 1));
+    }
+    let mut access = Access::Ready;
+    assert_eq!(access.check(Some(false), true, || true), Delivery::Failed);
+    assert_eq!(access.check(Some(true), true, || true), Delivery::Failed);
+}
+
+#[test]
+fn capture_switch_between_cleanup_edges_keeps_the_remaining_debt() {
+    let live = crate::report::live_boundary::Admission::new();
+    assert!(live.activate());
+    let epoch = live.desktop_epoch();
+    let mut ledger = Ledger::default();
+    ledger.held.extend([CTRL, KEY, BUTTON]);
+    let mut access = Access::Ready;
+    let mut sent = Vec::new();
+    assert!(!ledger.release(|record| {
+        if !access.cleanup_current(live.desktop_blocked(Some(epoch))) {
+            return false;
+        }
+        sent.push(record);
+        live.pause_desktop();
+        assert!(live.reopen_desktop(live.desktop_epoch()));
+        true
+    }));
+    assert_eq!(sent, [up(BUTTON)]);
+    assert_eq!(ledger.held, [CTRL, KEY]);
+    assert_eq!(access, Access::Lost);
+    assert!(!access.cleanup_current(false));
+}
+
+#[test]
+fn desktop_return_compares_recent_settled_moves_only_and_counts_real_edges() {
+    use std::time::Duration;
+    use tokio::time::Instant;
+    let mut probe = ReturnProbe::default();
+    for epoch in [0, 1, 2, 4, 6] {
+        probe.begin(epoch);
+        probe.inserted(Record::Move(AT));
+        if epoch == 1 {
+            probe.sample(LAYOUT.desktop, Instant::now(), || {
+                panic!("not a returned ordinary desktop")
+            });
+            assert_eq!(probe.effects.moves, 0);
+            continue;
+        }
+        assert_eq!(probe.effects.moves, 1, "new desktop resets the evidence");
+        let sent = probe.target.unwrap().1;
+        probe.sample(LAYOUT.desktop, sent, || panic!("too early"));
+        let settled = sent + Duration::from_millis(100);
+        probe.sample(LAYOUT.desktop, settled, || Some((-511, 1122)));
+        probe.sample(LAYOUT.desktop, settled, || panic!("one sample per target"));
+        for position in [Some((0, 1123)), None] {
+            probe.inserted(Record::Move(AT));
+            let now = probe.target.unwrap().1 + Duration::from_millis(16);
+            probe.sample(LAYOUT.desktop, now, || position);
+        }
+        probe.inserted(Record::Move(AT));
+        let expired = probe.target.unwrap().1 + Duration::from_millis(250);
+        probe.sample(LAYOUT.desktop, expired, || panic!("expired target"));
+        for input in [KEY, BUTTON] {
+            probe.inserted(Record::Physical {
+                input,
+                down: true,
+                repeat: false,
+                at: None,
+            });
+            probe.inserted(up(input));
+        }
+        probe.inserted(Record::Unicode {
+            unit: 65,
+            down: true,
+        });
+        probe.inserted(Record::Unicode {
+            unit: 65,
+            down: false,
+        });
+        let e = probe.effects;
+        assert_eq!((e.moves, e.button_downs, e.keyboard_downs), (4, 1, 2));
+        assert_eq!(
+            (e.cursor_near, e.cursor_elsewhere, e.cursor_unavailable),
+            (1, 1, 1)
+        );
+    }
+}
+
+#[test]
+fn pointer_warning_requires_settled_misses_and_never_crosses_a_lease_or_desktop() {
+    let mut probe = ReturnProbe::default();
+    let sample = |probe: &mut ReturnProbe, x| {
+        probe.inserted(Record::Move(AT));
+        let now = probe.target.unwrap().1 + std::time::Duration::from_millis(20);
+        probe.sample(LAYOUT.desktop, now, || Some((x, 1123)));
+    };
+    for reset in 0..3 {
+        for _ in 0..2 {
+            sample(&mut probe, 500);
+            assert!(!probe.unconfirmed());
+        }
+        sample(&mut probe, 500);
+        assert!(probe.unconfirmed());
+        match reset {
+            0 => sample(&mut probe, -512),
+            1 => probe.release(),
+            _ => probe.begin(2),
+        }
+        assert!(!probe.unconfirmed());
+    }
+}
+
+#[test]
+fn pointer_uses_selected_monitor_and_never_clamps_outside_it() {
+    let mut ledger = Ledger::default();
+    let mut records = Vec::new();
+    for event in [POINT, InputEvent::Down(BUTTON)] {
+        assert!(ledger.apply(event, LAYOUT, |record| {
+            records.push(record);
+            true
+        }));
+    }
+    assert_eq!(
+        records,
+        [
+            Record::Move(AT),
+            Record::Physical {
+                input: BUTTON,
+                down: true,
+                repeat: false,
+                at: Some(AT),
+            },
+        ]
+    );
+    for (x, y) in [(-1, 0), (0, -1), (1024, 0), (0, 1024), (0, i32::MAX)] {
+        assert!(!ledger.apply(InputEvent::Pointer { x, y }, LAYOUT, |_| panic!()));
+    }
+    assert!(!ledger.apply(InputEvent::Up(BUTTON), LAYOUT, |_| panic!()));
+    assert!(ledger.release(|record| record == up(BUTTON)));
+    assert_eq!(ledger.counts(), (2, 1, 0));
+}
+
+#[test]
+fn wheel_is_signed_and_a_partial_pair_is_not_replayed() {
+    let mut ledger = Ledger::default();
+    let mut wheel = Vec::new();
+    let event = InputEvent::Wheel { dx: -37, dy: 120 };
+    assert!(ledger.apply(POINT, LAYOUT, |_| true));
+    assert!(!ledger.apply(event, LAYOUT, |record| {
+        wheel.push(record);
+        wheel.len() == 1
+    }));
+    assert_eq!(
+        wheel,
+        [
+            Record::Wheel {
+                at: AT,
+                horizontal: false,
+                delta: 120,
+            },
+            Record::Wheel {
+                at: AT,
+                horizontal: true,
+                delta: -37,
+            },
+        ]
+    );
+    assert!(ledger.release(|_| panic!()));
+    assert_eq!(ledger.counts(), (2, 0, 0));
+    assert!(!ledger.apply(event, LAYOUT, |_| panic!()));
+}
+
+#[test]
+fn utf16_partial_insertion_owes_only_the_unmatched_unit() {
+    let expected = [
+        Record::Unicode {
+            unit: 0xd834,
+            down: true,
+        },
+        Record::Unicode {
+            unit: 0xd834,
+            down: false,
+        },
+        Record::Unicode {
+            unit: 0xdd1e,
+            down: true,
+        },
+        Record::Unicode {
+            unit: 0xdd1e,
+            down: false,
+        },
+    ];
+    for accepted in 0..=4 {
+        let mut ledger = Ledger::default();
+        let mut attempted = Vec::new();
+        let complete = ledger.apply(InputEvent::Text('\u{1d11e}'), LAYOUT, |record| {
+            attempted.push(record);
+            attempted.len() <= accepted
+        });
+        assert_eq!(complete, accepted == 4);
+        assert_eq!(attempted, &expected[..(accepted + 1).min(4)]);
+        assert_eq!(ledger.counts(), (accepted as u64, 0, accepted % 2));
+        assert!(ledger.release(|record| record == expected[accepted]));
+        assert_eq!(ledger.counts(), (accepted as u64, (accepted % 2) as u64, 0));
+    }
+}
+
+#[test]
+fn repeats_keep_one_debt_and_cleanup_continues_past_refused_up() {
+    let mut ledger = Ledger::default();
+    let mut accepted = Vec::new();
+    for event in [
+        InputEvent::Down(KEY),
+        InputEvent::Down(CTRL),
+        InputEvent::Down(CTRL),
+        InputEvent::Down(KEY),
+        POINT,
+        InputEvent::Down(BUTTON),
+        InputEvent::Down(BUTTON),
+    ] {
+        assert!(ledger.apply(event, LAYOUT, |record| {
+            accepted.push(record);
+            true
+        }));
+    }
+    assert_eq!(
+        accepted[2],
+        Record::Physical {
+            input: KEY,
+            down: true,
+            repeat: true,
+            at: None,
+        }
+    );
+    assert_eq!(ledger.counts(), (5, 0, 3));
+    let mut releases = Vec::new();
+    assert!(!ledger.release(|record| {
+        releases.push(record);
+        record != up(KEY)
+    }));
+    assert_eq!(releases, [up(BUTTON), up(KEY), up(CTRL)]);
+    assert_eq!(ledger.counts(), (5, 2, 1));
+    assert_eq!(ledger.held, [KEY]);
+}
+
+#[test]
+fn media_cut_abandons_the_suffix_and_only_drains_an_inserted_prefix() {
+    for cut in 0..4 {
+        let mut ledger = Ledger::default();
+        let mut attempts = 0;
+        let result = ledger.apply_guarded(InputEvent::Text('\u{1d11e}'), LAYOUT, |_| {
+            attempts += 1;
+            if attempts > cut {
+                Delivery::Suspended
+            } else {
+                Delivery::Accepted
+            }
+        });
+        assert_eq!(result, Delivery::Suspended);
+        assert_eq!(attempts, cut + 1);
+        assert_eq!(ledger.counts(), (cut, 0, (cut % 2) as usize));
+        assert!(ledger.release(|r| matches!(r, Record::Unicode { down: false, .. })));
+        assert_eq!(ledger.counts(), (cut, cut % 2, 0));
+        assert_eq!(
+            ledger.apply_guarded(POINT, LAYOUT, |_| Delivery::Accepted),
+            Delivery::Accepted
+        );
+        assert_eq!(
+            ledger.apply_guarded(POINT, LAYOUT, |_| Delivery::Failed),
+            Delivery::Failed
+        );
+    }
+}
+
+#[test]
+fn only_confirmed_physical_edges_change_custody() {
+    let mut ledger = Ledger::default();
+    for (scan, extended) in [(0, false), (0x9d, false), (0xe01d, false), (0x5b, true)] {
+        let input = HeldInput::Key(Key { scan, extended });
+        assert!(!ledger.apply(InputEvent::Down(input), LAYOUT, |_| panic!()));
+    }
+    assert!(!ledger.apply(InputEvent::Down(KEY), LAYOUT, |_| false));
+    assert!(ledger.apply(InputEvent::Up(KEY), LAYOUT, |_| panic!()));
+    assert!(ledger.apply(InputEvent::Down(KEY), LAYOUT, |_| true));
+    assert!(!ledger.apply(InputEvent::Up(KEY), LAYOUT, |_| false));
+    assert_eq!(ledger.counts(), (1, 0, 1));
+    assert!(ledger.release(|record| record == up(KEY)));
+    assert!(ledger.apply(InputEvent::Down(CTRL), LAYOUT, |_| true));
+    assert!(ledger.apply(InputEvent::Up(CTRL), LAYOUT, |record| record == up(CTRL)));
+    assert!(ledger.release(|_| panic!()));
+    assert_eq!(ledger.counts(), (3, 1, 0));
+}

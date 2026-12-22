@@ -9,13 +9,18 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use common::{Fixture, within};
+use common::{
+    Fixture,
+    video::{au, avcc, config, receive_au, receive_config, start_receiver, start_sender, submit},
+    within,
+};
 use union_core::{
     session::ClientUpdate,
     wire::{CAP_BULK, CAP_INPUT, CAP_VIDEO, HEADER_LEN},
 };
 use union_net::{
     ClientConnection, DATA_PREAMBLE_LEN, DataKind, STREAM_RECEIVE_WINDOW, StreamFailure,
+    VideoClock, VideoFailure,
 };
 
 #[tokio::test]
@@ -83,14 +88,23 @@ async fn control_and_video_progress_while_same_bulk_write_is_pending() {
                 // not sufficient to replenish credit, and its body stays unread.
                 let mut down = client_data.accept().await.unwrap();
                 assert_eq!(down.kind(), DataKind::Bulk);
-                let mut video = host_data.open(DataKind::Video).await.unwrap();
-                video.send(b"synthetic video").await.unwrap();
-                let mut receive_video = client_data.accept().await.unwrap();
+                let clock = VideoClock::new();
+                let mut video = host_data
+                    .open(DataKind::Video)
+                    .await
+                    .unwrap()
+                    .into_video(clock)
+                    .unwrap();
+                let mut sender = start_sender(&mut video).await;
+                let bytes = avcc(6, true);
+                let ticket = submit(&mut sender, video.scope(), clock);
+                let idr = au(ticket, &bytes);
+                video.send_au(&mut sender, ticket, idr).await.unwrap();
+                let receive_video = client_data.accept().await.unwrap();
                 assert_eq!(receive_video.kind(), DataKind::Video);
-                assert_eq!(
-                    receive_video.receive().await.unwrap().unwrap().bytes,
-                    b"synthetic video"
-                );
+                let mut receive_video = receive_video.into_video().unwrap();
+                let mut receiver = start_receiver(&mut receive_video).await;
+                receive_au(&mut receive_video, &mut receiver, idr).await;
                 let mut up = client_data.open(DataKind::Bulk).await.unwrap();
                 up.send(b"independent bulk uplink").await.unwrap();
                 let mut receive_up = host_data.accept().await.unwrap();
@@ -144,8 +158,8 @@ async fn shutdown_joins_a_pending_bulk_write_and_video_read() {
         let exercise = async {
             client.enter_focus().await.unwrap();
             assert_eq!(client.receive().await.unwrap(), ClientUpdate::Acquired);
-            let video = host_data.open(DataKind::Video).await.unwrap();
-            let mut reader = client_data.accept().await.unwrap();
+            let video = host_data.open(DataKind::Video).await.unwrap().into_video(VideoClock::new()).unwrap();
+            let mut reader = client_data.accept().await.unwrap().into_video().unwrap();
             let mut writer = host_data.open(DataKind::Bulk).await.unwrap();
             writer
                 .send(&vec![
@@ -165,7 +179,7 @@ async fn shutdown_joins_a_pending_bulk_write_and_video_read() {
             .await;
             let (read, write, closed) = tokio::join!(&mut read, &mut write, client.shutdown());
             closed.unwrap();
-            assert!(matches!(read, Err(StreamFailure::Closed)));
+            assert!(matches!(read, Err(VideoFailure::Stream(StreamFailure::Closed))));
             // The writer can observe the peer's close before the host's
             // control loop has retired its local data owner.
             assert!(
@@ -197,23 +211,29 @@ async fn both_pending_nominal_inbound_lanes_deliver_with_independent_readers() {
         let host = host.unwrap();
         let client = client.unwrap();
         let data = host.data();
-        let mut video = data.open(DataKind::Video).await.unwrap();
+        let mut video = data
+            .open(DataKind::Video)
+            .await
+            .unwrap()
+            .into_video(VideoClock::new())
+            .unwrap();
         let mut bulk = data.open(DataKind::Bulk).await.unwrap();
-        video.send(b"video").await.unwrap();
+        let _sender = start_sender(&mut video).await;
         bulk.send(b"bulk").await.unwrap();
         let peer = client.data();
-        let mut first = peer.accept().await.unwrap();
-        let mut second = peer.accept().await.unwrap();
+        let first = peer.accept().await.unwrap();
+        let second = peer.accept().await.unwrap();
         assert_ne!(first.kind(), second.kind());
-        let (first_record, second_record) = tokio::join!(first.receive(), second.receive());
-        for (kind, record) in [(first.kind(), first_record), (second.kind(), second_record)] {
-            let expected: &[u8] = if kind == DataKind::Video {
-                b"video"
-            } else {
-                b"bulk"
-            };
-            assert_eq!(record.unwrap().unwrap().bytes, expected);
-        }
+        let (video_reader, mut bulk_reader) = if first.kind() == DataKind::Video {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let mut video_reader = video_reader.into_video().unwrap();
+        assert_eq!(video_reader.scope(), video.scope());
+        let (_receiver, frame) =
+            tokio::join!(start_receiver(&mut video_reader), bulk_reader.receive());
+        assert_eq!(frame.unwrap().unwrap().bytes, b"bulk");
         drop(host);
         client.shutdown().await.unwrap();
         fixture.host.shutdown().await.unwrap();
@@ -314,13 +334,17 @@ async fn stream_open_requires_direction_and_capability_and_video_is_once_per_gen
         let client_data = client.data();
         let handle = host.control();
         let exercise = async {
-            let mut video = host_data.open(DataKind::Video).await.unwrap();
-            video.send(b"first generation").await.unwrap();
-            let mut reader = client_data.accept().await.unwrap();
-            assert_eq!(
-                reader.receive().await.unwrap().unwrap().bytes,
-                b"first generation"
-            );
+            let clock = VideoClock::new();
+            let mut video = host_data
+                .open(DataKind::Video)
+                .await
+                .unwrap()
+                .into_video(clock)
+                .unwrap();
+            let mut sender = start_sender(&mut video).await;
+            let mut reader = client_data.accept().await.unwrap().into_video().unwrap();
+            assert_eq!(reader.scope(), video.scope());
+            let mut receiver = start_receiver(&mut reader).await;
             assert!(matches!(
                 host_data.open(DataKind::Video).await,
                 Err(StreamFailure::Capacity)
@@ -340,11 +364,29 @@ async fn stream_open_requires_direction_and_capability_and_video_is_once_per_gen
                 ClientUpdate::GenerationChanged
             );
             // Both old handles stay idle and held through the next open.
-            let mut fresh = host_data.open(DataKind::Video).await.unwrap();
-            fresh.send(b"second generation").await.unwrap();
-            let mut fresh_read = client_data.accept().await.unwrap();
-            let frame = fresh_read.receive().await.unwrap().unwrap();
-            assert_eq!((frame.header.generation, frame.header.sequence), (2, 0));
+            let mut fresh = host_data
+                .open(DataKind::Video)
+                .await
+                .unwrap()
+                .into_video(clock)
+                .unwrap();
+            sender.retire(video.scope()).unwrap();
+            sender.advance(fresh.scope()).unwrap();
+            fresh
+                .send_config(&mut sender, config(fresh.scope()))
+                .await
+                .unwrap();
+            let mut fresh_read = client_data.accept().await.unwrap().into_video().unwrap();
+            assert_eq!(fresh_read.scope(), fresh.scope());
+            receiver.retire(reader.scope()).unwrap();
+            receiver.advance(fresh_read.scope()).unwrap();
+            receive_config(&mut fresh_read, &mut receiver).await;
+            let ticket = submit(&mut sender, fresh.scope(), clock);
+            let bytes = avcc(6, true);
+            let idr = au(ticket, &bytes);
+            assert_eq!((idr.meta().generation, idr.meta().sequence), (2, 0));
+            fresh.send_au(&mut sender, ticket, idr).await.unwrap();
+            receive_au(&mut fresh_read, &mut receiver, idr).await;
             let mut new_bulk = host_data.open(DataKind::Bulk).await.unwrap();
             let mut new_bulk_reader = client_data.accept().await.unwrap();
             // A dropped old ticket must not erase a replacement bulk slot.
@@ -359,19 +401,20 @@ async fn stream_open_requires_direction_and_capability_and_video_is_once_per_gen
                 b"fresh bulk"
             );
             assert!(matches!(
-                video.send(b"stale").await,
-                Err(StreamFailure::StaleGeneration)
+                video.send_config(&mut sender, config(video.scope())).await,
+                Err(VideoFailure::Stream(StreamFailure::StaleGeneration))
             ));
             assert!(matches!(
                 reader.receive().await,
-                Err(StreamFailure::StaleGeneration)
+                Err(VideoFailure::Stream(StreamFailure::StaleGeneration))
             ));
             drop((video, reader));
-            fresh.send(b"still current").await.unwrap();
-            assert_eq!(
-                fresh_read.receive().await.unwrap().unwrap().bytes,
-                b"still current"
-            );
+            let ticket = submit(&mut sender, fresh.scope(), clock);
+            let bytes = avcc(6, false);
+            let dependent = au(ticket, &bytes);
+            assert_eq!(dependent.meta().sequence, 1);
+            fresh.send_au(&mut sender, ticket, dependent).await.unwrap();
+            receive_au(&mut fresh_read, &mut receiver, dependent).await;
             let (written, eof) = tokio::join!(fresh.finish(), fresh_read.receive());
             written.unwrap();
             assert!(eof.unwrap().is_none());
@@ -430,27 +473,28 @@ async fn video_open_cancellation_preserves_only_unallocated_allowance() {
                 client.receive().await.unwrap(),
                 ClientUpdate::GenerationChanged
             );
+            let clock = VideoClock::new();
             let mut video = outgoing
                 .open(DataKind::Video)
                 .await
                 .unwrap_or_else(|error| {
                     panic!("cancelled before allocation but could not retry: {error}")
-                });
+                })
+                .into_video(clock)
+                .unwrap();
             let reader = incoming.accept().await.unwrap();
             assert_eq!(reader.kind(), DataKind::Video);
             drop((old_video, old_bulk, old_first, old_second));
 
-            // Allocation is now confirmed by the peer. Cancel an owned write
-            // while its reader holds credit; the lane dies but remains used.
-            video
-                .send(&vec![
-                    0;
-                    STREAM_RECEIVE_WINDOW - DATA_PREAMBLE_LEN - HEADER_LEN
-                ])
-                .await
-                .unwrap();
+            // Allocation is confirmed by the peer. The reader does not drain
+            // its credit; the typed AU and its framing exceed one window.
+            // Cancel that owned write: the lane dies but remains used.
+            let mut sender = start_sender(&mut video).await;
+            let ticket = submit(&mut sender, video.scope(), clock);
+            let bytes = avcc(STREAM_RECEIVE_WINDOW, true);
+            let idr = au(ticket, &bytes);
             {
-                let blocked_write = video.send(b"cancel after allocation");
+                let blocked_write = video.send_au(&mut sender, ticket, idr);
                 tokio::pin!(blocked_write);
                 poll_fn(|cx| {
                     assert!(blocked_write.as_mut().poll(cx).is_pending());
@@ -458,6 +502,10 @@ async fn video_open_cancellation_preserves_only_unallocated_allowance() {
                 })
                 .await;
             }
+            assert!(matches!(
+                video.send_au(&mut sender, ticket, idr).await,
+                Err(VideoFailure::Stream(StreamFailure::Closed))
+            ));
             assert!(matches!(
                 outgoing.open(DataKind::Video).await,
                 Err(StreamFailure::Capacity)
@@ -572,8 +620,19 @@ async fn video_two_generations_ahead_waits_for_both_ordered_control_notices() {
                 .wait_for(|snap| snap.info.generation == 3)
                 .await
                 .unwrap();
-            let mut video = host_data.open(DataKind::Video).await.unwrap();
-            video.send(b"third-generation video").await.unwrap();
+            let clock = VideoClock::new();
+            let mut video = host_data
+                .open(DataKind::Video)
+                .await
+                .unwrap()
+                .into_video(clock)
+                .unwrap();
+            let mut sender = start_sender(&mut video).await;
+            let scope = video.scope();
+            let ticket = submit(&mut sender, scope, clock);
+            let bytes = avcc(6, true);
+            let idr = au(ticket, &bytes);
+            video.send_au(&mut sender, ticket, idr).await.unwrap();
             // Confirm QUIC received the bytes. The client application has not
             // polled the control stream, so it must not deliver video yet.
             video.finish().await.unwrap();
@@ -597,10 +656,11 @@ async fn video_two_generations_ahead_waits_for_both_ordered_control_notices() {
                 );
             }
             assert_eq!(client.info().generation, 3);
-            let mut receiver = accept.await.unwrap();
-            let frame = receiver.receive().await.unwrap().unwrap();
-            assert_eq!(frame.header.generation, 3);
-            assert_eq!(frame.bytes, b"third-generation video");
+            let mut reader = accept.await.unwrap().into_video().unwrap();
+            assert_eq!(reader.scope(), scope);
+            assert_eq!(reader.scope().control_generation, 3);
+            let mut receiver = start_receiver(&mut reader).await;
+            receive_au(&mut reader, &mut receiver, idr).await;
             client.shutdown().await.unwrap();
         };
         let (end, ()) = tokio::join!(host.run(), exercise);

@@ -1,5 +1,7 @@
 # Union Lean Native Remote Desktop Implementation Plan
 
+> **2026-12-21 update:** The [Union roadmap](../../docs/roadmap.md) records the current user-approved priorities and distinguishes product requirements from initial architecture choices. The dated context, phase order and proposed host model below are the original engineering plan, not a record of current test results or user-imposed privilege restrictions. Existing safety and authorization requirements still apply.
+
 > **For Hermes:** Use the `subagent-driven-development` skill to implement this plan task-by-task. This document authorizes no implementation, installation, policy change, or deployment by itself.
 
 **Goal:** Build a lean Rust application that shows Amit’s Windows 11 ARM64 work desktop in a bordered or borderless half-screen Mac window, with responsive keyboard/mouse control, closed-lid operation, and bidirectional text/file copy-paste and Finder↔Explorer file drag-and-drop.

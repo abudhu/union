@@ -2,6 +2,7 @@ use std::{
     io,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
+    time::Duration,
 };
 
 use quinn::{Connection, ConnectionError, Endpoint, VarInt};
@@ -27,7 +28,15 @@ use rustls::{
 
 use crate::{EnrolledPeer, Identity, Role};
 
+#[path = "memory.rs"]
+pub(crate) mod memory;
+
 pub const UNION_ALPN: &[u8] = b"union/1";
+// Never negotiate an interactive connection down to a read-only, trial,
+// or lab profile, even if the other endpoint offers the same capabilities.
+// Revision 2 requires request-scoped host refusals. Reject a mixed pair
+// during admission, not on the first picture gap during a live session.
+pub(crate) const INTERACTIVE_ALPN: &[u8] = b"union-control/2";
 
 // B1 explicitly selects one provider. rustls deprecates ring's constructor for its
 // lack of post-quantum algorithms, not for failure to provide TLS 1.3.
@@ -54,8 +63,16 @@ pub fn client_config(
     client: &Identity,
     host: &EnrolledPeer,
 ) -> Result<quinn::ClientConfig, TlsConfigError> {
+    client_config_with_alpn(client, host, UNION_ALPN)
+}
+
+pub(crate) fn client_config_with_alpn(
+    client: &Identity,
+    host: &EnrolledPeer,
+    alpn: &[u8],
+) -> Result<quinn::ClientConfig, TlsConfigError> {
     Ok(quinn::ClientConfig::new(Arc::new(
-        QuicClientConfig::try_from(client_tls(client, host)?)?,
+        QuicClientConfig::try_from(client_tls(client, host, alpn)?)?,
     )))
 }
 
@@ -63,13 +80,15 @@ pub fn client_config(
 pub enum ListenerBindError {
     #[error(transparent)]
     Tls(#[from] TlsConfigError),
-    #[error("could not bind QUIC loopback listener: {0}")]
+    #[error("could not bind QUIC listener: {0}")]
     Io(#[from] io::Error),
 }
 
 /// A loopback-only QUIC listener that authenticates one enrolled client.
 pub struct PairedListener {
     endpoint: Endpoint,
+    expected_source: Option<Ipv4Addr>,
+    tap_source: Option<SocketAddrV4>,
 }
 
 impl PairedListener {
@@ -78,31 +97,66 @@ impl PairedListener {
         host: &Identity,
         client: &EnrolledPeer,
     ) -> Result<Self, ListenerBindError> {
-        Self::bind(host, client, |_| {})
+        Self::bind(loopback_address(), None, host, client, UNION_ALPN, |_| {})
     }
 
     pub(crate) fn bind_session_loopback(
         host: &Identity,
         client: &EnrolledPeer,
     ) -> Result<Self, ListenerBindError> {
-        Self::bind(host, client, |config| {
-            config.transport_config(session_transport(Role::Host));
-            config.max_incoming(4).migration(false);
+        Self::bind(
+            loopback_address(),
+            None,
+            host,
+            client,
+            UNION_ALPN,
+            configure_session_server,
+        )
+    }
+
+    // Only SessionListener's validated opt-in can call this constructor.
+    pub(crate) fn bind_session_view(
+        addr: SocketAddrV4,
+        client_ip: Ipv4Addr,
+        host: &Identity,
+        client: &EnrolledPeer,
+        alpn: &[u8],
+    ) -> Result<Self, ListenerBindError> {
+        Self::bind(addr, Some(client_ip), host, client, alpn, |config| {
+            configure_view_server(config, alpn)
         })
     }
 
-    fn bind(
+    pub(crate) fn bind_session_tap(
+        addr: SocketAddrV4,
+        source: SocketAddrV4,
         host: &Identity,
         client: &EnrolledPeer,
+    ) -> Result<Self, ListenerBindError> {
+        let mut listener = Self::bind(addr, None, host, client, UNION_ALPN, |config| {
+            config.transport_config(tap_transport(Role::Host));
+            config.max_incoming(1).migration(false);
+        })?;
+        listener.tap_source = Some(source);
+        Ok(listener)
+    }
+
+    fn bind(
+        addr: SocketAddrV4,
+        expected_source: Option<Ipv4Addr>,
+        host: &Identity,
+        client: &EnrolledPeer,
+        alpn: &[u8],
         configure: impl FnOnce(&mut quinn::ServerConfig),
     ) -> Result<Self, ListenerBindError> {
-        let crypto =
-            QuicServerConfig::try_from(server_tls(host, client)?).map_err(TlsConfigError::from)?;
-        let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        let mut config = server_config(host, client, alpn)?;
         configure(&mut config);
-        let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0));
-        let endpoint = Endpoint::server(config, addr)?;
-        Ok(Self { endpoint })
+        let endpoint = Endpoint::server(config, addr.into())?;
+        Ok(Self {
+            endpoint,
+            expected_source,
+            tap_source: None,
+        })
     }
 
     /// The bound loopback address and assigned port.
@@ -115,8 +169,25 @@ impl PairedListener {
     /// A successful connection is returned only after client authentication completes.
     /// An unsuccessful attempt returns `Some(Err(_))`; `None` means the endpoint has stopped.
     pub async fn accept(&self) -> Option<Result<Connection, ConnectionError>> {
-        let incoming = self.endpoint.accept().await?;
-        Some(incoming.await)
+        loop {
+            let incoming = self.endpoint.accept().await?;
+            let remote = incoming.remote_address();
+            if match self.tap_source {
+                Some(source) => remote == SocketAddr::V4(source),
+                None => allows_source(self.expected_source, remote),
+            } {
+                return Some(incoming.await); // Quinn completes mutual TLS before making this ready.
+            }
+            // Drop this attempt without advancing the handshake or sending a response.
+            incoming.ignore();
+            // Give the caller's accept deadline a poll even if the queue stays ready.
+            tokio::task::yield_now().await;
+        }
+    }
+
+    pub(crate) fn matches_tap_source(&self, remote: SocketAddr) -> bool {
+        self.tap_source
+            .is_some_and(|source| remote == SocketAddr::V4(source))
     }
 
     /// Stop accepting and close all connections.
@@ -130,29 +201,124 @@ impl PairedListener {
     }
 }
 
+fn server_config(
+    host: &Identity,
+    client: &EnrolledPeer,
+    alpn: &[u8],
+) -> Result<quinn::ServerConfig, TlsConfigError> {
+    let crypto = QuicServerConfig::try_from(server_tls(host, client, alpn)?)?;
+    Ok(quinn::ServerConfig::with_crypto(Arc::new(crypto)))
+}
+
+fn loopback_address() -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)
+}
+
+fn configure_session_server(config: &mut quinn::ServerConfig) {
+    config.transport_config(session_transport(Role::Host));
+    config.max_incoming(4).migration(false);
+}
+
+fn allows_source(expected: Option<Ipv4Addr>, remote: SocketAddr) -> bool {
+    expected.is_none_or(|ip| matches!(remote, SocketAddr::V4(addr) if *addr.ip() == ip))
+}
+
+fn configure_view_server(config: &mut quinn::ServerConfig, alpn: &[u8]) {
+    config.transport_config(view_transport(Role::Host, alpn));
+    config.max_incoming(4).migration(false);
+}
+
+// Credit, not record size. Allow several fragments in flight while keeping
+// a stalled receiver far below one maximum AU. Two candidate uni streams
+// can each consume a grant; keep connection headroom for control.
+pub(crate) const VIEW_STREAM_WINDOW: u32 = 64 * 1024;
+// One fresh desktop bootstrap (~540 kB) plus framing should not need a
+// MAX_STREAM_DATA round trip. An established 1.77 MB IDR still needs a
+// draining reader. Bound the entire interactive connection to 2 MiB.
+const INTERACTIVE_STREAM_WINDOW: u32 = 640 * 1024;
+
 pub(crate) const STREAM_WINDOW: u32 = 16 * 1024;
+
+#[test]
+fn view_only_source_policy_compares_exact_ipv4_and_not_the_ephemeral_port() {
+    let client = Ipv4Addr::new(10, 0, 1, 8);
+    for port in [50111, 50112] {
+        assert!(allows_source(
+            Some(client),
+            SocketAddrV4::new(client, port).into()
+        ));
+    }
+    for remote in [
+        "10.0.1.9:50111",
+        "127.0.0.1:50111",
+        "[::ffff:10.0.1.8]:50111",
+    ] {
+        assert!(!allows_source(Some(client), remote.parse().unwrap()));
+    }
+}
 
 pub(crate) fn inbound_uni_limit(role: Role) -> u32 {
     if role == Role::Host { 1 } else { 2 }
 }
 
 pub(crate) fn session_transport(role: Role) -> Arc<quinn::TransportConfig> {
+    Arc::new(transport(role, inbound_uni_limit(role), 10_000))
+}
+
+pub(crate) const VIEW_IDLE_MS: u32 = 10_000;
+
+pub(crate) fn view_transport(role: Role, alpn: &[u8]) -> Arc<quinn::TransportConfig> {
+    let mut config = transport(role, inbound_uni_limit(role), VIEW_IDLE_MS);
+    let stream = if alpn == INTERACTIVE_ALPN {
+        // Transport PINGs keep a quiet desktop connected, never renew input
+        // leases, and still require peer traffic within the finite idle limit.
+        config.keep_alive_interval(Some(Duration::from_secs(3)));
+        INTERACTIVE_STREAM_WINDOW
+    } else {
+        VIEW_STREAM_WINDOW
+    };
+    // An opted-in interactive host may grant a second client bidi. Even a
+    // completely unread text lane must leave both video grants and control
+    // headroom intact. No extra per-stream or video credit.
+    let connection = if alpn == INTERACTIVE_ALPN {
+        3 * stream + VIEW_STREAM_WINDOW
+    } else {
+        2 * stream + VIEW_STREAM_WINDOW
+    };
+    // Neither authenticated view route has a bulk lane. Quinn's per-stream
+    // grant also covers control; the application control body cap is unchanged.
+    match role {
+        Role::Host => config.send_window(u64::from(connection)),
+        Role::Client => config
+            .stream_receive_window(stream.into())
+            .receive_window(connection.into()),
+    };
+    Arc::new(config)
+}
+
+pub(crate) fn tap_transport(role: Role) -> Arc<quinn::TransportConfig> {
+    // Both endpoints need finite headroom over the 14s owner deadline.
+    Arc::new(transport(role, 0, 20_000)) // Single client-originated control stream; no data lanes.
+}
+
+fn transport(role: Role, uni_limit: u32, idle_ms: u32) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
     transport
         .max_concurrent_bidi_streams(u32::from(role == Role::Host).into())
-        .max_concurrent_uni_streams(inbound_uni_limit(role).into())
+        .max_concurrent_uni_streams(uni_limit.into())
         .stream_receive_window(STREAM_WINDOW.into())
         .receive_window(65_536u32.into())
         .send_window(65_536)
-        .max_idle_timeout(Some(VarInt::from_u32(10_000).into()))
+        .max_idle_timeout(Some(VarInt::from_u32(idle_ms).into()))
         .datagram_receive_buffer_size(None)
         .datagram_send_buffer_size(0);
-    Arc::new(transport)
+    transport
 }
 
 fn client_tls(
     client: &Identity,
     host: &EnrolledPeer,
+    alpn: &[u8],
 ) -> Result<rustls::ClientConfig, TlsConfigError> {
     check_roles(client, Role::Client, host, Role::Host)?;
     let provider = provider();
@@ -162,7 +328,7 @@ fn client_tls(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(pinned))
         .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(client.certified())));
-    tls.alpn_protocols = vec![UNION_ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
     tls.enable_early_data = false;
     tls.resumption = Resumption::disabled();
     Ok(tls)
@@ -171,6 +337,7 @@ fn client_tls(
 fn server_tls(
     host: &Identity,
     client: &EnrolledPeer,
+    alpn: &[u8],
 ) -> Result<rustls::ServerConfig, TlsConfigError> {
     check_roles(host, Role::Host, client, Role::Client)?;
     let provider = provider();
@@ -179,7 +346,7 @@ fn server_tls(
         .with_protocol_versions(&[&TLS13])?
         .with_client_cert_verifier(Arc::new(pinned))
         .with_cert_resolver(Arc::new(SingleCertAndKey::from(host.certified())));
-    tls.alpn_protocols = vec![UNION_ALPN.to_vec()];
+    tls.alpn_protocols = vec![alpn.to_vec()];
     tls.send_tls13_tickets = 0;
     tls.max_tls13_tickets = 0;
     tls.session_storage = Arc::new(NoServerSessionStorage {});
@@ -346,6 +513,10 @@ impl ClientCertVerifier for PinnedClient {
 }
 
 #[cfg(test)]
+#[path = "view_flight_tests.rs"]
+mod flight;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::PeerCertificate;
@@ -355,6 +526,47 @@ mod tests {
         server::ServerSessionMemoryCache,
     };
     use zeroize::Zeroizing;
+
+    fn assert_transport_idle(
+        config: Arc<quinn::TransportConfig>,
+        idle_ms: u32,
+        keep_alive: Option<Duration>,
+    ) {
+        // Pinned Quinn exposes these fields via Debug, but has no getters.
+        let fields = format!("{config:?}");
+        let expected = VarInt::from_u32(idle_ms);
+        assert!(
+            fields.contains(&format!("max_idle_timeout: Some({expected:?}),")),
+            "expected finite QUIC idle of {idle_ms} ms: {fields}"
+        );
+        assert!(
+            fields.contains(&format!("keep_alive_interval: {keep_alive:?},")),
+            "{fields}"
+        );
+    }
+
+    #[test]
+    fn transport_idle_tap_host_has_bounded_headroom() {
+        assert_transport_idle(tap_transport(Role::Host), 20_000, None);
+    }
+
+    #[test]
+    fn transport_idle_tap_client_has_bounded_headroom() {
+        assert_transport_idle(tap_transport(Role::Client), 20_000, None);
+    }
+
+    #[test]
+    fn transport_idle_only_interactive_keeps_alive_with_finite_peer_timeout() {
+        for role in [Role::Host, Role::Client] {
+            assert_transport_idle(session_transport(role), 10_000, None);
+            assert_transport_idle(view_transport(role, UNION_ALPN), 10_000, None);
+            assert_transport_idle(
+                view_transport(role, INTERACTIVE_ALPN),
+                10_000,
+                Some(Duration::from_secs(3)),
+            );
+        }
+    }
 
     #[test]
     fn configured_client_verifier_checks_dns_and_eku() {
@@ -446,8 +658,8 @@ mod tests {
     fn neither_role_allows_tls_resumption() {
         let client = Identity::generate(Role::Client).unwrap();
         let host = Identity::generate(Role::Host).unwrap();
-        let dial = client_tls(&client, &pin(&host)).unwrap();
-        let listen = server_tls(&host, &pin(&client)).unwrap();
+        let dial = client_tls(&client, &pin(&host), UNION_ALPN).unwrap();
+        let listen = server_tls(&host, &pin(&client), UNION_ALPN).unwrap();
         assert!(!dial.enable_early_data);
         assert_eq!(listen.max_early_data_size, 0);
         assert!(!listen.send_half_rtt_data);

@@ -1,5 +1,7 @@
 //! A deliberately bounded probe subset: progressive 8-bit 4:2:0 H.264,
 //! one SPS/PPS at a time, no B pictures or FMO. Not a general media demuxer.
+use union_core::video::{AccessUnit as WireAccessUnit, CodecConfig, ColorMatrix, ColorRange};
+
 pub const MAX_NAL: usize = 4 * 1024 * 1024;
 pub const MAX_PARAMETER_SET: usize = 4096;
 pub const MAX_FILE: usize = 64 * 1024 * 1024;
@@ -136,7 +138,8 @@ impl Bits {
         self.n(5)?;
         Ok(())
     }
-    fn vui(&mut self) -> Result<(), String> {
+    fn vui(&mut self) -> Result<VuiColor, String> {
+        let mut color = VuiColor::default();
         if self.n(1)? != 0 && self.n(8)? == 255 {
             self.n(16)?;
             self.n(16)?;
@@ -146,11 +149,9 @@ impl Bits {
         }
         if self.n(1)? != 0 {
             self.n(3)?;
-            self.n(1)?;
+            color.full_range = self.n(1)? != 0;
             if self.n(1)? != 0 {
-                self.n(8)?;
-                self.n(8)?;
-                self.n(8)?;
+                color.description = Some([self.n(8)?, self.n(8)?, self.n(8)?]);
             }
         }
         if self.n(1)? != 0 {
@@ -185,7 +186,7 @@ impl Bits {
             self.ue(16)?;
             self.ue(16)?;
         }
-        Ok(())
+        Ok(color)
     }
     fn se(&mut self) -> Result<i32, String> {
         let n = self.ue(65535)?;
@@ -196,6 +197,33 @@ impl Bits {
         })
     }
 }
+#[derive(Clone, Copy, Debug, Default)]
+struct VuiColor {
+    full_range: bool,
+    // Color primaries, transfer characteristics, matrix coefficients, in VUI order.
+    description: Option<[u32; 3]>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+enum PictureOrder {
+    Lsb(usize),
+    Delta {
+        always_zero: bool,
+    },
+    #[default]
+    Implicit,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PictureSyntax {
+    baseline: bool,
+    frame_num_bits: usize,
+    mb_count: u32,
+    poc: PictureOrder,
+    bottom_delta: bool,
+    color: VuiColor,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Parameters {
     pub sps: Vec<u8>,
@@ -204,6 +232,7 @@ pub struct Parameters {
     pub width: u32,
     pub height: u32,
     pps_id: u32,
+    syntax: PictureSyntax,
 }
 impl Parameters {
     pub fn update(&mut self, sps: &[u8], pps: &[u8]) -> Result<u64, String> {
@@ -216,8 +245,8 @@ impl Parameters {
         }
         let mut s = Bits::new(sps)?;
         let profile = s.n(8)?;
-        s.n(8)?;
-        s.n(8)?;
+        let constraints = s.n(8)?;
+        let level = s.n(8)?;
         let sps_id = s.ue(31)?;
         match profile {
             66 | 77 | 88 => (),
@@ -232,22 +261,21 @@ impl Parameters {
             }
             _ => return Err("unsupported H.264 profile".into()),
         }
-        s.ue(12)?;
-        match s.ue(2)? {
-            0 => {
-                s.ue(12)?;
-            }
+        let frame_num_bits = (s.ue(12)? + 4) as usize;
+        let poc = match s.ue(2)? {
+            0 => PictureOrder::Lsb((s.ue(12)? + 4) as usize),
             1 => {
-                s.n(1)?;
+                let always_zero = s.n(1)? != 0;
                 s.se()?;
                 s.se()?;
                 let n = s.ue(255)?;
                 for _ in 0..n {
                     s.se()?;
                 }
+                PictureOrder::Delta { always_zero }
             }
-            _ => (),
-        }
+            _ => PictureOrder::Implicit,
+        };
         s.ue(16)?;
         s.n(1)?;
         let mw = s.ue(239)? + 1;
@@ -269,9 +297,11 @@ impl Parameters {
                 .checked_sub((top + bottom) * 2)
                 .ok_or("invalid crop")?;
         }
-        if s.n(1)? != 0 {
-            s.vui()?;
-        }
+        let color = if s.n(1)? != 0 {
+            s.vui()?
+        } else {
+            VuiColor::default()
+        };
         s.finish()?;
         if width == 0 || height == 0 || width > 3840 || height > 2160 {
             return Err("dimensions out of bounds".into());
@@ -281,22 +311,23 @@ impl Parameters {
         if p.ue(31)? != sps_id {
             return Err("PPS references a different SPS".into());
         }
-        p.n(1)?;
-        p.n(1)?;
+        let entropy_coding = p.n(1)? != 0;
+        let bottom_delta = p.n(1)? != 0;
         if p.ue(7)? != 0 {
             return Err("FMO not supported".into());
         }
         p.ue(31)?;
         p.ue(31)?;
+        let weighted_pred = p.n(1)? != 0;
+        let weighted_bipred = p.n(2)?;
+        let qp = p.se()?;
+        let qs = p.se()?;
+        let chroma_qp = p.se()?;
         p.n(1)?;
-        p.n(2)?;
-        p.se()?;
-        p.se()?;
-        p.se()?;
         p.n(1)?;
-        p.n(1)?;
-        p.n(1)?;
-        if !p.trailing_only() {
+        let redundant = p.n(1)? != 0;
+        let has_extension = !p.trailing_only();
+        if has_extension {
             p.n(1)?; // transform_8x8_mode_flag
             if p.n(1)? != 0 {
                 return Err("PPS scaling matrices unsupported".into());
@@ -314,10 +345,148 @@ impl Parameters {
             self.width = width;
             self.height = height;
             self.pps_id = pps_id;
+            self.syntax = PictureSyntax {
+                baseline: profile == 66
+                    && constraints & 3 == 0
+                    && matches!(
+                        level,
+                        10 | 11
+                            | 12
+                            | 13
+                            | 20
+                            | 21
+                            | 22
+                            | 30
+                            | 31
+                            | 32
+                            | 40
+                            | 41
+                            | 42
+                            | 50
+                            | 51
+                            | 52
+                            | 60
+                            | 61
+                            | 62
+                    )
+                    && !entropy_coding
+                    && !weighted_pred
+                    && weighted_bipred == 0
+                    && (-26..=25).contains(&qp)
+                    && (-26..=25).contains(&qs)
+                    && (-12..=12).contains(&chroma_qp)
+                    && !redundant
+                    && !has_extension,
+                frame_num_bits,
+                mb_count: mw * mh,
+                poc,
+                bottom_delta,
+                color,
+            };
         }
         Ok(self.generation)
     }
 }
+fn slice_prefix(b: &mut Bits) -> Result<(u32, u32, u32), String> {
+    Ok((b.ue(32400)?, b.ue(9)? % 5, b.ue(255)?))
+}
+
+/// Negotiated B3 subset, intentionally narrower than the finite file probe.
+/// Baseline (including Constrained Baseline), progressive 8-bit 4:2:0,
+/// limited range and BT.709 only. Absent/unspecified VUI color descriptions
+/// use the declared wire matrix; any conflicting explicit SPS color fails.
+/// This admits compressed YUV, not a color-managed RGB presentation path.
+pub struct StreamParameters(Parameters);
+
+impl StreamParameters {
+    pub fn validate(config: CodecConfig<'_>) -> Result<Self, String> {
+        let mut p = Parameters::default();
+        p.update(config.sps(), config.pps())?;
+        let meta = config.meta();
+        if (p.width, p.height) != (u32::from(meta.width), u32::from(meta.height)) {
+            return Err("declared dimensions disagree with cropped SPS dimensions".into());
+        }
+        if !p.syntax.baseline {
+            return Err("stream requires supported Baseline/Constrained Baseline SPS/PPS".into());
+        }
+        let color = p.syntax.color;
+        if meta.range != ColorRange::Limited
+            || meta.matrix != ColorMatrix::Bt709
+            || color.full_range
+            || color
+                .description
+                .is_some_and(|codes| codes.iter().any(|code| !matches!(code, 1 | 2)))
+        {
+            return Err(
+                "stream requires limited range and BT.709 without conflicting SPS color".into(),
+            );
+        }
+        Ok(Self(p))
+    }
+
+    pub fn parameters(&self) -> &Parameters {
+        &self.0
+    }
+
+    /// Check the slice prefix and primary picture identifiers (H.264
+    /// 7.4.1.2.4) across the core-validated AVCC NALs. Macroblock decoding
+    /// and reference-picture reconstruction are left to VideoToolbox. On
+    /// success the Boolean is the picture's `nal_ref_idc != 0` status.
+    pub fn check_picture(&self, au: WireAccessUnit<'_>) -> Result<bool, String> {
+        let p = &self.0;
+        let mut bytes = au.avcc();
+        let mut previous = None;
+        while let Some((length, rest)) = bytes.split_first_chunk::<4>() {
+            // AccessUnit has already checked these lengths and NAL types.
+            let (nal, tail) = rest.split_at(u32::from_be_bytes(*length) as usize);
+            bytes = tail;
+            let kind = nal[0] & 31;
+            if !matches!(kind, 1 | 5) {
+                // After a VCL NAL, SEI begins the next AU (H.264 7.4.1.2.3).
+                if kind == 6 && previous.is_some() {
+                    return Err("SEI must precede the first VCL NAL of an access unit".into());
+                }
+                continue;
+            }
+            let idr = kind == 5;
+            let mut b = Bits::new(nal)?;
+            let (first, slice_type, pps) = slice_prefix(&mut b)?;
+            if first >= p.syntax.mb_count
+                || pps != p.pps_id
+                || !matches!(slice_type, 0 | 2)
+                || (idr && slice_type != 2)
+            {
+                return Err("unsupported slice type, PPS or macroblock index".into());
+            }
+            let frame = b.n(p.syntax.frame_num_bits)?;
+            if idr && frame != 0 {
+                return Err("IDR frame_num must be zero".into());
+            }
+            let idr_id = if idr { Some(b.ue(65535)?) } else { None };
+            let order = match p.syntax.poc {
+                PictureOrder::Lsb(bits) => (
+                    b.n(bits)? as i32,
+                    if p.syntax.bottom_delta { b.se()? } else { 0 },
+                ),
+                PictureOrder::Delta { always_zero: false } => {
+                    (b.se()?, if p.syntax.bottom_delta { b.se()? } else { 0 })
+                }
+                _ => (0, 0),
+            };
+            let identity = (frame, idr_id, order, nal[0] & 0x60 != 0);
+            if previous.map_or(first != 0, |(last, prior)| {
+                first <= last || identity != prior
+            }) {
+                return Err("AVCC sample must contain one ordered primary picture".into());
+            }
+            previous = Some((first, identity));
+        }
+        previous
+            .map(|(_, (_, _, _, reference))| reference)
+            .ok_or_else(|| "no coded primary picture".into())
+    }
+}
+
 #[derive(Debug)]
 pub struct AccessUnit {
     pub avcc: Vec<u8>,
@@ -365,12 +534,10 @@ pub fn access_units(bytes: &[u8]) -> Result<Vec<AccessUnit>, String> {
             }
             1 | 5 => {
                 let mut b = Bits::new(nal)?;
-                let first_mb = b.ue(32400)?;
-                let slice_type = b.ue(9)? % 5;
+                let (first_mb, slice_type, pps_id) = slice_prefix(&mut b)?;
                 if slice_type == 1 {
                     return Err("B pictures unsupported by fixed-PTS probe".into());
                 }
-                let pps_id = b.ue(255)?;
                 if first_mb == 0 {
                     finish(&mut units, &mut slices, &parameters, idr)?;
                     parameters.update(sps, pps)?;

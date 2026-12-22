@@ -1,6 +1,7 @@
 //! A child process isolates potentially stuck driver/COM calls. The supervisor
 //! itself performs no capture. Forced termination is NEVER graceful-cleanup proof.
 use crate::cli::{Args, Invocation, Mode};
+use crate::desktop_pipe;
 use crate::fixture;
 use crate::report::{Report, Stage, Status};
 use std::io::{self, IsTerminal, Read, Write};
@@ -11,7 +12,25 @@ use std::time::{Duration, Instant};
 pub const WORKER_FLAG: &str = "--union-internal-worker-v1";
 const WORKER_PRELUDE: &[u8] = b"UNION-HOST-WORKER/1\n";
 const OUTPUT_LIMIT: usize = 1_048_576;
+pub(crate) fn admission_seconds(access: crate::cli::Access) -> u64 {
+    match access {
+        crate::cli::Access::View => 15,
+        crate::cli::Access::Control => union_core::wire::CONTROL_ADMISSION_SECONDS,
+    }
+}
+// Additional time for WGC/encoder startup, the in-flight frame, drain/FIN,
+// peer close and endpoint idle, plus parent/worker startup and report output.
+const VIEW_OUTER_GRACE_SECS: u64 = 17;
 type Drain = mpsc::Receiver<Result<Vec<u8>, String>>;
+
+pub(crate) fn launcher_connected() -> bool {
+    let mut input = io::stdin();
+    let mut bytes = [0; desktop_pipe::START.len()];
+    is_pipe(&input)
+        && is_pipe(&io::stdout())
+        && input.read_exact(&mut bytes).is_ok()
+        && bytes == desktop_pipe::START
+}
 
 // The private flag and framed stdin prevent accidental activation. Synthetic
 // results also require a pipe, but neither check authenticates the pipe peer.
@@ -28,10 +47,33 @@ pub fn check_worker_handoff(mode: Mode) -> Result<(), &'static str> {
             return Err("stdout must be a pipe for a synthetic fixture");
         }
     }
+    if mode == Mode::SyntheticStream {
+        let stdout = io::stdout();
+        if stdout.is_terminal() || !is_pipe(&stdout) {
+            return Err("stdout must be a pipe for a synthetic stream worker");
+        }
+    }
+    if mode == Mode::SyntheticVideoLoopback {
+        let stdout = io::stdout();
+        if stdout.is_terminal() || !is_pipe(&stdout) {
+            return Err("stdout must be a pipe for a synthetic video loopback worker");
+        }
+    }
+    if mode.live() {
+        let stdout = io::stdout();
+        if stdout.is_terminal() || !is_pipe(&stdout) {
+            return Err("stdout must be a pipe for a live view worker");
+        }
+    }
     let mut reader = stdin.lock();
     let mut prelude = [0; WORKER_PRELUDE.len()];
     if reader.read_exact(&mut prelude).is_err() || prelude != WORKER_PRELUDE {
         return Err("missing, truncated or invalid prelude");
+    }
+    #[cfg(windows)]
+    if *desktop_pipe::MANAGED {
+        drop(reader);
+        return crate::control_stop::watch_owner().map_err(|_| "cannot watch desktop owner");
     }
     // The parent closes its only writer immediately. Require EOF without
     // buffering or allocating based on caller-supplied lengths.
@@ -86,7 +128,18 @@ pub fn run(args: &Args) -> Report {
 fn launch(args: &Args) -> Result<Report, String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut command = Command::new(executable);
-    command.args([WORKER_FLAG, "--json"]);
+    if *desktop_pipe::MANAGED {
+        command.arg(desktop_pipe::FLAG);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(windows::Win32::System::Threading::CREATE_NO_WINDOW.0);
+        }
+    }
+    command.arg(WORKER_FLAG);
+    if !args.mode().live() {
+        command.arg("--json");
+    }
     let budget = Duration::from_secs(match &args.invocation {
         Invocation::Probe(capture) => {
             command.args(["--probe", "--seconds", &capture.seconds.to_string()]);
@@ -103,6 +156,53 @@ fn launch(args: &Args) -> Result<Report, String> {
             command.arg("--synthetic-fixture").arg(path.as_path());
             15
         }
+        Invocation::SyntheticStream => {
+            command.arg("--synthetic-stream");
+            15
+        }
+        Invocation::SyntheticVideoLoopback => {
+            command.arg("--synthetic-video-loopback");
+            15
+        }
+        Invocation::ServeView(view) => {
+            command
+                .args([
+                    view.access.flag(),
+                    &view.bind.to_string(),
+                    &view.client_ip.to_string(),
+                ])
+                .arg(&view.client_cert)
+                .args([
+                    &view.client_pin.to_string(),
+                    "--monitor-index",
+                    &view.monitor_index.to_string(),
+                ]);
+            if view.gpu_input {
+                command.args([
+                    "--gpu-input",
+                    "--fps",
+                    &u32::from(view.rate).to_string(),
+                    "--mbps",
+                    &u32::from(view.bitrate).to_string(),
+                ]);
+            }
+            if view.local_cursor {
+                command.arg("--local-cursor");
+            }
+            if let Some(mode) = view.clipboard_argument() {
+                command.args(["--clipboard", mode]);
+            }
+            match view.seconds {
+                Some(seconds) => {
+                    command.args(["--seconds", &seconds.to_string()]);
+                }
+                None => {
+                    command.arg("--until-disconnect");
+                }
+            }
+            command.arg("--json");
+            view.seconds.unwrap_or(0) + admission_seconds(view.access) + VIEW_OUTER_GRACE_SECS
+        }
     });
     let stdout_limit = OUTPUT_LIMIT
         + if args.mode() == Mode::SyntheticFixture {
@@ -110,7 +210,8 @@ fn launch(args: &Args) -> Result<Report, String> {
         } else {
             0
         };
-    let (status, stdout, stderr) = supervise(command, budget, stdout_limit)?;
+    let desktop = matches!(&args.invocation, Invocation::ServeView(view) if view.seconds.is_none());
+    let (status, stdout, stderr) = supervise_mode(command, budget, stdout_limit, desktop)?;
     complete_worker_report(args, status.code(), &stdout).map_err(|error| {
         format!(
             "worker report invalid ({status}): {error}; stderr={}",
@@ -207,6 +308,26 @@ fn read_worker_report<'a>(
     {
         return Err("worker identity/schema mismatch".into());
     }
+    if let Invocation::ServeView(view) = &args.invocation
+        && (report.requested_seconds != view.seconds.unwrap_or(0)
+            || report.requested_monitor_index != Some(view.monitor_index)
+            || report.live_view.as_ref().is_none_or(|live| {
+                live.gpu_input_requested != view.gpu_input
+                    || live.requested_fps != view.rate
+                    || live.target_mbps != view.bitrate
+                    || live.until_disconnect != view.seconds.is_none()
+                    || live.local_cursor != view.local_cursor
+                    || live.clipboard.is_some() != view.clipboard.enabled()
+                    || live.clipboard.as_ref().is_some_and(|stats| {
+                        (stats.sent != 0 && !(stats.paired && view.clipboard.send))
+                            || (stats.received != 0 && !(stats.paired && view.clipboard.receive))
+                    })
+            }))
+    {
+        return Err(
+            "worker live-view report disagrees with requested mode, monitor, input path, rate, clipboard or duration".into(),
+        );
+    }
     if report.mode == Mode::SyntheticFixture {
         let output = report
             .synthetic_fixture
@@ -243,7 +364,11 @@ fn read_worker_report<'a>(
     Ok((report, None))
 }
 
-fn drain(mut pipe: impl Read + Send + 'static, limit: usize) -> io::Result<Drain> {
+fn drain(
+    mut pipe: impl Read + Send + 'static,
+    limit: usize,
+    progress: Option<mpsc::SyncSender<Instant>>,
+) -> io::Result<Drain> {
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new().spawn(move || {
         let mut bytes = Vec::new();
@@ -256,9 +381,28 @@ fn drain(mut pipe: impl Read + Send + 'static, limit: usize) -> io::Result<Drain
                 }
                 Ok(0) => break Ok(bytes),
                 Ok(count) => {
-                    let retain = count.min(limit.saturating_sub(bytes.len()));
-                    bytes.extend_from_slice(&buffer[..retain]);
-                    overflow |= retain != count;
+                    let mut chunk = &buffer[..count];
+                    if bytes.is_empty()
+                        && let Some(ref sender) = progress
+                    {
+                        while let Some((&tag, rest)) = chunk.split_first() {
+                            match tag {
+                                PROGRESS => {
+                                    let _ = sender.try_send(Instant::now());
+                                }
+                                desktop_pipe::READY | desktop_pipe::CONNECTED
+                                    if *desktop_pipe::MANAGED =>
+                                {
+                                    let _ = desktop_pipe::notify(tag);
+                                }
+                                _ => break,
+                            }
+                            chunk = rest;
+                        }
+                    }
+                    let retain = chunk.len().min(limit.saturating_sub(bytes.len()));
+                    bytes.extend_from_slice(&chunk[..retain]);
+                    overflow |= retain != chunk.len();
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => break Err(format!("read worker output: {error}")),
@@ -269,23 +413,37 @@ fn drain(mut pipe: impl Read + Send + 'static, limit: usize) -> io::Result<Drain
     Ok(receiver)
 }
 
-fn connect(child: &mut Child, stdout_limit: usize) -> Result<(Drain, Drain), String> {
+fn connect(
+    child: &mut Child,
+    stdout_limit: usize,
+    progress: Option<mpsc::SyncSender<Instant>>,
+) -> Result<(Drain, Drain), String> {
     let mut stdin = child.stdin.take().ok_or("worker stdin pipe missing")?;
     let stdout = drain(
         child.stdout.take().ok_or("worker stdout pipe missing")?,
         stdout_limit,
+        progress,
     )
     .map_err(|error| format!("start worker stdout drain: {error}"))?;
     let stderr = drain(
         child.stderr.take().ok_or("worker stderr pipe missing")?,
         OUTPUT_LIMIT,
+        None,
     )
     .map_err(|error| format!("start worker stderr drain: {error}"))?;
-    // The entire fixed prelude fits in the fresh, private pipe without waiting
-    // for the child to read. Drop the sole writer before waiting for the worker.
+    // The console path closes its only writer immediately. In desktop mode
+    // loss of either parent must also close the worker's cancellation pipe.
     stdin
         .write_all(WORKER_PRELUDE)
         .map_err(|error| format!("write worker prelude: {error}"))?;
+    if *desktop_pipe::MANAGED {
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = io::stdin().read(&mut [0]);
+                drop(stdin);
+            })
+            .map_err(|error| format!("start desktop stop relay: {error}"))?;
+    }
     Ok((stdout, stderr))
 }
 
@@ -307,10 +465,20 @@ fn terminate_and_reap(child: &mut Child, cause: &str) -> String {
     }
 }
 
+#[cfg(test)]
 fn supervise(
+    command: Command,
+    budget: Duration,
+    stdout_limit: usize,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    supervise_mode(command, budget, stdout_limit, false)
+}
+
+fn supervise_mode(
     mut command: Command,
     budget: Duration,
     stdout_limit: usize,
+    desktop: bool,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
     let deadline = Instant::now() + budget;
     let mut child = command
@@ -319,29 +487,62 @@ fn supervise(
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| format!("spawn worker: {error}"))?;
-    supervise_child(&mut child, deadline, budget, stdout_limit)
+    supervise_child_mode(&mut child, deadline, budget, stdout_limit, desktop)
 }
 
+#[cfg(test)]
 fn supervise_child(
     child: &mut Child,
     deadline: Instant,
     budget: Duration,
     stdout_limit: usize,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
-    let (stdout, stderr) = connect(child, stdout_limit)
+    supervise_child_mode(child, deadline, budget, stdout_limit, false)
+}
+
+// The worker sends only this prefix byte while the foreground desktop is
+// making progress. It cannot occur at the start of a JSON report. No pulse
+// ever extends a timed run or an outstanding input lease.
+const PROGRESS: u8 = 0x1e;
+pub(crate) const DESKTOP_GRACE: Duration = Duration::from_secs(30);
+
+#[cfg(windows)]
+pub(crate) fn desktop_progress() -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(&[PROGRESS])?;
+    out.flush()
+}
+
+fn supervise_child_mode(
+    child: &mut Child,
+    deadline: Instant,
+    budget: Duration,
+    stdout_limit: usize,
+    desktop: bool,
+) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
+    let (progress, pulses) = mpsc::sync_channel(1);
+    let (stdout, stderr) = connect(child, stdout_limit, desktop.then_some(progress))
         .map_err(|error| terminate_and_reap(child, &format!("worker handoff failed: {error}")))?;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            Ok(None) => {
-                let cause = format!("worker exceeded {} ms overall deadline", budget.as_millis());
-                return Err(terminate_and_reap(child, &cause));
-            }
-            Err(error) => {
-                let cause = format!("worker wait failed: {error}");
-                return Err(terminate_and_reap(child, &cause));
-            }
+    let mut limit = deadline;
+    let status = match wait_for_progress(
+        &mut limit,
+        Instant::now,
+        || child.try_wait(),
+        std::thread::sleep,
+        &pulses,
+    ) {
+        Ok(Some(status)) => status,
+        Ok(None) => {
+            let cause = if desktop {
+                "desktop worker exceeded admission or progress deadline".to_string()
+            } else {
+                format!("worker exceeded {} ms overall deadline", budget.as_millis())
+            };
+            return Err(terminate_and_reap(child, &cause));
+        }
+        Err(error) => {
+            let cause = format!("worker wait failed: {error}");
+            return Err(terminate_and_reap(child, &cause));
         }
     };
     // Bounded even if an unexpected descendant inherited a pipe. These readers
@@ -356,10 +557,54 @@ fn supervise_child(
 }
 
 #[cfg(test)]
+fn wait_for_exit<T>(
+    mut deadline: Instant,
+    now: impl FnMut() -> Instant,
+    poll: impl FnMut() -> io::Result<Option<T>>,
+    sleep: impl FnMut(Duration),
+) -> io::Result<Option<T>> {
+    wait_for_progress(&mut deadline, now, poll, sleep, &mpsc::channel().1)
+}
+
+fn wait_for_progress<T>(
+    limit: &mut Instant,
+    mut now: impl FnMut() -> Instant,
+    mut poll: impl FnMut() -> io::Result<Option<T>>,
+    mut sleep: impl FnMut(Duration),
+    pulses: &mpsc::Receiver<Instant>,
+) -> io::Result<Option<T>> {
+    loop {
+        if let Ok(at) = pulses.try_recv()
+            && at < *limit
+        {
+            *limit = at + DESKTOP_GRACE;
+        }
+        let deadline = *limit;
+        if now() >= deadline {
+            break;
+        }
+        match poll()? {
+            // The poll can observe an exit or return after the deadline even
+            // if it started on time. Do not pass a late exit to report validation.
+            Some(status) => return Ok((now() < deadline).then_some(status)),
+            None => {
+                let remaining = deadline.saturating_duration_since(now());
+                if remaining.is_zero() {
+                    break;
+                }
+                sleep(Duration::from_millis(5).min(remaining));
+            }
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixture::{TEST_ANNEX_B, TestDirectory};
     use crate::report::MftInfo;
+    use std::cell::Cell;
 
     const FIXTURE_ENV: &str = "UNION_HOST_SUPERVISOR_UNIT_FIXTURE";
 
@@ -373,6 +618,67 @@ mod tests {
             ])
             .env(FIXTURE_ENV, action);
         command
+    }
+
+    #[test]
+    fn clipboard_report_cannot_claim_effects_outside_the_host_bound() {
+        let crate::cli::ParseResult::Run(mut args) = Args::parse(
+            [
+                "--serve-control",
+                "192.168.1.10:4433",
+                "192.168.1.11",
+                "mac.der",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "--monitor-index",
+                "0",
+                "--clipboard",
+                "to-mac",
+                "--json",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap() else {
+            panic!("expected control mode");
+        };
+        let mut report = Report::new(&args);
+        let code = Some(i32::from(report.exit_code()));
+        let live = report.live_view.as_mut().unwrap();
+        live.clipboard = Some(
+            union_net::text::TextStats {
+                paired: true,
+                failed: false,
+                sent: 4,
+                received: 1,
+                rejected: 2,
+            }
+            .into(),
+        );
+        let invalid = serde_json::to_vec(&report).unwrap();
+        assert!(read_worker_report(&args, code, &invalid).is_err());
+        report
+            .live_view
+            .as_mut()
+            .unwrap()
+            .clipboard
+            .as_mut()
+            .unwrap()
+            .received = 0;
+        let valid = serde_json::to_vec(&report).unwrap();
+        assert!(read_worker_report(&args, code, &valid).is_ok());
+        assert_eq!(
+            serde_json::to_value(&report).unwrap()["live_view"]["clipboard"],
+            serde_json::json!({"paired":true,"failed":false,"sent":4,"received":0,"rejected":2})
+        );
+        let Invocation::ServeView(view) = &mut args.invocation else {
+            unreachable!()
+        };
+        view.clipboard = Default::default();
+        assert!(read_worker_report(&args, code, &valid).is_err());
+        assert!(
+            serde_json::to_value(Report::new(&args)).unwrap()["live_view"]
+                .get("clipboard")
+                .is_none()
+        );
     }
 
     // Test only: coherent gate fields, not proof of any native call or encode.
@@ -564,6 +870,124 @@ mod tests {
                 .unwrap()
                 .contains("owned-child-unit-fixture")
         );
+    }
+
+    #[test]
+    fn progress_prefix_is_opt_in_and_cannot_hide_malformed_worker_output() {
+        let payload = [PROGRESS, PROGRESS, b'{', PROGRESS, b'}'];
+        let (tx, rx) = mpsc::sync_channel(1);
+        let desktop = drain(io::Cursor::new(payload), 3, Some(tx)).unwrap();
+        assert_eq!(desktop.recv().unwrap().unwrap(), &payload[2..]);
+        assert!(rx.try_recv().is_ok());
+        let timed = drain(io::Cursor::new(payload), 3, None).unwrap();
+        assert!(timed.recv().unwrap().is_err());
+    }
+
+    #[test]
+    fn desktop_pulses_extend_only_a_live_worker_and_never_resurrect_a_stall() {
+        let (send, pulses) = mpsc::sync_channel(1);
+        let start = Instant::now();
+        let now = std::cell::Cell::new(start);
+        let mut stop = start + DESKTOP_GRACE;
+        let workday = Duration::from_secs(8 * 60 * 60);
+        let status = wait_for_progress(
+            &mut stop,
+            || now.get(),
+            || Ok(None::<()>),
+            |_| {
+                let at = now.get()
+                    + if now.get() < start + workday {
+                        Duration::from_secs(5)
+                    } else {
+                        DESKTOP_GRACE
+                    };
+                now.set(at);
+                send.send(at).unwrap();
+            },
+            &pulses,
+        )
+        .unwrap();
+        assert_eq!(status, None);
+        assert_eq!(now.get(), start + workday + DESKTOP_GRACE);
+    }
+
+    #[test]
+    fn watchdog_does_not_poll_at_or_after_deadline() {
+        let deadline = Instant::now();
+        for elapsed in [Duration::ZERO, Duration::from_millis(1)] {
+            let mut polls = 0;
+            let status = wait_for_exit(
+                deadline,
+                || deadline + elapsed,
+                || {
+                    polls += 1;
+                    Ok(Some(37))
+                },
+                |_| panic!("expired watchdog slept"),
+            )
+            .unwrap();
+            assert_eq!((status, polls), (None, 0));
+        }
+    }
+
+    #[test]
+    fn watchdog_rejects_ready_exit_observed_at_or_after_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(1);
+        for elapsed in [Duration::ZERO, Duration::from_millis(1)] {
+            let now = Cell::new(start);
+            let mut polls = 0;
+            let status = wait_for_exit(
+                deadline,
+                || now.get(),
+                || {
+                    polls += 1;
+                    now.set(deadline + elapsed);
+                    Ok(Some(37))
+                },
+                |_| panic!("ready exit caused sleep"),
+            )
+            .unwrap();
+            assert_eq!((status, polls), (None, 1));
+        }
+    }
+
+    #[test]
+    fn watchdog_accepts_ready_exit_observed_before_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(2);
+        let now = Cell::new(start);
+        let status = wait_for_exit(
+            deadline,
+            || now.get(),
+            || {
+                now.set(start + Duration::from_millis(1));
+                Ok(Some(37))
+            },
+            |_| panic!("ready exit caused sleep"),
+        )
+        .unwrap();
+        assert_eq!(status, Some(37));
+    }
+
+    #[test]
+    fn watchdog_limits_pending_sleep_to_remaining_budget() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(8);
+        let now = Cell::new(start);
+        let mut sleeps = Vec::new();
+        let status = wait_for_exit::<()>(
+            deadline,
+            || now.get(),
+            || Ok(None),
+            |delay| {
+                sleeps.push(delay);
+                now.set(now.get() + delay);
+            },
+        )
+        .unwrap();
+        assert_eq!(status, None);
+        assert_eq!(sleeps, [Duration::from_millis(5), Duration::from_millis(3)]);
     }
 
     #[test]

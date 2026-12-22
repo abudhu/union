@@ -6,10 +6,24 @@ use std::{path::Path, process::Command};
 
 #[test]
 fn native_exception_cleanup() {
+    run_native(&[]);
+}
+
+#[test]
+#[ignore = "explicit synthetic offscreen test on a Metal device"]
+fn metal_sharper_fit() {
+    run_native(&["--metal-only"]);
+}
+
+fn run_native(args: &[&str]) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let output_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("native-exception-cleanup");
     std::fs::create_dir_all(&output_dir).unwrap();
-    let binary = output_dir.join("probe-exceptions");
+    let binary = output_dir.join(if args.is_empty() {
+        "probe-exceptions"
+    } else {
+        "probe-metal"
+    });
     let mut command = Command::new("xcrun");
     command.current_dir(root).args([
         "clang",
@@ -35,6 +49,8 @@ fn native_exception_cleanup() {
         "QuartzCore",
         "CoreMedia",
         "CoreVideo",
+        "CoreGraphics",
+        "Metal",
         "CoreFoundation",
         "VideoToolbox",
     ] {
@@ -46,7 +62,7 @@ fn native_exception_cleanup() {
         "test compilation failed:\n{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
-    let result = Command::new(binary).output().unwrap();
+    let result = Command::new(binary).args(args).output().unwrap();
     let stdout = String::from_utf8_lossy(&result.stdout);
     let stderr = String::from_utf8_lossy(&result.stderr);
     println!("{stdout}");

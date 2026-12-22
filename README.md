@@ -2,11 +2,486 @@
 
 A lean native remote-desktop project for a **Windows 11 ARM64** work PC and an **Apple Silicon Mac**: a half-screen bordered/borderless Windows view, one keyboard/mouse, and native text/file clipboard and drag-copy integration.
 
-## Status: loopback sessions verified, not a finished desktop app
+See the [Union roadmap](docs/roadmap.md) for the approved development order, latest Surface trial, closed-lid acceptance test and open design decisions.
 
-[Phase A native feasibility](docs/validation/gate-a.md), [B1 loopback pairing](docs/validation/phase-b1-pairing.md), and [B2 loopback session transport](docs/validation/phase-b2-session.md) have passed. The project does not yet provide a connected remote-desktop session. See the [implementation plan](.hermes/plans/2026-12-14_102846-lean-native-remote-desktop.md) for what remains.
+## Status: paired video and supervised interactive control verified at a 30 FPS ceiling
 
-The runtime design does not retain Sunshine, RustDesk or RDP and does not add a browser, cloud, streaming framework, privileged service or virtual display driver. Native hardware encoding/decoding and closed-lid display availability must be proved on the real devices before product integration.
+[Phase A native feasibility](docs/validation/gate-a.md), [B1 loopback pairing](docs/validation/phase-b1-pairing.md), and [B2 loopback session transport](docs/validation/phase-b2-session.md) have passed. Control and plain-text clipboard sharing require separate opt-ins on **both** devices. File transfer is not enabled. See the [implementation plan](.hermes/plans/2026-12-14_102846-lean-native-remote-desktop.md) for what remains.
+
+In a five-minute GPU control trial, the Surface published 4,077 frames at
+2496 × 1664. The Mac hardware-decoded and enqueued all of them. The operator
+confirmed input resumed after an interruption without leaving the picture.
+Both endpoints exited `0` with no outstanding Windows input. This was a mix
+of motion and idle time, not a sustained frame-rate or latency test.
+
+[Revised B3 paired video trial](docs/validation/phase-b3-local-video.md#paired-pipeline-live-view) passed with both endpoints exiting `0`. At 2496×1664, the Surface published 1,666 hardware-encoded H.264 frames in 60.000632 seconds (27.77 frames/s on average). The Mac hardware-decoded and enqueued all 1,666. This was view-only; it did not measure display or input latency, exercise recovery, or establish sustained closed-lid operation.
+
+[B4 Mac window checks](docs/validation/phase-b4-window.md) verified half-screen placement, chrome toggling without moving the content, and eventual close in a Mac-only probe. The [Close Viewer beachball](docs/validation/phase-b4-window.md#known-issue-close-viewer-can-beachball) remains open; paired-view responsiveness was not tested.
+
+[B5 Windows lock check](docs/validation/phase-b5-windows-lock.md) verified that a real Windows lock stopped one authenticated localhost session and completed native cleanup. Capture and input forwarding were disabled for that check.
+
+[B5 Shift-release check](docs/validation/phase-b5-windows-key-release.md) passed once in a Windows ARM64 VM: its test window received one Left Shift down/up pair and the local session finished with no keys owed. This was not a network disconnect or paired input test. A subsequent isolated Windows test window received a drag, right click, scroll, Shift+A and the final Shift release on session retirement (11/11 events, exit 0). That local test used a fixed script, not the live viewer.
+
+[B5 paired Shift tap](docs/validation/phase-b5-paired-shift-tap.md) passed in the isolated Windows ARM64 VM both from the Mac lab button and, in a [separate run](docs/validation/phase-b5-paired-shift-tap.md#paired-physical-tap-unionkey2), from the physical Mac Left Shift key. Windows matched the ordered press and release at the exact test window; both sides shut down cleanly. The normal viewer stays view-only. Held-key release after an abrupt disconnect remains unverified on the Surface.
+
+## Plain-text clipboard (experimental)
+
+Sharing is **off for every new session**. Use it only with approved devices and
+disposable text. While enabled, new plain-text copies from **any app** in an
+allowed direction automatically replace the receiving clipboard, even with
+the pointer outside the viewer. This can include passwords. The last write
+stays on the receiving device after disconnect. Union does not keep a history
+or include clipboard contents in reports. Other clipboard apps can still
+observe the system clipboard.
+
+- On Windows, add `--clipboard to-mac`, `--clipboard to-windows` or
+  `--clipboard both` before `--seconds` or `--until-disconnect` on
+  `--serve-control`. The host sets the maximum permission.
+- In Union.app select **Interactive**, check only the desired directions
+  (**Mac → Windows**, **Windows → Mac**), then review and confirm. For the
+  CLI use the same direction names with `--connect-control` before `--json`.
+  Only directions selected on **both** machines are enabled.
+  Neither view-only command accepts a clipboard option.
+- Connect first, then copy. Old clipboard contents are not published on
+  connection or resume. Use **Command–C/V** in Mac apps and **Control–C/V**
+  inside the green Windows picture. If an immediate Control–V is blocked
+  while a copy is being acknowledged, release it and press it again. Union
+  never types the clipboard into the foreground app for you.
+- **Control–Option–Escape** in the active viewer pauses input and sharing.
+  Move out and back in, wait for green and make a fresh copy. Leaving the
+  picture by itself releases input, not clipboard permission.
+- Only plain text is supported, up to 32 KiB of UTF-8 including line
+  breaks. No file or image transfer, formatted text, embedded NUL or
+  truncation. If two copies race, make a fresh copy in the intended direction.
+
+For a supervised check, start with different disposable text on each side.
+Confirm it stays local on connection. Copy multiline Unicode twice from
+TextEdit to Notepad, then reverse the direction. Check that neither copy
+echoes. Pause, change the Mac clipboard and verify the change did not
+cross during pause or on resume. Copy again after green, then let the
+session end. Check `live_view.clipboard` on Windows and the Mac Clipboard
+summary: sent counts acknowledged offers, received counts native writes,
+not application pastes. A successful video trial alone does not prove text
+sharing. Test reconnect and each one-way setting in new approved sessions.
+
+## Paired control (experimental)
+
+`--serve-view` and `--connect-view` remain read-only. For a supervised
+five-minute trial use the existing paired identities, independently checked
+certificate pins, distinct private IPv4 addresses and an approved port.
+Start Windows first, then connect from the Mac within 120 seconds:
+
+```text
+union-host.exe --serve-control <HOST_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index 0 --seconds 300 --json
+union-client-macos --connect-control <MAC_IPV4> <HOST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256> --placement right-half --json
+```
+
+`--serve-control` accepts `--seconds 1` through `--seconds 720`. Omit the
+option for 60 seconds. Admission time is separate from capture time. Runs
+under 60 seconds are diagnostics, not full trials. View-only capture remains
+limited to 60 seconds.
+
+For the supervised closed-lid check, use matching builds on AC and the
+existing approved power settings. The 720-second option leaves two minutes
+to establish video and close the lid around a ten-minute working interval.
+Note when the lid closes. Check typing, scrolling, idle, resumed motion
+and clean shutdown. A reconnect is a **new** authorized host session and
+Mac confirmation, never a continuation of the old input grant. Do not
+change sleep, display or security settings to force a pass.
+
+For a GPU input trial, insert `--gpu-input` immediately after the monitor
+index on `--serve-control`. This requires the capture device to convert
+BGRA to limited-range BT.709 NV12 and the hardware encoder to accept DXGI
+surfaces. It fails rather than switching to CPU conversion. Without the
+flag, conversion uses CPU staging. Both paths require hardware H.264.
+The Surface completed a five-minute 2496 × 1664 GPU trial with 3,795
+hardware H.264 frames decoded and enqueued on the Mac. This is not a
+measurement of end-to-end latency or proof of support on other devices.
+
+For the experimental 60 FPS ceiling, use
+`--monitor-index 0 --gpu-input --fps 60 --seconds 300 --json` on the host.
+Use the matching Mac build with the same `--connect-control` command.
+Omit `--fps` to retain the 30 FPS ceiling. The 60 FPS mode requires both
+encoder media types to confirm 60 Hz. It does not silently switch to 30.
+With `--gpu-input`, add `--mbps 8`, `16`, `24` or `40` after the frame
+rate. The default is 8 Mbps. A higher target must be confirmed by the
+encoder; it is not a guarantee of measured bandwidth. In the 60 FPS GPU
+mode, `live_view.pipeline_prefetches` counts copies of the next picture
+completed while the encoder was busy, not additional frames displayed.
+Use `--local-cursor` after the bitrate to omit the captured pointer and use
+the Mac pointer with Windows system shape hints. Custom cursors use the arrow.
+
+During a sustained drag or scroll, compare `live_view.timing.publish_cadence`
+on the host and `viewer_timing.enqueue_cadence` on the Mac.
+`peak_frames_in_one_second` reports the busiest completed one-second window;
+`longest_run_ge_55_fps_seconds` counts consecutive full seconds with at least
+55 frames each. Windows start independently at each endpoint's first frame.
+A later frame closes each interval; the unfinished tail is excluded.
+Neither `verified_encoder_fps` nor a successful run proves sustained
+throughput or physical display rate.
+
+The Windows command authorizes **desktop-wide keyboard and mouse input** from
+that Mac. The monitor selects the picture and pointer bounds, not a keyboard
+recipient: typing goes to the current Windows foreground app. Use an ordinary
+non-elevated session, a trusted Mac and disposable text in a blank editor.
+Keep sensitive windows closed and leave the Windows keyboard and mouse idle.
+Do not change security or firewall settings to make the trial work.
+
+Start with the pointer outside the picture. Move in and wait for green, then
+click, type, scroll or drag. Control shortcuts go to Windows; Command stays on
+the Mac. Moving out releases input without closing the video. Returning focus
+to the previous Mac app is best effort; click it if necessary.
+Control–Option–Escape pauses until you leave and re-enter. Command–W ends the
+trial early. A video restart releases control. If you were hovering in
+the focused picture with no buttons or keys held, keep the pointer
+inside and wait for green. Otherwise leave and re-enter the new picture.
+
+If the pointer stays inside the focused picture and no keys or buttons
+are down, an orange border means input is paused. Union waits for a newer
+picture and a new Windows grant before returning to green automatically.
+Keystrokes and clicks during a pause are never replayed. If you click,
+type, change focus or leave during the pause, move out and back in to
+request control again. `hover_resume_requests` counts automatic requests,
+not Windows grants.
+
+**Windows desktop interruptions are different.** If the ordinary desktop
+stops accepting input (for example, when a UAC prompt appears), the
+interactive host suspends capture and input. The matched Mac viewer covers
+the picture with a pause message, even when the pointer is outside the
+window. Handle the prompt **on the Surface**. Union
+does not display or control the secure desktop. Leave UAC enabled.
+
+The trial clock keeps running. Once the original desktop returns and a
+fresh picture appears, move the mouse inside the already focused picture
+or click once to request control. A stationary pointer never resumes input.
+If focus changed, move out and back in. Wait for green before clicking or
+typing. The old grant cannot resume automatically. Test with an ordinary
+window such as Notepad; an elevated app can reject ordinary Windows input.
+The trial report separates requests, grants and input frames sent after
+the last desktop pause. Compare with Windows `inserted_after_return`;
+insertion is not proof that a particular app received an event.
+`return_effects` separates Windows move, button-down and keyboard-down
+records. A later check compares a recent settled move with the Windows
+cursor (within two pixels per axis). Only totals are reported. Pause briefly
+after moving; continuous motion can leave no settled samples. An application
+that confines the cursor or local mouse activity can change the result.
+`Max reveal wait` measures from the first eligible replacement submission
+to the Mac observing and uncovering it, excluding time spent at UAC.
+The session can still end if Windows closes the capture item, eligibility
+is uncertain, a key or button cannot be safely released, or a deadline
+expires. Use the matching host and viewer builds for this test.
+
+If a picture goes stale during a drag, Windows releases held input rather
+than continuing the drag blind. Video can continue. Release the mouse,
+move outside the picture and re-enter after motion resumes. Check
+`live_view.input.picture_expirations` for observed stale pictures.
+
+After the first picture, the interactive session can wait for changes on
+a still desktop. No stopwatch is required. A quiet interval prompts a
+fresh capture request for the same display. Neither that request nor a
+network keepalive authorizes input. Only a new picture can restore picture
+freshness. If the video stream restarts while the desktop is still, Union
+keeps requesting a new capture within the recovery deadline. The trial
+still ends at its original deadline.
+
+If an established video frame exceeds its 250 ms age limit while being
+written, the host can abandon the stream and restart with a fresh keyframe.
+The same bounded recovery applies whether the timer or the writer detects
+expiry. If the hardware encoder accepted an input but its picture expired
+before output was reported, the host can instead discard that input and
+restart. There are at most two replacement streams. Normally the second
+requires at least one second of published frame intervals on the first
+replacement and either a pending write timeout or the same encoder expiry.
+In Interactive mode, if the first replacement's initial keyframe expires
+during the write, Union can spend the remaining stream within the **original**
+five-second recovery deadline. The Mac must have accepted the interrupted
+stream without receiving a complete picture, retire it, and verify the next
+notice before accepting the last stream. If the replacement
+encoder's first input expires before any output or configuration is sent,
+Windows can close that encoder and start a fresh one **once** on the same
+stream. This uses a newer capture within the original five-second recovery
+deadline. No picture is replayed, and neither a failed connection nor a
+partially written keyframe is retried.
+
+If a menu or another Mac UI operation blocks playback, Interactive mode
+can skip displaying older decoded pictures to catch up. It still decodes
+the video in order. `replaced_completed_images` counts those replacements
+on the final stream. View only still requires every picture to be enqueued.
+
+To check idle behavior, leave a nonsensitive desktop unchanged for three
+minutes during a five-minute run, then resume moving windows and typing.
+Compare `live_view.timing` on Windows (capture gaps, copy, input preparation,
+encoding and local publication) with `viewer_timing` on the Mac (receive
+queue, decode, enqueue spacing and final QUIC round trip). Windows averages are `total_us`
+divided by `count` when nonzero. Idle gaps include time without motion;
+compare active work separately. These local measurements are not
+input-to-display latency or proof of visible frames.
+
+Check that Windows responds, the Mac regains local typing on exit, and no
+key stays down. `live_view.input` reports Windows insertion and cleanup counts,
+not delivery to an app. A nonzero `unresolved` means a release could not be
+confirmed; stop and check the Windows keyboard and buttons locally. A clean
+video run with zero input does not establish remote control.
+
+## Mac app and display controls (experimental)
+
+Use a matched host and viewer. In Union.app enter the Windows address and
+port, this Mac's wired IPv4 address, the Windows public certificate and
+its independently verified fingerprint. A remembered peer does not grant
+control. Select Interactive and confirm each session for `--serve-control`;
+View only requires `--serve-view`. Each host process accepts one session.
+
+For a foreground interactive session with no five-minute trial cutoff, use
+`--until-disconnect` **instead of** `--seconds N` with Union.app. Disconnect
+in the launcher or close the viewer with Command–W. Ctrl+C on Windows is an
+emergency stop. A disconnect is not a successful timed video trial. The
+CLI viewer keeps its timed limit. Do not leave control running unattended.
+
+### Windows installer for an existing pair (experimental)
+
+The ARM64 MSI installs **Union** in the Start menu and both programs in
+Program Files. Approve installation only on a device that permits this build.
+The development MSI is unsigned. It does not install a service, open a
+firewall port, start sharing, change UAC or grant control of administrator
+windows. The new executable path may need separate network approval. If
+Windows or policy blocks it, stop. Do not change protections to continue.
+
+1. Close any old Windows host. Install `Union-Setup-arm64.msi`, then open
+   **Union** normally, not as administrator. Use the Windows account that
+   paired with the Mac. Keep its existing `mac.union-peer` in
+   `%USERPROFILE%\Downloads`. No private key belongs in the setup folder.
+2. **Choose profile…** → `Union Desktop.json`. Check both addresses and
+   independently compare the entire Mac fingerprint before saving.
+   The profile has only `bind` (private IPv4:port), `mac` (another private
+   IPv4) and `pin` (64 hex digits). It grants no permissions.
+3. With only the built-in panel active and no sensitive content visible,
+   leave clipboard unchecked or explicitly opt into plain text. Choose
+   **Review & share…**. Review the desktop, clipboard and report destinations.
+   The checkbox stays locked at your Windows choice through reconnects.
+   A checkmark means Windows allows text, not that the Mac is sharing it.
+   The Mac opts in per connection. Declining or ending the group resets it.
+   Confirm only while supervising both devices. Wait for **Ready for your Mac**
+   before connecting in Union.app. A paired Mac can control the entire desktop.
+4. **Stop** or close the Windows window to end the group. Minimizing is not
+   stopping. Click the Union notification icon to restore the window. Each
+   clean Mac disconnect permits another connection within two minutes, up to
+   eight sessions per Windows approval. Each needs fresh approval on the Mac.
+   A failed session or report save stops the group. Check any unconfirmed exit
+   on Windows before retrying. If Windows shows UAC, respond on the Surface.
+5. `%LOCALAPPDATA%\Union` holds the profile, `Last Trial.txt` (last admitted
+   session) and `Last Listener.txt` (no admission). Choosing a profile also
+   enables `Windows Trial.txt` and `Windows Listener.txt` in the selected
+   folder for this app launch only, as shown at confirmation. Select the
+   profile again after relaunch for shared logs. Idle waits cannot overwrite
+   the last admitted report. Uninstall through **Settings → Apps → Installed
+   apps**. Per-user files and existing pairing credentials are not removed.
+
+To package on a build machine, use the [ARM64 cross-build environment](docs/validation/windows-cross-build.md#rebuild-from-reviewed-source)
+with `--bins`. Put `union-desktop.exe` as `Union.exe` and `union-host.exe`
+in a payload directory. From the repo root:
+
+```sh
+cargo test --locked --manifest-path tools/union-msi/Cargo.toml --test package
+cargo run --locked --manifest-path tools/union-msi/Cargo.toml -- PAYLOAD_DIR Union-Setup-arm64.msi
+```
+
+Use a new output file. Increment the three-part package version for each
+released upgrade. Keep the profile separate from the MSI.
+
+### Supervised desktop sessions
+
+The staged **Desktop** launcher starts a foreground host without a five-minute
+cutoff. The initial connection and each fresh connection have up to two minutes
+for admission. Stay present and keep the Windows console open. Choose `DESKTOP`
+for control with no clipboard, or `SHARE` to allow opt-in plain text for this
+group of sessions. The Mac still starts with both clipboard directions off.
+
+- **Reconnect…** in the Mac launcher or Session menu disconnects first,
+  then asks for fresh approval with clipboard off. **Cancel Reconnect**
+  cancels the follow-up, not the disconnect. To choose sharing again, use
+  **Disconnect**, select the directions, then connect manually.
+- **Disconnect** or Command–W never starts another viewer. On Windows the
+  launcher starts a fresh listener only after a verified clean disconnect
+  and shared report save, for up to eight sessions per approval. Wait for
+  `WINDOWS_CONTROL_READY` before confirming. A failed session, failed
+  preflight or expired admission ends the group. Use Ctrl+C in the Windows
+  console to stop waiting. There is no service, automatic sign-in or autostart.
+- Test past both the five- and twelve-minute marks, with movement and idle
+  stretches. Reconnect once and verify the old session cannot send input,
+  the selected display mode and window return, and clipboard is off.
+  End with Disconnect and check that Windows has no held inputs. A simulated
+  workday does not establish all-day native reliability.
+
+In the viewer's **Display** menu (or switch directly with Command–1 for
+Fit, Command–2 for Pixel Perfect and Command–3 for Sharper Fit):
+- **Fit** shows the whole panel. **Pixel Perfect** maps each source pixel
+  to one Mac backing pixel; use Command–arrow keys to pan a cropped picture.
+- **Sharper Fit** fits the whole desktop. It uses Metal to resize and sharpen
+  directly from the decoded video. It cannot recover detail lost during
+  encoding. A mode switch may wait for another picture.
+- Check the source and window pixel sizes, or enter full screen. Changing
+  geometry pauses input. Move out and back in. If the focused viewer has
+  a fresh picture but no border, a single click with no keys held can
+  request control instead. That click and its double-click continuation
+  stay local. **Green means control is granted**, not that the foreground
+  app received input. **Red with a prohibited pointer** means repeated
+  Windows cursor samples did not match. Input is still sent. Stop typing,
+  check the Surface and select an ordinary window there if an elevated app
+  has focus. This warning cannot identify elevation and may also follow local
+  mouse movement. After Control–Option–Escape,
+  leave and re-enter or choose **Resume Control on Next Move** and move over
+  the picture within five seconds with all buttons and modifiers released.
+- **Union → Toggle Window Chrome** changes between bordered and borderless.
+  In the interactive viewer, Fit and Sharper Fit trim unused space from
+  the selected half once the desktop size is known. Toggling the title
+  bar fits the picture inside the same area without progressively shrinking
+  it. Floating windows keep the picture in place when there is enough room.
+  The app remembers the last window and mode. Choosing the other half
+  overrides the saved window position.
+
+For a **local-only** capability report, with the host stopped, run
+`union-host.exe --video-capabilities --json` on Windows. It checks hardware
+H.264/HEVC encoder formats at 1920 × 1080, 60 Hz and 16 Mbps plus separate
+GPU conversion capabilities. It captures nothing and sends no frames.
+`scripts/video_decode_capabilities.swift` queries codec support on Mac.
+Neither proves HEVC streaming, 4:4:4 output or native-panel throughput.
+
+To test Sharper Fit with synthetic images on an Apple Silicon Mac, without
+opening a viewer or capturing a desktop, run
+`cargo test --offline --locked --manifest-path crates/union-client-macos/Cargo.toml --test native_exception_cleanup -- --ignored --exact metal_sharper_fit --nocapture`.
+This checks offscreen rendering, not window presentation or input latency.
+
+`apps/macos/package.sh check` checks launcher logic without opening a viewer.
+`apps/macos/package.sh build PATH/union-client-macos EXPECTED_SHA256 OUTPUT_DIRECTORY`
+packages a verified Apple Silicon release in a new `Union.app`.
+For a **local test build only**, append `--interactive-test PEER_JSON`.
+The JSON file contains string fields `host`, `port`, `local`, `certificate`
+(absolute path to the Windows public certificate), `pin` (independently
+verified SHA-256) and `placement` (`right-half` or `left-half`). The app
+embeds those public details, preselects Interactive and still requires
+confirmation. Interactive trials start in Sharper Fit on the requested
+half; view-only trials start in Fit. The test build ignores saved peers
+and window settings and does not save edits. Keep that app and settings
+file private; never put passwords or keys in them.
+For the staged workday variant, use `--interactive-desktop PEER_JSON`
+instead. It keeps the prefilled peer and local reports, remembers the
+selected half after admission, and restores window geometry, chrome and
+display mode. Interactive starts in Sharper Fit when there is no saved mode.
+
+The test launcher shows **Last trial** after the viewer exits, not as an
+overlay. It replaces `~/Library/Application Support/Union/Last Trial.txt`
+with the outcome and available per-mode timings. Starting with the second
+result in the same app launch, it also writes the preceding result to
+`Previous Trial.txt` in that folder. Keep the app open across a reconnect.
+**Show in Finder** opens the file's location. An interrupted run can include partial timings if
+the viewer produced a valid final report; a crash may leave no timings.
+No screenshots, typed content, addresses or raw errors are saved in it.
+
+For supervised Surface builds, open the versioned `Union Surface Update …`
+folder in Explorer, type `powershell` in its address bar and run the line
+from `commands.txt` there. If asked, paste that folder's path. After the
+one-use attempt, the launcher saves **Windows Trial.txt** beside the command.
+It includes the build, UTC times, exit status and, when available, the
+host's full JSON diagnostics, including hardware details and errors. Keep
+the folder private. No console transcript or clipboard text is collected.
+If the share is unavailable or the file already exists, check the printed
+fallback path in Downloads. Keep PowerShell open until it reports the save.
+Subsequent desktop sessions use `Windows Trial 2.txt` through
+`Windows Trial 8.txt`. A listener stopped while waiting for a connection
+can have its own report without any matching Mac admission.
+
+**Video restarts** counts replacement streams that reached their first
+Mac enqueue. **Restart waits** counts eligible hovers paused across a
+stream change; **Post-restart resumes requested** counts requests for
+fresh control, not approvals. **Leases acquired** covers the whole session.
+**Final QUIC RTT** is a transport estimate at the end of the run, not the
+average time between a click and a visible response.
+On a failed trial, each attempted restart also shows whether the Mac
+observed a reset, verified the notice, retired the decoder, flushed the
+renderer, accepted the new lane and enqueued its first frame. The reset
+and notice can arrive independently. A notice alone is not a restart.
+**Desktop pauses** counts desktop-loss notices received by the Mac,
+not UAC prompts. Windows `live_view.input.desktop_pauses` and
+`desktop_returns` record detected switches away and back, including when
+the Mac had no grant. **Hover waits canceled** counts interrupted automatic
+recovery attempts; **Grant timeouts** counts initial grant responses that
+missed the local deadline, not missed heartbeat renewals.
+**Focus losses** counts key-window resignations while the Mac owned the
+picture or was waiting to renew control. It excludes normal handoffs and
+does not identify why focus changed. **Picture waits** counts neutral hovers
+waiting for a fresh picture outside a video restart. Gaps over 250 ms are
+between successful enqueues and can include idle time and deliberate pauses.
+
+Use matching host and viewer builds for Interactive. **Host releases**
+counts host-initiated lease losses. **Picture refusals** counts requests
+declined because Windows had no fresh picture. Only an uninterrupted
+neutral hover can retry automatically, on a newer displayed picture.
+**Resume grants** counts accepted automatic requests, not border changes.
+A lost grant never replays a held key, click or drag.
+
+**Receipt** starts when the Mac
+receives the video record; **decode** starts when its decoded image is ready.
+Both stop when the viewer submits the picture for display. Each pair is
+average/peak milliseconds; **slow** counts receipt-to-submit intervals over
+33 ms. These exclude the Windows and network path and aren't measurements
+of keystroke-to-screen latency.
+
+**Seen** gives the number of distinct pictures identified by the renderer
+and average/peak milliseconds from receipt to first observation on the Mac.
+It is not a physical display measurement. **Busy polls** counts waits for
+the renderer, not dropped frames. **Drawable misses** counts times Metal
+could not supply a drawing surface.
+
+The Mac's **p95 ≤** is a bucket upper bound for receipt to enqueue in that
+mode. Windows reports separate bounds in `live_view.timing` for
+`source_to_publish_p95_upper_ms`, `encode_p95_upper_ms` and
+`publish_p95_upper_ms` on successful local publications. Do not add
+percentiles or treat local writes as network delivery.
+`capture_gap_without_refresh` separates capture gaps without a quiet
+refresh or desktop switch. `quiet_refresh_to_copy` measures the last
+successful quiet refresh through the next copy, before encode and publish.
+On an interactive restart, Windows checks both capture slots and skips
+pictures that have already spent the first third of their 250 ms lifetime
+before encoder reservation. `capture_source_time_rejected.insufficient_bootstrap_time`
+counts these skips before copying. `recovery.bootstrap` reports the age of
+the chosen picture at dequeue and reservation, and output age and size when
+available. A null dequeue age means the compositor timestamp led dequeue.
+`discarded_bootstrap` preserves the expired first reservation separately
+if the host replaced an encoder on an unpublished stream.
+`timing.submitted_expiries` separates time spent in the hardware input
+call from elapsed time after it returned until expiry. The latter includes
+driver polling, scheduling and any capture work, not just hardware time.
+
+For physical latency, record only synthetic content with physical input
+and the Mac result visible in one constant-rate camera recording. Use
+`python3 scripts/verify_latency.py observations.csv --fps 240` with the
+actual camera rate. CSV header: `trial,input_frame,visible_frame` or
+`trial,input_frame,visible_frame,source_frame` with the Windows result
+also in shot. Use unique interaction and input frame numbers. The target
+is nearest-rank p95 ≤75 ms over at least 100 observations. Preserve the
+reported CSV hash, not a recording of work data.
+
+## Local input rehearsal
+
+The offline tests use synthetic events. The separate opt-in
+`--probe-input-window` takes no arguments or peer addresses. Run it from
+the repo root with the pinned `target/probes/LOCAL_MAC_SYNTHETIC_640x360_30.h264`
+fixture. It opens a 60-second synthetic video and can change the foreground
+Mac app. Use only disposable test text. No keystrokes go to Windows: the
+receiver is a logical desktop on an in-memory authenticated QUIC pair.
+
+Start outside the picture, then move into it. A green border indicates an
+acknowledged input lease. Try typing, clicking and scrolling. Command shortcuts
+stay local. Move out to release control; on a clean exit Union requests the
+previous app only after the logical receiver releases the matching lease.
+Control–Option–Escape stops the current episode; leave and re-enter to start
+another. Command–W closes early. The report contains counts, not typed text.
+`entries_with_prior_app` counts entries with an eligible previous app.
+`clean_exits` counts exits eligible for release, `settled_exits` those with
+matching cleanup, and `restore_attempts` those that reached the macOS request.
+Even an accepted request does not prove the app came forward.
+
+The runtime design does not retain Sunshine, RustDesk or RDP and does not add a browser, cloud, streaming framework, privileged service or virtual display driver.
 
 ## Requirements
 

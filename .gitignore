@@ -5,3 +5,12 @@ target/
 *.p12
 *.pem
 .DS_Store
+
+# Local trial records, operator handoffs and machine-specific presets
+/.planning/
+/.hermes/plans/*-handoff.md
+/.hermes/plans/*-owned-window-input-release.md
+Union Desktop.json
+Windows Trial.txt
+Windows Listener.txt
+*.ucb

@@ -52,6 +52,66 @@ fn prefilled_pipe(bytes: &[u8]) -> Stdio {
 }
 
 #[test]
+fn window_owner_cannot_launch_other_modes_or_use_an_unframed_pipe() {
+    let flag = "--union-desktop-owner-v1";
+    for tail in [
+        vec!["--inventory-only", "--json"],
+        vec!["--help"],
+        vec![WORKER_FLAG, "--inventory-only", "--json"],
+    ] {
+        let mut args = vec![flag];
+        args.extend(tail);
+        let result = invoke_with_legacy_env(&args, prefilled_pipe(b"UNION-DESKTOP/1\n"));
+        assert_eq!(result.status.code(), Some(2));
+        assert!(result.stdout.is_empty());
+    }
+    for frame in [b"" as &[u8], b"UNION-DESKTOP/1", PRELUDE] {
+        let output = invoke_with_legacy_env(
+            &[
+                flag,
+                "--serve-control",
+                "192.168.1.3:44243",
+                "192.168.1.4",
+                "test.cert",
+                &"aa".repeat(32),
+                "--monitor-index",
+                "0",
+                "--until-disconnect",
+                "--json",
+            ],
+            prefilled_pipe(frame),
+        );
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn desktop_owner_relay_returns_the_real_worker_platform_refusal() {
+    let output = invoke_with_legacy_env(
+        &[
+            "--union-desktop-owner-v1",
+            "--serve-control",
+            "192.168.1.3:44243",
+            "192.168.1.4",
+            "test.cert",
+            &"aa".repeat(32),
+            "--monitor-index",
+            "0",
+            "--until-disconnect",
+            "--json",
+        ],
+        prefilled_pipe(b"UNION-DESKTOP/1\n"),
+    );
+    assert_eq!(output.status.code(), Some(2));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["architecture"]["status"], "unsupported");
+    assert_eq!(report["live_view"]["until_disconnect"], true);
+    assert_eq!(report["capture"]["status"], "not_run");
+}
+
+#[test]
 fn worker_rejects_missing_wrong_truncated_and_extra_preludes() {
     for (name, stdin) in [
         ("null stdin", Stdio::null()),
@@ -219,6 +279,61 @@ fn synthetic_mode_uses_the_worker_but_cannot_export_on_mac() {
     assert_eq!(report["synthetic_fixture"]["bytes"], 0);
 }
 
+#[test]
+fn synthetic_stream_rejects_capture_and_file_arguments() {
+    for args in [
+        &["--synthetic-stream"][..],
+        &["--synthetic-stream", "--probe", "--json"],
+        &["--synthetic-stream", "--seconds", "1", "--json"],
+        &["--synthetic-stream", "--monitor-index", "0", "--json"],
+        &["--synthetic-stream", "would-be-output.h264", "--json"],
+    ] {
+        let output = invoke(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+    }
+}
+
+#[cfg(not(windows))]
+#[test]
+fn synthetic_stream_is_supervised_json_only_and_non_successful_on_mac() {
+    let output = invoke(&["--synthetic-stream", "--json"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stderr.is_empty());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["mode"], "synthetic_stream");
+    assert_eq!(report["architecture"]["status"], "unsupported");
+    assert_eq!(report["capture"]["status"], "not_run");
+    assert_eq!(report["encoding"]["status"], "not_run");
+    assert_eq!(report["encoded_samples"], 0);
+    assert!(report.get("synthetic_fixture").is_none());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn video_loopback_is_explicit_supervised_and_windows_only() {
+    for args in [
+        &["--synthetic-video-loopback"][..],
+        &["--synthetic-video-loopback", "--synthetic-stream", "--json"],
+        &["--synthetic-video-loopback", "--probe", "--json"],
+        &["--synthetic-video-loopback", "--seconds", "1", "--json"],
+        &["--synthetic-video-loopback", "media.h264", "--json"],
+    ] {
+        let output = invoke(args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty());
+    }
+    let output = invoke(&["--synthetic-video-loopback", "--json"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(output.stderr.is_empty());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["mode"], "synthetic_video_loopback");
+    assert_eq!(report["architecture"]["status"], "unsupported");
+    assert_eq!(report["capture"]["status"], "not_run");
+    assert!(report.get("typed_loopback").is_none());
+    assert!(report.get("synthetic_fixture").is_none());
+}
+
 #[cfg(not(windows))]
 #[test]
 fn non_windows_probe_reports_actual_platform_and_exit_two() {
@@ -234,6 +349,71 @@ fn non_windows_probe_reports_actual_platform_and_exit_two() {
     assert_eq!(report["encoded_samples"], 0);
     assert!(report["native_arch"].is_null());
     assert!(report["hardware_mfts"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn pair_export_is_never_an_internal_worker_mode() {
+    let output = invoke_with_legacy_env(
+        &[WORKER_FLAG, "--pair-export", "new public cert.der"],
+        prefilled_pipe(PRELUDE),
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("pair export is not a worker mode"));
+}
+
+#[cfg(not(windows))]
+#[test]
+fn live_mode_worker_round_trips_monitor_and_duration_without_capture() {
+    for (flag, mode, gpu, fps, share) in [
+        ("--serve-view", "serve_view", false, 30, false),
+        ("--serve-control", "serve_control", false, 30, false),
+        ("--serve-control", "serve_control", true, 30, false),
+        ("--serve-control", "serve_control", true, 60, false),
+        ("--serve-control", "serve_control", true, 60, true),
+    ] {
+        let mut arguments = vec![
+            flag,
+            "192.168.1.10:4433",
+            "192.168.1.11",
+            "mac public.der",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--monitor-index",
+            "2",
+        ];
+        if gpu {
+            arguments.push("--gpu-input");
+        }
+        if fps == 60 {
+            arguments.extend(["--fps", "60", "--mbps", "16"]);
+        }
+        if share {
+            arguments.extend(["--local-cursor", "--clipboard", "both"]);
+        }
+        arguments.extend(["--seconds", "4", "--json"]);
+        let output = invoke(&arguments);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["mode"], mode);
+        assert!(report["live_view"]["input"].is_null());
+        assert_eq!(report["live_view"].get("clipboard").is_some(), share);
+        assert_eq!(report["architecture"]["status"], "unsupported");
+        assert_eq!(report["capture"]["status"], "not_run");
+        assert_eq!(report["requested_monitor_index"], 2);
+        assert_eq!(report["requested_seconds"], 4);
+        assert_eq!(report["live_view"]["gpu_input_requested"], gpu);
+        assert_eq!(report["live_view"]["requested_fps"], fps);
+        assert_eq!(
+            report["live_view"]["target_mbps"],
+            if fps == 60 { 16 } else { 8 }
+        );
+        assert!(report["live_view"]["verified_bitrate_bps"].is_null());
+        assert!(report["live_view"]["verified_encoder_fps"].is_null());
+        assert!(report["conversion_path"].is_null());
+        assert_eq!(report["live_view"]["video_lane_opened"], false);
+        assert_eq!(report["live_view"]["first_frame_published"], false);
+    }
 }
 
 #[cfg(not(windows))]
