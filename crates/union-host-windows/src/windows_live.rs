@@ -13,7 +13,7 @@ use crate::host_lifecycle::windows_desktop::native as desktop;
 use crate::{
     cli::{Access, ViewArgs},
     report::{
-        BootstrapTiming, DesktopCancellation, GPU_CONVERSION, InputReport, LiveCandidate, LivePoll,
+        BootstrapTiming, DesktopBoundary, GPU_CONVERSION, InputReport, LiveCandidate, LivePoll,
         LiveView, RecoveryStage, Report, Stage, Status,
         live_boundary::{
             Admission, CaptureRejection, CaptureWindow, DequeuedFrame, EncodeFailure,
@@ -44,8 +44,8 @@ use union_core::{
 };
 use union_host_windows::writer::ProducerWriter;
 use union_net::{
-    DataKind, DataStreams, DataWriter, HostControl, NativeIdentityStore, Role, SessionListener,
-    VideoClock, view_only,
+    DataKind, DataStreams, DataWriter, HostControl, ListenerBindError, NativeIdentityStore, Role,
+    SessionFailure, SessionListener, VideoClock, view_only,
 };
 use windows::{
     Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
@@ -86,13 +86,23 @@ pub(super) fn run(args: &ViewArgs, report: &mut Report) {
     if !report.cleanup_errors.is_empty() {
         report.finish_shutdown();
     }
+    let boundary = if result.is_err() {
+        report.verified_desktop_boundary()
+    } else {
+        None
+    };
+    view(report).desktop_boundary = boundary;
     report.stop_reason = Some(
         match result {
             Ok(()) if args.seconds.is_none() => "desktop_disconnected",
             Ok(()) => "live_view_complete",
             Err(error) => {
                 view(report).transfer = Stage::failed(error);
-                "live_view_incomplete"
+                if boundary.is_some() {
+                    "desktop_retryable_boundary"
+                } else {
+                    "live_view_incomplete"
+                }
             }
         }
         .into(),
@@ -146,7 +156,7 @@ fn supervise_session(
     let mut summary = ControlSummary::default();
     let (native, network) = std::thread::scope(|scope| {
         let authority = &live;
-        let summary = &mut summary;
+        let network_summary = &mut summary;
         let network = std::thread::Builder::new()
             .name("union-live-view-control".into())
             .spawn_scoped(scope, move || {
@@ -162,7 +172,7 @@ fn supervise_session(
                         authority,
                         ready,
                         wait_finished,
-                        summary,
+                        network_summary,
                     ))
             })
             .map_err(|error| evidence("spawn live control", error))?;
@@ -173,6 +183,8 @@ fn supervise_session(
         let mut image_owner = None;
         #[cfg(target_arch = "aarch64")]
         let mut audio_owner = None;
+        #[cfg(target_arch = "aarch64")]
+        let mut clipboard_spawn_failed = false;
         let native = live.start_media_after_handoff(
             || {
                 let lane = native_runtime.block_on(bounded(
@@ -197,7 +209,10 @@ fn supervise_session(
              startup| {
                 #[cfg(target_arch = "aarch64")]
                 if let Some(link) = clipboard {
-                    clipboard_owner = crate::live_clipboard::spawn(scope, authority, link).ok();
+                    match crate::live_clipboard::spawn(scope, authority, link) {
+                        Ok(owner) => clipboard_owner = Some(owner),
+                        Err(_) => clipboard_spawn_failed = true,
+                    }
                 }
                 #[cfg(target_arch = "aarch64")]
                 if let Some(lane) = files {
@@ -282,9 +297,18 @@ fn supervise_session(
         // clipboard owner (including delayed rendering) on that runtime.
         #[cfg(target_arch = "aarch64")]
         if let Some(stats) = &mut view(report).clipboard {
-            match clipboard_owner.and_then(|owner| owner.join().ok()) {
-                Some(result) => *stats = result.into(),
-                None => stats.failed = true,
+            if let Some(owner) = clipboard_owner {
+                match owner.join() {
+                    Ok(result) => *stats = result.into(),
+                    Err(_) => stats.failed = true,
+                }
+                if stats.failed && *crate::desktop_pipe::MANAGED {
+                    report
+                        .cleanup_errors
+                        .push("clipboard teardown not verified".into());
+                }
+            } else {
+                stats.failed = clipboard_spawn_failed;
             }
         }
         Ok::<_, String>((native, network))
@@ -293,11 +317,24 @@ fn supervise_session(
         .cleanup_errors
         .append(&mut measurements.cleanup_errors);
     report.cleanup_errors.extend(summary.cleanup);
+    #[cfg(target_arch = "aarch64")]
+    let eligible = !*crate::desktop_pipe::MANAGED
+        || (desktop::interactive() && crate::panel::single_internal());
+    #[cfg(not(target_arch = "aarch64"))]
+    let eligible = true;
+    if !eligible {
+        summary.boundary = None;
+    }
     view(report).input = summary.input;
+    view(report).desktop_boundary = summary.boundary;
     let network = network
         .map_err(|_| "live control worker panicked".to_owned())
         .and_then(|r| r);
     match network {
+        Ok(()) if !eligible => {
+            view(report).session =
+                Stage::failed("ordinary desktop or built-in display no longer eligible");
+        }
         Ok(()) => {
             view(report).viewer_closed_orderly = true;
             view(report).session = if report.cleanup_errors.is_empty() {
@@ -374,6 +411,7 @@ struct AdmittedLane {
 struct ControlSummary {
     cleanup: Vec<String>,
     input: Option<InputReport>,
+    boundary: Option<DesktopBoundary>,
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -550,6 +588,15 @@ async fn session(
     if Instant::now() >= accept || ready.is_closed() {
         return Err("live admission abandoned before bind".into());
     }
+    let managed = *crate::desktop_pipe::MANAGED;
+    #[cfg(target_arch = "aarch64")]
+    if managed
+        && (!crate::interactive::ordinary_process()
+            || !desktop::interactive()
+            || !crate::panel::single_internal())
+    {
+        return Err("ordinary input desktop unavailable before listening".into());
+    }
     let listener = match args.access {
         Access::View => SessionListener::bind_view_only(args.bind, args.client_ip, &host, &client),
         Access::Control => SessionListener::bind_interactive_with_extensions(
@@ -563,7 +610,15 @@ async fn session(
             },
         ),
     }
-    .map_err(|error| evidence("bind private viewer listener", error))?;
+    .map_err(|error| {
+        if managed
+            && matches!(&error, SessionFailure::Bind(ListenerBindError::Io(io))
+            if io.kind() == std::io::ErrorKind::AddrNotAvailable)
+        {
+            summary.boundary = Some(DesktopBoundary::AddressUnavailable);
+        }
+        evidence("bind private viewer listener", error)
+    })?;
     if *crate::desktop_pipe::MANAGED {
         crate::desktop_pipe::notify(crate::desktop_pipe::READY)
             .map_err(|error| evidence("desktop launcher unavailable", error))?;
@@ -583,8 +638,43 @@ async fn session(
             .local_cursor
             .then(crate::windows_cursor::SystemCursors::load),
     };
+    let mut boundary = None;
     let drive = async {
-        let host = bounded(accept, "authenticated B2 admission", listener.accept()).await?;
+        let host = if managed {
+            let attempted = std::sync::atomic::AtomicBool::new(false);
+            let mut admission =
+                std::pin::pin!(listener.accept_before(AsyncInstant::from_std(accept), || {
+                    attempted.store(true, std::sync::atomic::Ordering::Relaxed);
+                }));
+            loop {
+                #[cfg(target_arch = "aarch64")]
+                if !desktop::interactive() || !crate::panel::single_internal() {
+                    return Err("ordinary input desktop unavailable while waiting".into());
+                }
+                if live.resumed() {
+                    if !attempted.load(std::sync::atomic::Ordering::Relaxed) {
+                        boundary = Some(DesktopBoundary::SystemResumed);
+                    }
+                    return Err("Windows resumed while waiting for the Mac".into());
+                }
+                tokio::select! {
+                    biased;
+                    result = &mut admission => match result {
+                        Ok(_) if Instant::now() >= accept || live.resumed() => {
+                            return Err("paired admission completed after its deadline or across sleep".into());
+                        }
+                        Err(SessionFailure::AdmissionIdle) => {
+                            boundary = Some(DesktopBoundary::IdleTimeout);
+                            return Err("no Mac attempted admission".into());
+                        }
+                        result => break result.map_err(|error| evidence("authenticated B2 admission", error))?,
+                    },
+                    () = tokio::time::sleep(Duration::from_millis(100)) => (),
+                }
+            }
+        } else {
+            bounded(accept, "authenticated B2 admission", listener.accept()).await?
+        };
         if host.info().capabilities != args.access.capabilities()
             || host.info().generation != INITIAL_GENERATION
         {
@@ -620,14 +710,6 @@ async fn session(
                         host.run_desktop(
                             async {
                                 let _ = done.await;
-                                // STOP_SENDING can beat the peer's connection
-                                // close. Production and input are fenced; only
-                                // the authenticated close can confirm intent.
-                                if live.desktop_cancellation()
-                                    == Some(DesktopCancellation::TransportClosed)
-                                {
-                                    tokio::time::sleep(PEER_CLOSE).await;
-                                }
                             },
                             revoke,
                             &mut input,
@@ -668,11 +750,24 @@ async fn session(
             })
             .map_err(|_| "native owner stopped before lane handoff".to_owned())?;
         if args.seconds.is_none() {
+            let mut pulse = AsyncInstant::now();
             loop {
+                if live.resumed() {
+                    boundary = Some(DesktopBoundary::SystemResumed);
+                    break Err("Windows resumed during the session".into());
+                }
                 tokio::select! {
                     biased;
-                    result = &mut control => break result.map_err(|error| evidence("desktop control", error)),
-                    () = tokio::time::sleep(Duration::from_secs(1)) => live.control_progress(Instant::now()),
+                    result = &mut control => break result.map_err(|error| {
+                        if managed && error.is_transport_timeout() {
+                            boundary = Some(DesktopBoundary::TransportTimeout);
+                        }
+                        evidence("desktop control", error)
+                    }),
+                    () = tokio::time::sleep_until(pulse) => {
+                        live.control_progress(Instant::now());
+                        pulse = AsyncInstant::now() + Duration::from_millis(100);
+                    },
                 }
             }
         } else {
@@ -718,6 +813,13 @@ async fn session(
         if let Some(error) = input.setup_error {
             summary.cleanup.push(evidence("input desktop setup", error));
         }
+    }
+    if !listener.releases_clear() {
+        summary
+            .cleanup
+            .push("session retained unconfirmed releases".into());
+    } else if !crate::control_stop::requested() {
+        summary.boundary = boundary;
     }
     if let Err(error) = listener.shutdown().await {
         summary
@@ -948,10 +1050,22 @@ impl<'a, 'owner> LaneDriver<HardwareEncoder<'a, 'owner>, ProducerWriter> for Run
         self,
         encoder: HardwareEncoder<'a, 'owner>,
         writer: ProducerWriter,
-        capture: Result<()>,
+        capture: std::result::Result<(), FrameFailure>,
     ) -> Result<ViewFinished> {
-        self.native
-            .finish_lane(self.trial, self.source, encoder, writer, capture)
+        if *crate::desktop_pipe::MANAGED && matches!(capture, Err(FrameFailure::PendingExpiry)) {
+            // At the end of media recovery the peer may still be inside the
+            // longer QUIC idle window. This is not a clean disconnect: retire
+            // production and let the joined control owner classify transport.
+            view(self.trial.report).awaiting_transport_timeout = true;
+            self.native.live.revoke();
+        }
+        self.native.finish_lane(
+            self.trial,
+            self.source,
+            encoder,
+            writer,
+            capture.map_err(FrameFailure::detail),
+        )
     }
 }
 
@@ -1467,6 +1581,15 @@ impl Native<'_> {
                     .desktop_available()
                     .map_err(|e| self.capture_error(report, e))?
             {
+                #[cfg(target_arch = "aarch64")]
+                if !desktop::session_active() {
+                    self.live.pause_desktop();
+                    return Err(capture_error(
+                        report,
+                        unexpected("ordinary Windows session is no longer active"),
+                    )
+                    .into());
+                }
                 self.check_panel()
                     .map_err(|e| self.capture_error(report, e))?;
                 panel_at = now + Duration::from_millis(250);

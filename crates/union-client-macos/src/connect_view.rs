@@ -585,6 +585,7 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
             "\"retained_images\":{},\"released_images\":{},\"owned_image_balance_verified\":{},",
             "\"decoder_report_available\":{},\"final_drain_ok\":{},\"invalidation_completed\":{},\"shutdown_quiescent\":{},",
             "\"typed_eof_observed\":{},\"clean_eof\":{},\"decoder_joined\":{},\"window_disposed\":{},\"local_endpoint_idle\":{},",
+            "\"transport_timeout\":{},",
             "\"presentation_verified\":false,\"photons_verified\":false{}}}"
         ),
         error.is_none(),
@@ -629,6 +630,7 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
         report.decoder_joined,
         report.window_disposed,
         report.endpoint_idle,
+        report.transport_timeout && !report.cleanup_failed,
         recovery,
     )
 }

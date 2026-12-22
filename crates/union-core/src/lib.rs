@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod audio;
+pub mod availability;
 pub mod cadence;
 pub mod clipboard;
 pub mod clipboard_image;

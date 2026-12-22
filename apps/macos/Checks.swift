@@ -11,7 +11,8 @@ struct Checks {
     static let both = SessionRequest(.control, toMac: true, toWindows: true)
     static let clipboard = #""clipboard":{"paired":true,"failed":false,"sent":3,"received":2,"rejected":1,"text":"private"}"#
     static let shared = "Clipboard · paired · 3 sent · 2 received · 1 rejected"
-    static let disconnect = #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested","window_enqueued":1}"# + "\n"
+    static let teardown = #""decoder_joined":true,"window_disposed":true,"shutdown_quiescent":true,"local_endpoint_idle":true,"desktop_pauses":0"#
+    static let disconnect = #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested","window_enqueued":1,\#(teardown)}"# + "\n"
 
     static func main() throws {
         let peer = try Peer(host: "192.168.1.2", port: "54321", local: "172.16.0.9",
@@ -27,7 +28,7 @@ struct Checks {
             try FileHandle.standardOutput.write(contentsOf: Data(admission.utf8))
             let byte = try FileHandle.standardInput.read(upToCount: 1)
             precondition(byte?.isEmpty != false)
-            let stopped = #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested","window_enqueued":1,\#(clipboard)}"# + "\n"
+            let stopped = #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested","window_enqueued":1,\#(clipboard),\#(teardown)}"# + "\n"
             try FileHandle.standardOutput.write(contentsOf: Data(stopped.utf8))
             exit(1)
         }
@@ -44,8 +45,11 @@ struct Checks {
         precondition(preset.access(for: peer) == .view)
         precondition(preset.restore("left-half") == packaged)
         precondition(preset.preference(afterAdmission: packaged, remember: true) == nil)
-        let standard = LauncherPreset(info: ["UnionInteractiveDesktop": true])
+        let standard = LauncherPreset(info: ["UnionViewerSHA256": fingerprint.lowercased()])
+        precondition(standard.build == .standard && standard.restore(nil) == nil)
         precondition(standard.restore(trial) == packaged && standard.access(for: packaged) == .view)
+        precondition(SessionRequest(.control).confirmation(for: .standard).contains("fresh approval"))
+        precondition(!SessionRequest(.view).confirmation(for: .standard).contains("fresh approval"))
         precondition(standard.preference(afterAdmission: peer, remember: false) == nil)
         let desktop = LauncherPreset(info: ["UnionInteractiveTestPeer": trial, "UnionInteractiveDesktop": true])
         var placed = packaged
@@ -78,7 +82,7 @@ struct Checks {
             precondition(consent.contains(direction) && consent.contains("plain text"))
             precondition(connected.contains(direction) && connected.contains("requested"))
             precondition(connected.contains("unconfirmed") && connected.contains("still sent"))
-            precondition(consent.contains("2 minutes") && connected.contains("2 minutes"))
+            precondition(consent.contains("fresh approval") && connected.contains("fresh approval"))
         }
         let images = SessionRequest(.control, imagesToMac: true)
         precondition(Array(peer.arguments(for: images).suffix(3)) == ["--image-clipboard", "to-mac", "--json"])
@@ -107,7 +111,7 @@ struct Checks {
         precondition(!peer.arguments(for: files).contains("--clipboard"))
         precondition(files.confirmation(for: .desktop).contains("Files are never shared automatically"))
         precondition(!peer.arguments(for: SessionRequest(.view, filesToWindows: true)).contains("--file-clipboard"))
-        precondition(!reconnect.confirmation(for: .trial).contains("2 minutes"))
+        precondition(!reconnect.confirmation(for: .trial).contains("fresh approval"))
         for (key, value) in [("host", "172.32.0.1"), ("host", "172.16.0.9"), ("local", "127.0.0.1"),
                              ("host", "192.168.001.1"), ("port", "0"), ("port", "65536"), ("pin", "abcd"),
                              ("certificate", "--probe-input-window"), ("certificate", "/tmp/a\0b"),
@@ -118,27 +122,52 @@ struct Checks {
         }
         let success = #"{"mode":"connect_view","ok":true,"error":null}"# + "\n"
         func result(_ input: String, status: Int32 = 0, signal: Bool = false, forced: Bool = false,
-                    testBuild: Bool = true, access: Access = .view, request: SessionRequest? = nil) -> SessionEnd {
+                    build: LauncherBuild = .trial, access: Access = .view, request: SessionRequest? = nil) -> SessionEnd {
             var report = Transcript(request ?? SessionRequest(access))
             for byte in input.utf8 { report.consume(Data([byte])) {} }
-            return report.end(status: status, signal: signal, forced: forced, testBuild: testBuild)
+            return report.end(status: status, signal: signal, forced: forced, build: build)
         }
         precondition(result(admission + success) == .completed(nil))
-        let clean = result(admission + disconnect, status: 1, request: both)
-        let closed = admission + #"{"mode":"connect_control","ok":false,"error":"view window closed or no longer visible; trial incomplete"}"# + "\n"
-        checkReconnect(peer, clean: clean, other: [
-            result(admission + #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested","window_enqueued":0}"# + "\n", status: 1, request: both),
-            result(admission + #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested"}"# + "\n", status: 1, request: both),
-            result(admission + #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested","window_enqueued":true}"# + "\n", status: 1, request: both),
-            result(closed, status: 1, request: both),
-            result(disconnect, status: 1, request: both),
-            result(admission + #"{"ok":false,"error":"desktop disconnect requested"}"# + "\n", status: 1, request: both),
-            result(admission + disconnect, status: 2, request: both),
-            result(admission + disconnect, status: 1, forced: true, request: both),
-            result(admission + disconnect, status: 1, signal: true, request: both),
-            result(admission + disconnect + "{", status: 1, request: both),
-            result(admission + success)
-        ])
+        let timeout = #"{"mode":"connect_control","ok":false,"error":"control stream failed","window_enqueued":1,"transport_timeout":true,"viewer_timing":{"since_last_enqueue_us":610000},\#(teardown)}"# + "\n"
+        for build in [LauncherBuild.standard, .desktop] {
+            let clean = result(admission + disconnect, status: 1, build: build, request: both)
+            let interrupted = result(admission + timeout, status: 1, build: build, request: both)
+            if build == .desktop {
+                guard case .interrupted(let shutdownEvidence?) = interrupted else { fatalError("verified transport timeout did not offer reconnect") }
+                precondition(shutdownEvidence.contains("Viewer shutdown · Decoder joined yes · Window disposed yes · Decoder quiescent yes · Endpoint idle yes"))
+                precondition(shutdownEvidence.contains("Enqueue tail 610.0 ms"))
+                for (field, label) in [("decoder_joined", "Decoder joined"), ("window_disposed", "Window disposed"),
+                                       ("shutdown_quiescent", "Decoder quiescent"), ("local_endpoint_idle", "Endpoint idle")] {
+                    let refused = timeout.replacingOccurrences(of: "\"\(field)\":true", with: "\"\(field)\":\"private\"")
+                    guard case .failed(_, let detail?) = result(admission + refused, status: 1, build: build, request: both),
+                          detail.contains("\(label) unreported"), !detail.contains("private") else { fatalError(field) }
+                }
+            }
+            for boundary in [disconnect, timeout] {
+                for field in ["decoder_joined", "window_disposed", "shutdown_quiescent", "local_endpoint_idle"] {
+                    let refused = boundary.replacingOccurrences(of: "\"\(field)\":true", with: "\"\(field)\":false")
+                    guard case .failed = result(admission + refused, status: 1, build: build, request: both) else { fatalError(field) }
+                }
+                let changed = boundary.replacingOccurrences(of: "\"desktop_pauses\":0", with: "\"desktop_pauses\":1")
+                guard case .failed = result(admission + changed, status: 1, build: build, request: both) else { fatalError("desktop changed") }
+            }
+            checkReconnect(peer, build: build, clean: clean, interrupted: interrupted, other: [
+                result(admission + #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested","window_enqueued":0}"# + "\n", status: 1, build: build, request: both),
+                result(admission + #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested"}"# + "\n", status: 1, build: build, request: both),
+                result(admission + #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested","window_enqueued":true}"# + "\n", status: 1, build: build, request: both),
+                result(disconnect, status: 1, build: build, request: both),
+                result(timeout, status: 1, build: build, request: both),
+                result(admission + #"{"ok":false,"error":"desktop disconnect requested"}"# + "\n", status: 1, build: build, request: both),
+                result(admission + disconnect, status: 2, build: build, request: both),
+                result(admission + disconnect, status: 1, forced: true, build: build, request: both),
+                result(admission + disconnect, status: 1, signal: true, build: build, request: both),
+                result(admission + disconnect + "{", status: 1, build: build, request: both),
+                result(admission + success, build: build)
+            ])
+        }
+        guard case .failed = result(admission + timeout, status: 1, build: .trial, request: both) else {
+            fatalError("Timed trial must not offer reconnect")
+        }
         let timing = #""viewer_timing":{"by_display_mode":{"sharper_fit":{"enqueued":2,"receive_to_enqueue_over_33ms":1,"receive_to_enqueue":{"samples":2,"mean_us":21500,"max_us":34000},"decode_to_enqueue":{"samples":2,"mean_us":4000,"max_us":6000}},"untrusted text":{"enqueued":3},"fit":{"enqueued":1,"receive_to_enqueue":{"samples":1,"mean_us":9000,"max_us":9000}}}}"#
         let measured = admission + #"{"mode":"connect_view","ok":true,\#(timing)}"# + "\n"
         guard case .completed(let summary?) = result(measured),
@@ -147,22 +176,22 @@ struct Checks {
               !summary.contains("untrusted text"), !summary.contains("Pixel Perfect") else {
             fatalError("Missing or untrusted mode feedback")
         }
-        precondition(result(measured, testBuild: false) == .completed(nil))
+        precondition(result(measured, build: .standard) == .completed(nil))
         let synced = admission + #"{"mode":"connect_control","ok":true,\#(clipboard),\#(timing)}"# + "\n"
-        precondition(result(synced, testBuild: false, request: both) == .completed(shared))
+        precondition(result(synced, build: .standard, request: both) == .completed(shared))
         precondition(result(synced, request: both) == .completed(shared + "\n" + summary))
         precondition(result(synced, access: .control) == .completed(summary))
         let injected = admission + #"{"mode":"connect_view","ok":true,\#(clipboard)}"# + "\n"
         precondition(result(injected, request: view) == .completed(nil))
         let syncFailed = admission + #"{"mode":"connect_control","ok":false,"error":"private","clipboard":{"paired":false,"failed":true,"sent":0,"received":0,"rejected":0}}"# + "\n"
-        guard case .failed(_, let stoppedSharing?) = result(syncFailed, status: 1, testBuild: false, request: both),
+        guard case .failed(_, let stoppedSharing?) = result(syncFailed, status: 1, build: .standard, request: both),
               stoppedSharing.contains("failed"), !stoppedSharing.contains("private"),
               case .failed(_, nil) = result(synced, status: 1, request: both),
               case .failed(_, nil) = result(String(syncFailed.dropFirst(admission.count)), status: 1, request: both) else {
             fatalError("Clipboard diagnostics escaped the validated admission and completion envelope")
         }
         let lost = synced.replacingOccurrences(of: #""failed":false"#, with: #""failed":true"#)
-        guard case .completed(let ended?) = result(lost, testBuild: false, request: both),
+        guard case .completed(let ended?) = result(lost, build: .standard, request: both),
               ended.contains("paired, failed"), ended.contains("3 sent") else {
             fatalError("A later clipboard failure hid earlier transfers or looked like continued sharing")
         }
@@ -176,11 +205,12 @@ struct Checks {
         precondition(result(partial) == .completed(nil))
         let stopped = admission + #"{"mode":"connect_view","ok":false,"error":"desktop disconnect requested",\#(timing)}"# + "\n"
         precondition(result(stopped, status: 1) == .disconnected(summary))
-        precondition(result(stopped, status: 1, testBuild: false) == .disconnected(nil))
+        precondition(result(stopped, status: 1, build: .standard) == .disconnected(nil))
         let failed = admission + #"{"mode":"connect_view","ok":false,"error":"untrusted text 192.168.1.2","failure_stage":"video",\#(timing)}"# + "\n"
         let interrupted = result(failed, status: 1)
         let report = TrialResult(interrupted, build: .trial)!
-        let desktopReport = TrialResult(interrupted, build: .desktop)!
+        let desktopReport = TrialResult(interrupted, build: .desktop, endedAt: Date(timeIntervalSince1970: 1234.5))!
+        precondition(desktopReport.fileText.hasSuffix("\nended_unix_ms=1234500\n"))
         precondition(desktopReport.text.contains(summary) && desktopReport.text.contains("video stream"))
         precondition(!desktopReport.text.contains("untrusted text") && !desktopReport.text.contains("Trial"))
         guard case .failed(_, let frames) = interrupted, frames == summary,
@@ -189,7 +219,7 @@ struct Checks {
               !report.text.contains(peer.host), !report.text.contains("viewer_timing") else {
             fatalError("Lost partial timing or disclosed child output")
         }
-        let ordinary = result(failed, status: 1, testBuild: false)
+        let ordinary = result(failed, status: 1, build: .standard)
         guard case .failed(let ordinaryReason, nil) = ordinary,
               !ordinaryReason.contains("video stream"), !ordinaryReason.contains("untrusted text"),
               TrialResult(ordinary, build: .standard) == nil else {
@@ -241,7 +271,7 @@ struct Checks {
         precondition(diagnostic.contains("Video restarts 1 · Final QUIC RTT 7.2 ms · Leases acquired 4"))
         precondition(diagnostic.contains("Hover resume requests 3 total · Post-restart resumes requested 1 · Restart waits 1"))
         precondition(diagnostic.contains("Fit · 2750 frames") && !diagnostic.contains("untrusted text"))
-        guard case .failed(_, nil) = result(turnover, status: 1, testBuild: false, access: .control) else {
+        guard case .failed(_, nil) = result(turnover, status: 1, build: .standard, access: .control) else {
             fatalError("Control diagnostics escaped into a regular session")
         }
         let resetOnly = #""video_recovery":{"retired_generation":1,"verified_successor_generation":null,"retired_reset_observed":true,"retired_decoder_quiescent":true,"renderer_flushed":false,"successor_lane_accepted":false,"successor_first_enqueued":false}"#
@@ -249,7 +279,7 @@ struct Checks {
         let second = #""second_video_recovery":{"retired_generation":2,"verified_successor_generation":3,"retired_reset_observed":true,"retired_decoder_quiescent":true,"renderer_flushed":true,"successor_lane_accepted":true,"successor_first_enqueued":false}"#
         func restart(_ stage: String, _ fields: String, testBuild: Bool = true) -> SessionEnd {
             let input = admission + #"{"mode":"connect_control","ok":false,"failure_stage":"\#(stage)","error":"private; cleanup: fake","restart_hover_waits":1,\#(fields)}"# + "\n"
-            return result(input, status: 1, testBuild: testBuild, access: .control)
+            return result(input, status: 1, build: testBuild ? .trial : .standard, access: .control)
         }
         for (codec, label) in [("hevc", "HEVC Main"), ("private", "")] {
             let fields = resetOnly.dropLast() + #","retired_codec":"\#(codec)","retired_decoded_idrs":7}"#
@@ -343,10 +373,13 @@ struct Checks {
         changed["pin"] = String(repeating: "c", count: 64)
         let other = Peer.restore(changed)!
         selected.change(to: other, remember: false)
-        precondition(!selected.isReconnect && selected.admitted(other) == nil)
+        precondition(!selected.isReconnect)
+        precondition(selected.admitted(peer) == nil && selected.peer == other && !selected.isReconnect)
+        precondition(selected.admitted(other) == nil)
         precondition(selected.isReconnect && selected.access == .view)
         selected.forget()
         precondition(selected.peer == nil && !selected.isReconnect)
+        precondition(selected.admitted(other) == nil && selected.peer == nil)
         selected.change(to: other, remember: true)
         precondition(!selected.isReconnect)
         let saved = selected.admitted(other)
@@ -374,42 +407,85 @@ struct Checks {
         precondition(workday.peer == packaged && !workday.isReconnect && workday.access == .control)
     }
 
-    static func checkReconnect(_ peer: Peer, clean: SessionEnd, other: [SessionEnd]) {
+    static func checkReconnect(_ peer: Peer, build: LauncherBuild, clean: SessionEnd, interrupted: SessionEnd, other: [SessionEnd]) {
+        let now: TimeInterval = 9 * 60 * 60
         var state = Reconnect.idle
-        for (build, access) in [(LauncherBuild.standard, Access.control), (.trial, .control), (.desktop, .view)] {
-            state.admitted(access, build: build)
+        guard case .interrupted = interrupted else { fatalError("Verified transport timeout did not offer reconnect") }
+        for (ineligibleBuild, access) in [(build, Access.view), (.trial, .control)] {
+            state.admitted(access, build: ineligibleBuild)
             state.stop(reconnect: true)
-            precondition(state.ended(clean) == nil)
+            precondition(state.ended(clean, now: now) == nil)
+            state.admitted(access, build: ineligibleBuild)
+            precondition(state.ended(interrupted, now: now) == nil)
         }
         func requestStop() {
-            state.admitted(.control, build: .desktop)
+            state.admitted(.control, build: build)
             state.stop(reconnect: true)
         }
         for outcome in other {
             requestStop()
-            precondition(state.ended(outcome) == nil && !state.pending)
+            precondition(state.ended(outcome, now: now) == nil && !state.pending)
         }
-        state.admitted(.control, build: .desktop)
+        state.admitted(.control, build: build)
         state.stop(reconnect: false)
-        precondition(state.ended(clean) == nil)
+        precondition(state.ended(clean, now: now) == nil)
         requestStop()
-        precondition(state.confirmation(UUID()) == nil)
+        precondition(state.confirmation(UUID(), now: now) == nil)
         state.stop(reconnect: false) // Quit or cancel during teardown.
-        precondition(state.ended(clean) == nil)
+        precondition(state.ended(clean, now: now) == nil)
         requestStop()
-        precondition(clean.notice(for: .desktop).contains("2 minutes"))
-        precondition(!SessionEnd.closed(nil).notice(for: .desktop).contains("2 minutes"))
+        precondition(clean.notice(for: build).contains("Windows is waiting"))
+        precondition(!SessionEnd.closed(nil).notice(for: .desktop).contains("Windows is waiting"))
         precondition(!SessionEnd.completed("many timings").notice(for: .trial).contains("many timings"))
         precondition(SessionEnd.failed("Network error", partial: "many timings").notice(for: .desktop) == "Network error")
-        let canceled = state.ended(clean)!
+        let canceled = state.ended(clean, now: now)!.token
         state.stop(reconnect: false) // Cancel during the delay.
         requestStop()
-        let current = state.ended(clean)!
-        precondition(state.confirmation(canceled) == nil)
-        let fresh = state.confirmation(current)!
-        precondition(fresh.access == .control && !peer.arguments(for: fresh).contains("--clipboard"))
-        precondition(fresh.confirmation(for: .desktop).contains("Plain text off"))
-        precondition(state.confirmation(current) == nil && state.ended(clean) == nil)
+        let current = state.ended(clean, now: now)!.token
+        precondition(state.confirmation(canceled, now: now + 1) == nil)
+        precondition(state.confirmation(current, now: now + 0.999) == nil)
+        func permissionsOff(_ request: SessionRequest) -> Bool {
+            let flags = ["--clipboard", "--file-clipboard", "--image-clipboard", "--playback-audio"]
+            let args = peer.arguments(for: request)
+            return flags.allSatisfy { !args.contains($0) }
+        }
+        let fresh = state.confirmation(current, now: now + 1)!
+        precondition(fresh.access == .control && permissionsOff(fresh))
+        precondition(fresh.confirmation(for: build).contains("Plain text off"))
+        precondition(state.confirmation(current, now: now + 1) == nil && state.ended(clean, now: now) == nil)
+        state.admitted(.control, build: build)
+        let retry = state.ended(interrupted, now: now)!
+        precondition(retry.delay == 2 && state.confirmation(retry.token, now: now + 1) == nil)
+        state.stop(reconnect: false)
+        precondition(state.confirmation(retry.token, now: now + 2) == nil)
+        state.admitted(.control, build: build)
+        let afterLoss = state.ended(interrupted, now: now)!
+        let afterLossRequest = state.confirmation(afterLoss.token, now: now + 2)!
+        precondition(afterLossRequest.access == .control && permissionsOff(afterLossRequest) && !state.pending)
+
+        // The launcher only presents a fresh confirmation, including after hours
+        // of activity or idle time. A stale timer must never start another view.
+        var retired = afterLoss.token
+        for hour in 1...8 {
+            let end = TimeInterval(hour * 3600)
+            let dropped = hour.isMultiple(of: 3)
+            state.admitted(.control, build: build)
+            if !dropped { state.stop(reconnect: true) }
+            guard let attempt = state.ended(dropped ? interrupted : clean, now: end) else {
+                fatalError("hour \(hour): verified end did not offer fresh confirmation")
+            }
+            let deadline = end + (dropped ? 2 : 1)
+            precondition(state.confirmation(attempt.token, now: deadline.nextDown) == nil,
+                         "hour \(hour): early reconnect")
+            precondition(state.confirmation(retired, now: deadline) == nil, "hour \(hour): stale token reused")
+            if hour == 4 { state.stop(reconnect: false) }
+            let request = state.confirmation(attempt.token, now: deadline)
+            precondition(hour == 4 ? request == nil : request?.access == .control && request.map(permissionsOff) == true,
+                         "hour \(hour): cancellation or fresh permission reset failed")
+            precondition(state.confirmation(attempt.token, now: deadline) == nil && !state.pending,
+                         "hour \(hour): token was not retired")
+            retired = attempt.token
+        }
     }
 
     static func checkPersistence(_ report: TrialResult, replacement: TrialResult) throws {
@@ -417,16 +493,16 @@ struct Checks {
         defer { try? FileManager.default.removeItem(at: scratch) }
         let url = try report.save(in: scratch)
         let saved = try String(contentsOf: url, encoding: .utf8)
-        precondition(saved == report.text)
+        precondition(saved == report.fileText)
         let updated = try replacement.save(in: scratch, previous: report)
         let latest = try String(contentsOf: url, encoding: .utf8)
-        precondition(updated == url && latest == replacement.text)
+        precondition(updated == url && latest == replacement.fileText)
         let prior = url.deletingLastPathComponent().appendingPathComponent("Previous Trial.txt")
         let previous = try String(contentsOf: prior, encoding: .utf8)
-        precondition(previous == report.text)
+        precondition(previous == report.fileText)
         _ = try replacement.save(in: scratch, previous: replacement)
         let rotated = try String(contentsOf: prior, encoding: .utf8)
-        precondition(rotated == replacement.text && !rotated.contains("Sharper Fit"))
+        precondition(rotated == replacement.fileText && !rotated.contains("Sharper Fit"))
     }
 
     @MainActor
@@ -456,11 +532,16 @@ struct Checks {
                     precondition(admitted && viewer?.stopping == true)
                     launcher.checkOfflineEnd(outcome)
                     if build == .trial {
-                        precondition(summary == Checks.shared + "\n1 enqueued")
+                        precondition(summary?.contains(Checks.shared) == true && summary?.contains("1 enqueued") == true)
+                        try! start(peer, build: .standard, request: SessionRequest(.control))
+                        return
+                    }
+                    if build == .standard {
+                        precondition(summary == nil)
                         try! start(peer, build: .desktop, request: SessionRequest(.control))
                         return
                     }
-                    precondition(summary == "1 enqueued")
+                    precondition(summary?.contains("1 enqueued") == true && summary?.contains("Viewer shutdown") == true)
                     print("Union offline launcher checks passed (offscreen AppKit and child IPC)")
                     exit(0)
                 default: fatalError("Unexpected viewer lifecycle")

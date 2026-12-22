@@ -9,9 +9,11 @@ use std::{
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
-use union_core::video::VideoCodec;
+use union_core::{
+    availability::{Availability, Sharing},
+    video::VideoCodec,
+};
 
-pub(super) const LIMIT: u8 = 8;
 const MAX_REPORT: u64 = 1_048_576 + 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,7 +80,8 @@ impl ClipboardDirections {
 }
 
 // Grant one immutable set of permissions. Neither a file nor a subsequent
-// command can change it between listeners. Only Video is serializable.
+// command can change it between listeners. Clipboard approval is consumed
+// by the first admitted viewer, never renewed by a subsequent listener.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Group {
     pub video: Video,
@@ -86,39 +89,9 @@ pub(super) struct Group {
     pub files: Option<ClipboardDirections>,
     pub images: Option<ClipboardDirections>,
     pub playback_audio: bool,
-    pub remaining: u8,
+    pub sharing: Sharing,
 }
 
-#[cfg(test)]
-#[test]
-fn file_clipboard_requires_new_windows_approval_after_disconnect() {
-    let group = Group::review(
-        Video::default(),
-        Some(ClipboardDirections::Both),
-        Some(ClipboardDirections::Both),
-        None,
-        false,
-    )
-    .unwrap();
-    let setup = store::tests::Setup::new("file-clipboard-listener");
-    let profile = store::Import::read(&setup.profile(), &setup.0)
-        .unwrap()
-        .profile;
-    let first = group.command(
-        Path::new("union-host.exe"),
-        &profile,
-        Path::new("mac.union-peer"),
-    );
-    let first: Vec<_> = first.get_args().collect();
-    assert!(
-        first
-            .windows(2)
-            .any(|args| args == ["--file-clipboard", "both"])
-    );
-    let reconnected = group.reconnect(End::Disconnected, false).unwrap();
-    assert!(reconnected.files.is_none());
-    assert!(reconnected.clipboard.is_some());
-}
 impl Group {
     pub fn review(
         video: Video,
@@ -126,6 +99,7 @@ impl Group {
         files: Option<ClipboardDirections>,
         images: Option<ClipboardDirections>,
         playback_audio: bool,
+        mode: Availability,
     ) -> Result<Self, &'static str> {
         Ok(Self {
             video: video.validate()?,
@@ -133,17 +107,7 @@ impl Group {
             files,
             images,
             playback_audio,
-            remaining: LIMIT,
-        })
-    }
-
-    pub fn reconnect(self, end: End, stopped: bool) -> Option<Self> {
-        (end == End::Disconnected && !stopped && self.remaining > 1).then(|| Self {
-            remaining: self.remaining - 1,
-            files: None,
-            images: None,
-            playback_audio: false,
-            ..self
+            sharing: Sharing::new(mode),
         })
     }
 
@@ -196,6 +160,8 @@ pub(super) enum Stage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum End {
     Disconnected,
+    IdleTimeout,
+    Transient { admitted: bool },
     ListenerInterrupted,
     Failed(&'static str),
     Unconfirmed,
@@ -349,7 +315,7 @@ fn receive(
     Ok((data, stage))
 }
 
-fn outcome(code: i32, stage: Stage, data: &[u8]) -> End {
+pub(super) fn outcome(code: i32, stage: Stage, data: &[u8]) -> End {
     let Ok(r) = serde_json::from_slice::<serde_json::Value>(data) else {
         return End::Unconfirmed;
     };
@@ -363,6 +329,38 @@ fn outcome(code: i32, stage: Stage, data: &[u8]) -> End {
         return End::Unconfirmed;
     }
     let clean = r["cleanup_errors"].as_array().is_some_and(Vec::is_empty);
+    if clean && code == 1 && r["stop_reason"] == "desktop_retryable_boundary" {
+        let no_input = live["input"]["unresolved"] == 0 && live["input"]["desktop_pauses"] == 0;
+        if live["viewer_closed_orderly"] == false {
+            return match (stage, live["desktop_boundary"].as_str()) {
+                (Stage::Starting, Some("address_unavailable"))
+                    if live["input"].is_null() && live["video_lane_opened"] == false =>
+                {
+                    End::Transient { admitted: false }
+                }
+                (Stage::Ready, Some("idle_timeout"))
+                    if no_input
+                        && live["input"]["inserted"] == 0
+                        && live["video_lane_opened"] == false =>
+                {
+                    End::IdleTimeout
+                }
+                (Stage::Ready, Some("system_resumed"))
+                    if no_input
+                        && live["input"]["inserted"] == 0
+                        && live["video_lane_opened"] == false =>
+                {
+                    End::Transient { admitted: false }
+                }
+                (Stage::Connected, Some("transport_timeout" | "system_resumed"))
+                    if no_input && live["video_lane_opened"] == true =>
+                {
+                    End::Transient { admitted: true }
+                }
+                _ => End::Unconfirmed,
+            };
+        }
+    }
     // A failed bind precedes both READY and construction of the input owner.
     if stage == Stage::Starting
         && code == 1
@@ -379,21 +377,27 @@ fn outcome(code: i32, stage: Stage, data: &[u8]) -> End {
             "Could not start the listener. Check this PC’s address and port. See Last Listener.txt.",
         );
     }
-    if !clean || live["input"]["unresolved"] != 0 {
-        return End::Failed(if stage == Stage::Connected {
-            "Session cleanup not verified. Check the Windows keyboard and buttons. See Last Trial.txt."
-        } else {
-            "Listener cleanup not verified. See Last Listener.txt."
-        });
+    if !clean || (stage == Stage::Connected && live["input"]["unresolved"] != 0) {
+        return End::Unconfirmed;
     }
     if stage == Stage::Connected {
         if code == 0
             && r["stop_reason"] == "desktop_disconnected"
             && live["viewer_closed_orderly"] == true
+            && live["input"]["desktop_pauses"] == 0
         {
             return End::Disconnected;
         }
-        return End::Failed("Session ended without a clean Mac disconnect. See Last Trial.txt.");
+        return End::Failed(
+            if live["input"]["desktop_pauses"]
+                .as_u64()
+                .is_some_and(|pauses| pauses > 0)
+            {
+                "Windows changed desktops during the session. Review again to share. See Last Trial.txt."
+            } else {
+                "Session ended without verified reconnect evidence. See Last Trial.txt."
+            },
+        );
     }
     // A deliberate Stop while waiting also produces exit 1. It must never
     // disguise an admitted session, timeout, startup error or cleanup failure.
@@ -403,14 +407,9 @@ fn outcome(code: i32, stage: Stage, data: &[u8]) -> End {
         && live["session"]["status"] == "failed"
         && live["video_lane_opened"] == false
         && live["input"]["inserted"] == 0
+        && live["session"]["detail"] == "console interrupted paired control"
     {
-        match live["session"]["detail"].as_str() {
-            Some("console interrupted paired control") => return End::ListenerInterrupted,
-            Some("authenticated B2 admission: deadline") => {
-                return End::Failed("No Mac connected in time. Review again to share.");
-            }
-            _ => (),
-        }
+        return End::ListenerInterrupted;
     }
     End::Failed("The listener ended before a Mac connected. See Last Listener.txt.")
 }
@@ -452,12 +451,13 @@ mod tests {
                         [(false, false), (true, false), (false, true), (true, true)]
                     {
                         let video = Video { codec, mbps, fps };
-                        let mut group = Group::review(
+                        let group = Group::review(
                             video,
                             clipboard.then_some(ClipboardDirections::ToWindows),
                             Some(ClipboardDirections::Both),
                             images.then_some(ClipboardDirections::ToMac),
                             true,
+                            Availability::Bounded,
                         )
                         .unwrap();
                         let rate = fps.to_string();
@@ -478,33 +478,20 @@ mod tests {
                             args.extend(["--clipboard", "to-windows"]);
                         }
                         args.extend(["--until-disconnect", "--json"]);
-                        for remaining in (1..=LIMIT).rev() {
-                            assert_eq!(group.remaining, remaining);
-                            let cmd = group.command(
-                                Path::new("test"),
-                                &profile,
-                                Path::new("a b/mac.union-peer"),
-                            );
-                            assert_eq!(cmd.get_args().nth(4).unwrap(), "a b/mac.union-peer");
-                            let mut expected = args.clone();
-                            if remaining == LIMIT {
-                                let insert = expected.len() - 2;
-                                let mut flags = vec!["--file-clipboard", "both"];
-                                if images {
-                                    flags.extend(["--image-clipboard", "to-mac"]);
-                                }
-                                flags.push("--playback-audio");
-                                expected.splice(insert..insert, flags);
-                            }
-                            assert!(cmd.get_args().skip(6).eq(expected.iter().copied()));
-                            assert!(group.reconnect(End::Disconnected, true).is_none());
-                            assert!(group.reconnect(End::ListenerInterrupted, false).is_none());
-                            assert!(group.reconnect(End::Failed("save failed"), false).is_none());
-                            if remaining > 1 {
-                                group = group.reconnect(End::Disconnected, false).unwrap();
-                            }
+                        let cmd = group.command(
+                            Path::new("test"),
+                            &profile,
+                            Path::new("a b/mac.union-peer"),
+                        );
+                        assert_eq!(cmd.get_args().nth(4).unwrap(), "a b/mac.union-peer");
+                        let insert = args.len() - 2;
+                        let mut flags = vec!["--file-clipboard", "both"];
+                        if images {
+                            flags.extend(["--image-clipboard", "to-mac"]);
                         }
-                        assert!(group.reconnect(End::Disconnected, false).is_none());
+                        flags.push("--playback-audio");
+                        args.splice(insert..insert, flags);
+                        assert!(cmd.get_args().skip(6).eq(args.iter().copied()));
                     }
                 }
             }
@@ -513,7 +500,7 @@ mod tests {
 
     #[test]
     fn status_prefix_may_be_fragmented_but_never_substitutes_for_teardown() {
-        let mut r = json!({"schema_version":1,"os":"windows","mode":"serve_control","stop_reason":"desktop_disconnected","cleanup_errors":[],"live_view":{"until_disconnect":true,"viewer_closed_orderly":true,"input":{"unresolved":0}}});
+        let mut r = json!({"schema_version":1,"os":"windows","mode":"serve_control","stop_reason":"desktop_disconnected","cleanup_errors":[],"live_view":{"until_disconnect":true,"viewer_closed_orderly":true,"input":{"unresolved":0,"desktop_pauses":0}}});
         let report = r.to_string();
         for (tags, ok) in [
             (vec![wire::READY, wire::CONNECTED], true),
@@ -545,6 +532,34 @@ mod tests {
     }
 
     #[test]
+    fn retryable_boundary_must_match_the_authenticated_stage_and_have_no_debt() {
+        let mut r = json!({"schema_version":1,"os":"windows","mode":"serve_control",
+            "stop_reason":"desktop_retryable_boundary","cleanup_errors":[],"live_view":{
+            "until_disconnect":true,"viewer_closed_orderly":false,"video_lane_opened":true,
+            "desktop_boundary":"transport_timeout","input":{"inserted":1,"unresolved":0,"desktop_pauses":0}}});
+        let checked =
+            |report: &serde_json::Value, stage| outcome(1, stage, report.to_string().as_bytes());
+        assert_eq!(
+            checked(&r, Stage::Connected),
+            End::Transient { admitted: true }
+        );
+        assert_eq!(checked(&r, Stage::Ready), End::Unconfirmed);
+        for field in ["unresolved", "desktop_pauses"] {
+            r["live_view"]["input"][field] = 1.into();
+            assert_eq!(checked(&r, Stage::Connected), End::Unconfirmed);
+            r["live_view"]["input"][field] = 0.into();
+        }
+        r["cleanup_errors"] = json!(["encoder did not shut down"]);
+        assert_eq!(checked(&r, Stage::Connected), End::Unconfirmed);
+        r["cleanup_errors"] = json!([]);
+        r["live_view"]["desktop_boundary"] = "idle_timeout".into();
+        r["live_view"]["video_lane_opened"] = false.into();
+        r["live_view"]["input"]["inserted"] = 0.into();
+        assert_eq!(checked(&r, Stage::Ready), End::IdleTimeout);
+        assert_eq!(checked(&r, Stage::Connected), End::Unconfirmed);
+    }
+
+    #[test]
     fn bind_failure_is_actionable_only_before_ready_and_without_cleanup_debt() {
         let mut report = json!({
             "schema_version": 1, "os": "windows", "mode": "serve_control",
@@ -559,12 +574,12 @@ mod tests {
         assert!(
             matches!(outcome(1, stage, &bytes), End::Failed(s) if s.contains("address and port"))
         );
-        for later in [Stage::Ready, Stage::Connected] {
-            assert!(matches!(outcome(1, later, &bytes), End::Failed(s) if s.contains("cleanup")));
-        }
+        assert!(matches!(outcome(1, Stage::Ready, &bytes), End::Failed(_)));
+        assert_eq!(outcome(1, Stage::Connected, &bytes), End::Unconfirmed);
         report["cleanup_errors"] = json!(["shutdown failed"]);
-        assert!(
-            matches!(outcome(1, stage, report.to_string().as_bytes()), End::Failed(s) if s.contains("cleanup"))
+        assert_eq!(
+            outcome(1, stage, report.to_string().as_bytes()),
+            End::Unconfirmed
         );
     }
 

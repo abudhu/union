@@ -1,5 +1,5 @@
 use union_core::audio::{
-    BLOCK_US, Format, Jitter, Layout, Pcm, PlaybackBlock, PlaybackClock, PlaybackPacket,
+    BLOCK_US, Format, Jitter, Layout, PLAYOUT_US, Pcm, PlaybackBlock, PlaybackClock, PlaybackPacket,
 };
 
 const FORMAT: Format = Format {
@@ -51,6 +51,110 @@ fn audio_wire_native_format_silence_and_binding() {
     );
 }
 
+fn ramp(frame: usize, channel: usize) -> f32 {
+    let value = (frame + 1) as f32 / 1024.0;
+    if channel == 0 { value } else { -value }
+}
+
+fn ramp_block(format: Format, sequence: u64, capture: u64, start: usize) -> PlaybackBlock {
+    let pcm = (start..start + format.frames())
+        .flat_map(|frame| (0..format.channels()).flat_map(move |ch| ramp(frame, ch).to_le_bytes()))
+        .collect();
+    PlaybackBlock::from_packet(PlaybackPacket {
+        format,
+        ..packet(sequence, capture, pcm)
+    })
+    .unwrap()
+}
+
+fn render_ramp(jitter: &mut Jitter, format: Format, now: u64, n: usize) -> Vec<f32> {
+    let mut rendered = vec![2.0; n * format.channels()];
+    jitter.render(now, &mut rendered);
+    rendered
+}
+
+#[test]
+fn audio_aligned_ramp_is_sample_exact_across_blocks_and_callbacks() {
+    let origin = 100_013;
+    for rate in [48_000, 44_100] {
+        for layout in [Layout::Mono, Layout::Stereo] {
+            let format = Format {
+                rate,
+                layout,
+                ..FORMAT
+            };
+            let n = format.frames();
+            let mut jitter = Jitter::new(format);
+            for i in [1, 0, 3, 2] {
+                let stamp = origin + format.frame_us(i * n);
+                assert!(jitter.push(
+                    ramp_block(format, i as u64 + 1, stamp, i * n),
+                    origin + 11_000
+                ));
+            }
+            // Deliberately cross packet boundaries with misaligned render sizes.
+            let mut start = 0;
+            for count in [47, 166, 4 * n - 213] {
+                let start_us = origin + format.frame_us(start) + PLAYOUT_US;
+                let out = render_ramp(&mut jitter, format, start_us, count);
+                for (i, samples) in out.chunks_exact(format.channels()).enumerate() {
+                    for (ch, sample) in samples.iter().enumerate() {
+                        assert_eq!(
+                            *sample,
+                            ramp(start + i, ch),
+                            "{rate} Hz {layout:?}, frame {}, channel {ch}",
+                            start + i
+                        );
+                    }
+                }
+                start += count;
+            }
+        }
+    }
+}
+
+#[test]
+fn audio_partial_overlap_and_underrun_never_repeat_previously_played_frames() {
+    for rate in [48_000, 44_100] {
+        let format = Format { rate, ..FORMAT };
+        let origin = 100_013;
+        let n = format.frames();
+        let later = 2 * n - 11;
+        let stamp = |frame| origin + format.frame_us(frame);
+        let mut jitter = Jitter::new(format);
+        assert!(jitter.push(ramp_block(format, 1, origin, 0), origin + 11_000));
+        // Play only the tail of the first block, then make an audible-time gap.
+        let out = render_ramp(&mut jitter, format, stamp(n - 5) + PLAYOUT_US, 14);
+        for (i, samples) in out.chunks_exact(2).enumerate() {
+            let value = if i < 5 { ramp(n - 5 + i, 0) } else { 0.0 };
+            assert_eq!(samples, [value, -value]);
+        }
+        // The next two blocks overlap; the first has also missed nine frames.
+        assert!(jitter.push(
+            ramp_block(format, 2, stamp(n), n),
+            stamp(n + 9) + PLAYOUT_US
+        ));
+        assert!(jitter.push(
+            ramp_block(format, 3, stamp(later), 500),
+            stamp(n + 9) + PLAYOUT_US
+        ));
+        assert!(!jitter.push(
+            ramp_block(format, 4, origin, 600),
+            stamp(n + 9) + PLAYOUT_US
+        ));
+        let out = render_ramp(&mut jitter, format, stamp(n + 9) + PLAYOUT_US, 2 * n);
+        for (i, samples) in out.chunks_exact(2).enumerate() {
+            let frame = n + 9 + i;
+            let value = match frame {
+                f if f < 2 * n => ramp(f, 0),
+                f if f < later + n => ramp(500 + f - later, 0),
+                _ => 0.0,
+            };
+            assert_eq!(samples, [value, -value], "{rate} Hz, frame {frame}");
+        }
+    }
+}
+
 #[test]
 fn audio_jitter_reorders_and_drops_late_blocks_without_replay() {
     let mut jitter = Jitter::new(FORMAT);
@@ -65,6 +169,18 @@ fn audio_jitter_reorders_and_drops_late_blocks_without_replay() {
     assert!(!jitter.push(block(3, 105_000), 190_000));
     jitter.render(190_000, &mut out);
     assert_eq!(out, [0.0; 480]);
+}
+
+#[test]
+fn audio_clock_does_not_bootstrap_by_aging_in_out_of_window_packets() {
+    let mut clock = PlaybackClock::default();
+    for i in 1..=12 {
+        let elapsed = i * 1_000_000;
+        assert_eq!(clock.align(elapsed, elapsed + 70_000), None);
+        assert_eq!(clock.align(elapsed + 115_001, elapsed + 100_000), None);
+    }
+    let capture = 13_000_000;
+    assert_eq!(clock.align(capture, capture + 9_000), Some(capture));
 }
 
 #[test]

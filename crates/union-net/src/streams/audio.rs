@@ -11,9 +11,9 @@ pub(super) struct AudioState {
 }
 
 impl AudioState {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(epoch: WallInstant) -> Self {
         Self {
-            epoch: WallInstant::now(),
+            epoch,
             life: watch::channel(()).0,
             claimed: false,
         }

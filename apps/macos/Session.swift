@@ -178,10 +178,11 @@ enum LauncherBuild {
     case standard, trial, desktop
 
     var recordsResults: Bool { self != .standard }
+    var supportsReconnect: Bool { self != .trial }
 
     var reconnectNotice: String {
-        self == .desktop
-            ? "\n\nAfter a clean disconnect, Windows waits up to 2 minutes. Reconnect asks for fresh approval with clipboard and playback audio off."
+        supportsReconnect
+            ? "\n\nReconnect requires fresh approval and starts with all clipboard formats and playback audio off. Windows must still be sharing."
             : ""
     }
 }
@@ -262,20 +263,24 @@ struct PairingSelection {
 
     var access: Access { peer.map(preset.access(for:)) ?? .view }
 
-    var isReconnect: Bool {
-        guard let previous, let peer else { return false }
-        return peer.sameConnection(as: previous)
+    var reconnectPeer: Peer? {
+        guard let previous, let peer, peer.sameConnection(as: previous) else { return nil }
+        return peer
     }
+
+    var isReconnect: Bool { reconnectPeer != nil }
 
     @discardableResult
     mutating func change(to peer: Peer, remember: Bool) -> Bool {
         guard preset.accepts(peer) else { return false }
+        if self.peer?.sameConnection(as: peer) != true { previous = nil }
         self.peer = peer
         self.remember = remember && preset.build != .trial
         return true
     }
 
     mutating func admitted(_ peer: Peer) -> Any? {
+        guard self.peer?.sameConnection(as: peer) == true else { return nil }
         self.peer = peer
         previous = peer
         return preset.preference(afterAdmission: peer, remember: remember)
@@ -302,12 +307,12 @@ func bundledViewer() throws -> URL {
 }
 
 enum SessionEnd: Equatable {
-    case completed(String?), disconnected(String?), closed(String?)
+    case completed(String?), disconnected(String?), closed(String?), interrupted(String?)
     case failed(String, partial: String? = nil)
 
     var summary: String? {
         switch self {
-        case .completed(let text), .disconnected(let text), .closed(let text), .failed(_, let text): text
+        case .completed(let text), .disconnected(let text), .closed(let text), .interrupted(let text), .failed(_, let text): text
         }
     }
 
@@ -319,8 +324,10 @@ enum SessionEnd: Equatable {
             case .desktop: "Session finished."
             case .standard: "Session finished. Start the Windows host again before reconnecting."
             }
-        case .disconnected where build == .desktop:
-            "Clipboard off. If Windows is waiting, reconnect within 2 minutes."
+        case .disconnected where build.supportsReconnect:
+            "Clipboard off. Reconnect after Windows is waiting again."
+        case .interrupted:
+            "The network connection was lost. Reconnect with fresh approval when Windows is waiting again."
         case .disconnected, .closed:
             build == .trial ? "Trial incomplete · Disconnected before the session finished."
                             : "The viewer closed. Check Windows before reconnecting."
@@ -333,7 +340,7 @@ enum SessionEnd: Equatable {
 // One user request, one clean child exit and one new confirmation. The token
 // prevents a canceled delay from presenting a later session's confirmation.
 enum Reconnect: Equatable {
-    case idle, available, stopping, waiting(UUID)
+    case idle, available, stopping, waiting(UUID, TimeInterval)
 
     var pending: Bool {
         switch self {
@@ -343,25 +350,29 @@ enum Reconnect: Equatable {
     }
 
     mutating func admitted(_ access: Access, build: LauncherBuild) {
-        self = build == .desktop && access == .control ? .available : .idle
+        self = build.supportsReconnect && access == .control ? .available : .idle
     }
 
     mutating func stop(reconnect: Bool) {
         self = reconnect && self == .available ? .stopping : .idle
     }
 
-    mutating func ended(_ outcome: SessionEnd) -> UUID? {
-        guard self == .stopping, case .disconnected = outcome else {
+    mutating func ended(_ outcome: SessionEnd, now: TimeInterval) -> (token: UUID, delay: TimeInterval)? {
+        let delay: TimeInterval
+        switch (self, outcome) {
+        case (.stopping, .disconnected): delay = 1
+        case (.available, .interrupted): delay = 2
+        default:
             self = .idle
             return nil
         }
         let token = UUID()
-        self = .waiting(token)
-        return token
+        self = .waiting(token, now + delay)
+        return (token, delay)
     }
 
-    mutating func confirmation(_ token: UUID) -> SessionRequest? {
-        guard self == .waiting(token) else { return nil }
+    mutating func confirmation(_ token: UUID, now: TimeInterval) -> SessionRequest? {
+        guard case .waiting(let current, let notBefore) = self, current == token, now >= notBefore else { return nil }
         self = .idle
         return SessionRequest(.control)
     }
@@ -371,13 +382,17 @@ enum Reconnect: Equatable {
 // load a prior file into the UI or persist the viewer's receipt or error.
 struct TrialResult {
     let text: String
+    private let endedUnixMS: Int64
 
-    init?(_ end: SessionEnd, build: LauncherBuild) {
+    init?(_ end: SessionEnd, build: LauncherBuild, endedAt: Date = .now) {
         guard build.recordsResults else { return nil }
         var status = end.notice(for: build)
         if build == .trial, case .failed = end { status = "Trial failed · " + status }
         text = status + "\n" + (end.summary ?? "No validated frame timings available.")
+        endedUnixMS = Int64(endedAt.timeIntervalSince1970 * 1000)
     }
+
+    var fileText: String { text + "\nended_unix_ms=\(endedUnixMS)\n" }
 
     static func location(in support: URL? = nil) throws -> URL {
         let root = try support ?? FileManager.default.url(for: .applicationSupportDirectory,
@@ -395,9 +410,9 @@ struct TrialResult {
         // back an existing file or copy arbitrary content from disk.
         if let previous {
             let prior = url.deletingLastPathComponent().appendingPathComponent("Previous Trial.txt")
-            try previous.text.write(to: prior, atomically: true, encoding: .utf8)
+            try previous.fileText.write(to: prior, atomically: true, encoding: .utf8)
         }
-        try text.write(to: url, atomically: true, encoding: .utf8)
+        try fileText.write(to: url, atomically: true, encoding: .utf8)
         return url
     }
 }
@@ -473,6 +488,7 @@ private struct ViewerTiming: Decodable {
     let final_quic_rtt_us: Supplemental<UInt64>?
     let inter_enqueue: Supplemental<Intervals>?
     let inter_enqueue_over_250ms: Supplemental<UInt64>?
+    let since_last_enqueue_us: Supplemental<UInt64>?
     let drawable_misses: Supplemental<UInt64>?
     let by_display_mode: Supplemental<Modes>?
 
@@ -565,10 +581,21 @@ struct Transcript {
         let hover_resume_grants: Supplemental<UInt32>?
         let admitted_session_elapsed_ms: Supplemental<UInt64>?
         let window_enqueued: Supplemental<UInt64>?
+        let transport_timeout: Supplemental<Bool>?
+        let decoder_joined: Supplemental<Bool>?
+        let window_disposed: Supplemental<Bool>?
+        let shutdown_quiescent: Supplemental<Bool>?
+        let local_endpoint_idle: Supplemental<Bool>?
+
+        var desktopTeardown: Bool {
+            (window_enqueued?.value ?? 0) > 0 && decoder_joined?.value == true
+                && window_disposed?.value == true && shutdown_quiescent?.value == true
+                && local_endpoint_idle?.value == true
+        }
         let decoded_idrs: Supplemental<UInt64>?
         let renderer_backpressure: Supplemental<UInt64>?
 
-        func summary(for request: SessionRequest, testBuild: Bool) -> String? {
+        func summary(for request: SessionRequest, testBuild: Bool, foreground: Bool) -> String? {
             let sharing: String? = request.clipboard == nil ? nil
                 : clipboard?.value?.summary ?? "Clipboard · No validated statistics"
             guard testBuild else { return sharing }
@@ -625,7 +652,19 @@ struct Transcript {
             }
             if let n = renderer_backpressure?.value { focus.append("Busy polls \(n)") }
             if let n = viewer_timing?.value?.drawable_misses?.value { focus.append("Drawable misses \(n)") }
+            var teardown = ""
+            var tail = ""
+            if foreground && request.access == .control {
+                func evidence(_ value: Supplemental<Bool>?) -> String {
+                    value?.value.map { $0 ? "yes" : "no" } ?? "unreported"
+                }
+                teardown = "Viewer shutdown · Decoder joined \(evidence(decoder_joined)) · Window disposed \(evidence(window_disposed)) · Decoder quiescent \(evidence(shutdown_quiescent)) · Endpoint idle \(evidence(local_endpoint_idle))"
+                if (window_enqueued?.value ?? 0) > 0, let us = viewer_timing?.value?.since_last_enqueue_us?.value {
+                    tail = "Enqueue tail \(ms(us)) ms"
+                }
+            }
             let lines = [sharing ?? "", session.joined(separator: " · "), video.joined(separator: " · "),
+                         teardown, tail,
                          ok == false ? video_recovery?.value?.progress(from: 1) ?? "" : "",
                          ok == false ? second_video_recovery?.value?.progress(from: 2) ?? "" : "",
                          hover.joined(separator: " · "), pauses.joined(separator: " · "),
@@ -673,12 +712,13 @@ struct Transcript {
 
     mutating func readFailed() { invalid = true }
 
-    func end(status: Int32, signal: Bool, forced: Bool, testBuild: Bool) -> SessionEnd {
+    func end(status: Int32, signal: Bool, forced: Bool, build: LauncherBuild) -> SessionEnd {
         if forced { return .failed("The viewer did not respond to Disconnect. Check Windows before reconnecting.") }
         if signal { return .failed("The viewer stopped unexpectedly (signal \(status)).") }
         let consistent = !invalid && line.isEmpty && receipt?.ok == (status == 0)
+        let foreground = build.supportsReconnect && request.access == .control
         let summary = consistent && admitted && receipt?.mode == request.access.rawValue
-            ? receipt?.summary(for: request, testBuild: testBuild) : nil
+            ? receipt?.summary(for: request, testBuild: build.recordsResults, foreground: foreground) : nil
         if status == 124 {
             return .failed("The viewer timed out. Session cleanup could not be confirmed.", partial: summary)
         }
@@ -687,6 +727,10 @@ struct Transcript {
         }
         guard let error = receipt.error else { return .completed(summary) }
         if status == 1, admitted, receipt.mode == request.access.rawValue {
+            if foreground && receipt.transport_timeout?.value == true
+                && receipt.desktopTeardown && receipt.desktop_pauses?.value == 0 {
+                return .interrupted(summary)
+            }
             if error == "desktop disconnect requested" {
                 // Admission can precede the first published picture. Windows
                 // cannot verify a desktop disconnect or rearm in that case.
@@ -694,11 +738,14 @@ struct Transcript {
                     return .failed("Disconnected before a picture was confirmed. Check Windows before reconnecting.",
                                    partial: summary)
                 }
+                if foreground && (!receipt.desktopTeardown || receipt.desktop_pauses?.value != 0) {
+                    return .failed("Viewer teardown was not confirmed. Check Windows before reconnecting.", partial: summary)
+                }
                 return .disconnected(summary)
             }
             if error == "view window closed or no longer visible; trial incomplete" { return .closed(summary) }
         }
-        let stage = testBuild && admitted ? receipt.failure_stage?.value : nil
+        let stage = build.recordsResults && admitted ? receipt.failure_stage?.value : nil
         return .failed(failureReason(error, stage: stage), partial: summary)
     }
 
@@ -839,7 +886,7 @@ final class Viewer {
             DispatchQueue.main.async {
                 notify(.ended(result.end(status: process.terminationStatus,
                                          signal: process.terminationReason == .uncaughtSignal,
-                                         forced: self.forced, testBuild: build.recordsResults)))
+                                         forced: self.forced, build: build)))
             }
         }
     }

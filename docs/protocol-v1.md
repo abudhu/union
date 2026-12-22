@@ -285,10 +285,14 @@ Datagrams share the path's congestion budget but cannot hold or expand
 stream credit. Quinn can put an already-queued audio datagram ahead of
 stream bytes; the one-packet bound prevents an audio backlog from taking
 priority over video. Audio never retries a lost block. The viewer schedules
-about 45 ms of playout delay by comparing the session clocks, steers the
-output cursor gradually for drift, and discards stale, duplicate, and
-wrong-scope blocks. Metadata-only silence during idle keeps clock tracking
-active without sending sample data. Missing data plays as silence. No exact A/V sync or
+about 45 ms of playout delay, steers the output cursor gradually for drift,
+and discards stale, duplicate, and wrong-scope blocks. It starts its clock
+before sending Open, a conservative bound on when the host can start its
+clock. Admission delay in this bound counts toward packet age. If that
+uncertainty exhausts the playout budget, audio can stay silent: one-way
+PCM timestamps cannot distinguish clock offset from time spent in transit.
+Metadata-only silence during idle keeps clock tracking active without
+sending sample data. Missing data plays as silence. No exact A/V sync or
 physical latency guarantee. Desktop loss or disconnect retires audio;
 new video alone cannot authorize it again.
 
@@ -433,6 +437,9 @@ totals (1,024 entries, 1 GiB, depth 32), before offering local approval. No
 absolute path crosses the wire. Only the authorized transfer can open staging.
 A chunk contains an offer ID, file ID and at most 8 KiB; completion requires
 exact byte count and SHA-256 per file, durable close, and a verified tree.
+An approved copy expires after 30 seconds without progress or four hours in
+all. Only newly received file bytes, verified file completions, and ordered
+receipts for new outbound copy records extend the stall deadline.
 Cancel, a stalled turn or a retired session/generation discards incomplete
 staging. There is no retry or resume across sessions. Clipboard publication of
 verified local copies remains a separate local action.

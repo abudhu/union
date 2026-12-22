@@ -16,7 +16,7 @@ internal sealed partial class DesktopWindow : Window
     private readonly Tray tray;
     private readonly Grid root;
     private readonly Button import, forget, action;
-    private readonly ComboBox codec, bitrate, frames;
+    private readonly ComboBox codec, bitrate, frames, availability;
     private readonly CheckBox clipboardToMac, clipboardToWindows, filesToMac, filesToWindows, imagesToMac, imagesToWindows;
     private readonly ToggleSwitch playbackAudio;
     private readonly Expander details, video;
@@ -46,6 +46,7 @@ internal sealed partial class DesktopWindow : Window
         imagesToMac = Find<CheckBox>("ImagesToMac");
         imagesToWindows = Find<CheckBox>("ImagesToWindows");
         playbackAudio = Find<ToggleSwitch>("PlaybackAudio");
+        availability = Find<ComboBox>("Availability");
         video = Find<Expander>("Video");
         // Expanding fires before the new controls contribute to the scroll extent.
         foreach (var section in new[] { details, video })
@@ -84,7 +85,7 @@ internal sealed partial class DesktopWindow : Window
                 await Send(new { op = "review", codec = codec.SelectedIndex == 0 ? "h264" : "hevc",
                     mbps = Rates[bitrate.SelectedIndex], fps = frames.SelectedIndex == 0 ? 30 : 60,
                     clipboard = Direction(clipboardToMac, clipboardToWindows), files = Direction(filesToMac, filesToWindows),
-                    images = Direction(imagesToMac, imagesToWindows), playback_audio = playbackAudio.IsOn });
+                    images = Direction(imagesToMac, imagesToWindows), playback_audio = playbackAudio.IsOn, while_open = availability.SelectedIndex == 1 });
             else await Send(new { op = "stop" }, stop: true);
         };
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
@@ -183,7 +184,7 @@ internal sealed partial class DesktopWindow : Window
         forget.IsEnabled = editable && peer.HasFiles;
         bool canShare = editable && peer.Verified;
         clipboardToMac.IsEnabled = clipboardToWindows.IsEnabled = filesToMac.IsEnabled = filesToWindows.IsEnabled =
-            imagesToMac.IsEnabled = imagesToWindows.IsEnabled = playbackAudio.IsEnabled = video.IsEnabled = canShare;
+            imagesToMac.IsEnabled = imagesToWindows.IsEnabled = playbackAudio.IsEnabled = video.IsEnabled = availability.IsEnabled = canShare;
         action.IsEnabled = !waiting && (status.CanStop || editable && peer.Verified);
     }
 
@@ -199,14 +200,16 @@ internal sealed partial class DesktopWindow : Window
         Title = status.WindowTitle;
         tray.Update(Title);
         Find<FontIcon>("StatusIcon").Glyph = status.Glyph;
-        Label("Scope", status.CanStop ? $"{status.Scope}. Sessions left: {current!.Remaining}." : status.Scope);
+        var scope = current?.Remaining is int count ? $"{status.Scope}. Sessions left: {count}."
+            : $"{status.Scope}. Available while Union is open.";
+        Label("Scope", status.CanStop ? scope : status.Scope);
         action.Content = status.Action;
         EnableActions(status);
     }
 
     private void Lost(string message)
     {
-        bool mayBeSharing = current?.State is "starting" or "ready" or "connected" or "saving" or "stopping"
+        bool mayBeSharing = current?.State is "starting" or "ready" or "connected" or "saving" or "retry" or "stopping"
             || (waiting && current?.State == "review");
         current = null;
         stopRequested = false;
@@ -259,6 +262,7 @@ internal sealed partial class DesktopWindow : Window
         ShowDirection(snapshot.Files, filesToMac, filesToWindows);
         ShowDirection(snapshot.Images, imagesToMac, imagesToWindows);
         playbackAudio.IsOn = snapshot.PlaybackAudio;
+        if (snapshot.State == "idle") availability.SelectedIndex = 0;
         codec.SelectedIndex = snapshot.Codec == "hevc" ? 1 : 0;
         bitrate.SelectedIndex = Array.IndexOf(Rates, snapshot.Mbps);
         frames.SelectedIndex = snapshot.Fps == 30 ? 0 : 1;

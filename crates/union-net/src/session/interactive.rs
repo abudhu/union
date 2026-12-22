@@ -235,15 +235,14 @@ impl HostConnection<'_> {
             let result = host
                 .drive_with_guard(true, finished, Some(HostInputGuard::new(owner)))
                 .await;
-            // The guard has been dropped, including synchronous error-path cleanup.
-            let result = if listener.state().interactive_failed {
+            // The guard has dropped, including synchronous error-path cleanup.
+            // The native producer or a control FIN can precede the exact
+            // QUIC close. Wait only after the guard has revoked effects.
+            let settled = !listener.state().interactive_failed;
+            let result = if desktop {
+                desktop_terminal(result, settled, host.owner.link.0.closed()).await
+            } else if !settled {
                 Err(SessionFailure::InputReleaseFailed)
-            } else if desktop
-                && result
-                    .as_ref()
-                    .is_err_and(SessionFailure::is_peer_normal_close)
-            {
-                Ok(())
             } else if result.as_ref().is_err_and(is_normal_end) {
                 Err(SessionFailure::ViewIncomplete)
             } else {
@@ -252,6 +251,39 @@ impl HostConnection<'_> {
             host.retire(result.as_ref().err());
             result
         }
+    }
+}
+
+async fn desktop_terminal(
+    result: Result<(), SessionFailure>,
+    settled: bool,
+    close: impl Future<Output = ConnectionError>,
+) -> Result<(), SessionFailure> {
+    if !settled {
+        return Err(SessionFailure::InputReleaseFailed);
+    }
+    let wait = match result {
+        Err(SessionFailure::EndOfControl) => Some(IO_LIMIT),
+        // The native media lane may stop before QUIC exhausts its idle period.
+        Err(SessionFailure::ViewIncomplete) => Some(VIEW_HANDSHAKE_LIMIT + IO_LIMIT),
+        _ => None,
+    };
+    let result = if let Some(wait) = wait {
+        deadline_first(Instant::now() + wait, close)
+            .await
+            .map_or(result, |error| Err(error.into()))
+    } else {
+        result
+    };
+    if result
+        .as_ref()
+        .is_err_and(SessionFailure::is_peer_normal_close)
+    {
+        Ok(())
+    } else if result.as_ref().is_err_and(is_normal_end) {
+        Err(SessionFailure::ViewIncomplete)
+    } else {
+        result
     }
 }
 

@@ -16,11 +16,13 @@ Expect(waiting.Title == "Waiting for Mac" && waiting.CanStop && !waiting.CanEdit
 Expect(connected.Title == "Sharing with Mac" && connected.Glyph != waiting.Glyph && connected.CanStop && !connected.CanEdit,
     "Connected and listening were not distinguishable");
 Expect(saving.CanStop && !saving.CanEdit, "Report saving must still allow stop");
+var retry = SharingStatus.From(saved with { State = "retry", Remaining = null });
+Expect(retry.CanStop && !retry.CanEdit && retry.Title != waiting.Title, "Retry hid Stop or appeared connected");
 Expect(SharingStatus.From(saved with { State = "starting" }).CanStop, "Stop unavailable during startup");
 var stopping = SharingStatus.From(saved with { State = "stopping" });
 Expect(!stopping.CanStop && !stopping.CanEdit && stopping.Title == "Stopping sharing…", "Unsafe action during stop");
 var stopPending = true;
-foreach (var phase in new[] { "ready", "connected", "stopping", "saving" })
+foreach (var phase in new[] { "ready", "connected", "stopping", "saving", "retry" })
 {
     stopPending = SharingStatus.StopPending(saved with { State = phase }, stopPending);
     Expect(stopPending, $"Stop was cleared before controller shutdown: {phase}");

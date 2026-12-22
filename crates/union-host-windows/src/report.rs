@@ -345,6 +345,17 @@ pub enum DesktopCancellation {
     TransportClosed,
 }
 
+// Transport timeout and resume are not successful trials or orderly closes.
+// A typed reason is required before the controller can consider rearming.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DesktopBoundary {
+    IdleTimeout,
+    TransportTimeout,
+    SystemResumed,
+    AddressUnavailable,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PictureStats {
     count: u64,
@@ -376,6 +387,10 @@ pub struct LiveView {
     pub until_disconnect: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop_cancellation: Option<DesktopCancellation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) desktop_boundary: Option<DesktopBoundary>,
+    #[serde(default)]
+    pub(crate) awaiting_transport_timeout: bool,
     #[serde(default)]
     pub local_cursor: bool,
     #[serde(default)]
@@ -590,6 +605,8 @@ impl LiveView {
             verified_bitrate_bps: None,
             until_disconnect: false,
             desktop_cancellation: None,
+            desktop_boundary: None,
+            awaiting_transport_timeout: false,
             local_cursor: false,
             gpu_input_requested: false,
             requested_fps: union_core::session::ViewRate::Hz30,
@@ -1158,26 +1175,40 @@ impl Report {
     }
 
     fn desktop_teardown_ready(&self) -> bool {
+        self.desktop_cleanup_ready()
+            && self.live_view.as_ref().is_some_and(|view| {
+                view.viewer_closed_orderly && view.session.ok() && view.desktop_boundary.is_none()
+            })
+    }
+
+    fn desktop_cleanup_ready(&self) -> bool {
         self.capture.ok()
             && self.encoding.ok()
             && self.capture_frames_received == self.capture_frames_released
             && self.live_view.as_ref().is_some_and(|view| {
                 view.until_disconnect
-                    && view.desktop_cancellation.is_some()
-                    && view.viewer_closed_orderly
+                    && (view.desktop_cancellation.is_some()
+                        || view.awaiting_transport_timeout
+                            && view.desktop_boundary == Some(DesktopBoundary::TransportTimeout))
                     && view.video_lane_opened
                     && view.first_frame_published
                     && view.frames_published > 0
                     && !view.capture_deadline_reached
                     && !view.video_fin_acknowledged
-                    && view.session.ok()
                     && view
                         .input
                         .as_ref()
                         .is_some_and(|input| input.unresolved == 0)
                     && view.publish_failure.is_none_or(|failure| {
-                        view.desktop_cancellation == Some(DesktopCancellation::TransportClosed)
-                            && failure.stage == PublishFailureStage::WorkError
+                        (view.desktop_cancellation == Some(DesktopCancellation::TransportClosed)
+                            && failure.stage == PublishFailureStage::WorkError)
+                            || (view.awaiting_transport_timeout
+                                && view.desktop_boundary == Some(DesktopBoundary::TransportTimeout)
+                                && matches!(
+                                    failure.stage,
+                                    PublishFailureStage::TimerAfterPending
+                                        | PublishFailureStage::WriterFrameAgeAfterPending
+                                ))
                     })
             })
     }
@@ -1200,6 +1231,44 @@ impl Report {
             "desktop peer disconnected; no timed video receipt; {detail}"
         ));
         Ok(())
+    }
+
+    pub(crate) fn verified_desktop_boundary(&self) -> Option<DesktopBoundary> {
+        let view = self.live_view.as_ref()?;
+        if !view.until_disconnect
+            || !self.architecture.ok()
+            || !self.cleanup_errors.is_empty()
+            || view.viewer_closed_orderly
+        {
+            return None;
+        }
+        let boundary = view.desktop_boundary?;
+        let input = view
+            .input
+            .as_ref()
+            .filter(|input| input.unresolved == 0 && input.desktop_pauses == 0);
+        if view.video_lane_opened || input.as_ref().is_some_and(|input| input.inserted != 0) {
+            return (matches!(
+                boundary,
+                DesktopBoundary::TransportTimeout | DesktopBoundary::SystemResumed
+            ) && input.is_some()
+                && self.clean_runtime()
+                && self.desktop_cleanup_ready())
+            .then_some(boundary);
+        }
+        // Idle/failed bind never activated native media. In particular do not
+        // confuse an admitted connection that failed before handoff with idle.
+        (self.runtime.status == Status::NotRun
+            && self.shutdown.status == Status::NotRun
+            && self.capture_frames_received == 0
+            && match boundary {
+                DesktopBoundary::AddressUnavailable => view.input.is_none(),
+                DesktopBoundary::IdleTimeout | DesktopBoundary::SystemResumed => {
+                    input.is_some_and(|input| input.inserted == 0)
+                }
+                DesktopBoundary::TransportTimeout => false,
+            })
+        .then_some(boundary)
     }
 
     pub fn exit_code(&self) -> u8 {
@@ -1358,6 +1427,63 @@ mod tests {
         r.stop_reason = Some("desktop_disconnected".into());
         r.live_view.as_mut().unwrap().transfer = Stage::succeeded("peer closed");
         assert_eq!(r.exit_code(), 1);
+    }
+
+    #[test]
+    fn pending_video_write_requires_exact_transport_timeout_to_retry() {
+        let mut r = desktop_after_first_publication();
+        let RecoveryTrigger::Publish(mut diagnostic) = test_recovery(1, 0).trigger else {
+            unreachable!()
+        };
+        diagnostic.stage = PublishFailureStage::TimerAfterPending;
+        let view = r.live_view.as_mut().unwrap();
+        view.publish_failure = Some(diagnostic);
+        view.viewer_closed_orderly = false;
+        view.desktop_boundary = Some(DesktopBoundary::TransportTimeout);
+        assert_eq!(r.verified_desktop_boundary(), None);
+        r.live_view.as_mut().unwrap().awaiting_transport_timeout = true;
+        assert_eq!(
+            r.verified_desktop_boundary(),
+            Some(DesktopBoundary::TransportTimeout)
+        );
+        let view = r.live_view.as_mut().unwrap();
+        view.desktop_boundary = None;
+        view.viewer_closed_orderly = true;
+        assert!(!r.desktop_teardown_ready());
+    }
+
+    #[test]
+    fn transport_retry_never_certifies_a_clean_close_or_overrides_cleanup_and_desktop_loss() {
+        for boundary in [
+            DesktopBoundary::TransportTimeout,
+            DesktopBoundary::SystemResumed,
+        ] {
+            let mut r = desktop_after_first_publication();
+            let view = r.live_view.as_mut().unwrap();
+            view.viewer_closed_orderly = false;
+            view.session = Stage::failed("interrupted");
+            view.desktop_boundary = Some(boundary);
+            view.desktop_cancellation = Some(DesktopCancellation::AuthorityRevoked);
+            assert_eq!(r.verified_desktop_boundary(), Some(boundary));
+            r.stop_reason = Some("desktop_disconnected".into());
+            assert_eq!(r.exit_code(), 1);
+            let view = r.live_view.as_mut().unwrap();
+            view.input.as_mut().unwrap().unresolved = 1;
+            assert_eq!(r.verified_desktop_boundary(), None);
+            let view = r.live_view.as_mut().unwrap();
+            view.input.as_mut().unwrap().unresolved = 0;
+            view.input.as_mut().unwrap().desktop_pauses = 1;
+            assert_eq!(r.verified_desktop_boundary(), None);
+            r.live_view
+                .as_mut()
+                .unwrap()
+                .input
+                .as_mut()
+                .unwrap()
+                .desktop_pauses = 0;
+            r.cleanup_errors.push("MFT shutdown failed".into());
+            assert_eq!(r.verified_desktop_boundary(), None);
+        }
     }
 
     #[test]

@@ -359,25 +359,26 @@ Windows or policy blocks it, stop. Do not change protections to continue.
    through reconnects. **Stop sharing** to change them. Both codecs
    require GPU conversion and hardware encoding and decoding. Leave
    **Plain text**, **Images**, **File clipboard** and **Windows playback** off unless
-   opting into each separately. Choose the exact clipboard directions. Images,
-   files and audio apply only to the first connection of this Windows approval. Choose
+   opting into each separately. Choose the exact clipboard directions, then
    **Review sharing**. Review the desktop, clipboard and report destinations.
-   The approved video settings are remembered; clipboard permission is
-   locked only for this group. The Mac opts in per connection. Declining
-   or ending the group resets it. Confirm only while supervising both devices.
+   Approved video settings are remembered. Clipboard and playback permissions
+   apply only to the first admitted session, and only if the Mac also opts in.
+   Choose **Bounded sessions** (up to eight sessions, two minutes to connect
+   each time) or **While Union is open** (no session-count or idle cutoff).
+   This choice is not saved. Confirm only while supervising both devices.
    Wait for **Waiting for Mac**
    before connecting in Union.app. A paired Mac can control the entire desktop.
 4. **Stop sharing** or close the Windows window to end the group. Minimizing is not
    stopping. The title bar and notification-area tooltip distinguish waiting,
-   sharing, saving and stopping. Click the Union notification icon, or focus it
-   with **Windows–B** and press Enter, to restore the window. In Union, press Alt
-   to show access keys: **S** reviews or stops sharing, **P** chooses a profile,
-   **D** opens connection details and **F** reviews forgetting the saved Mac.
-   Forget is available only when sharing is off and there are saved files. Each
-   clean Mac disconnect permits another connection within two minutes, up to
-   eight sessions per Windows approval. Each needs fresh approval on the Mac.
-   A failed session or report save stops the group. Check any unconfirmed exit
-   on Windows before retrying. If Windows shows UAC, respond on the Surface.
+   sharing, retrying, saving and stopping. Click the Union notification icon,
+   or focus it with **Windows–B** and press Enter, to restore the window. Press
+   Alt to show access keys: **S** reviews or stops sharing, **P** chooses a
+   profile, **D** opens connection details and **F** reviews forgetting the Mac.
+   Each connection needs fresh approval on the Mac. To enable any clipboard
+   format or audio again, stop and review on Windows. An unresolved input
+   release, desktop change, failed authentication or failed report save
+   prevents automatic recovery. Check any unconfirmed exit on Windows before
+   retrying. If Windows shows UAC, respond on the Surface.
 5. `%LOCALAPPDATA%\Union` holds the profile, `Last Trial.txt` (last admitted
    session), `Previous Trial.txt` and `Last Listener.txt` (no admission). Choosing a profile also
    enables `Windows Trial.txt` and `Windows Listener.txt` in the selected
@@ -386,20 +387,28 @@ Windows or policy blocks it, stop. Do not change protections to continue.
    the last admitted report. Uninstall through **Settings → Apps → Installed
    apps**. Per-user files and existing pairing credentials are not removed.
 
+See the [daily endurance gate](docs/validation/daily-endurance.md) for the
+virtual workday checks and how to compare paired stall and shutdown reports
+from a later supervised session.
+
 To package on a build machine, use the [ARM64 cross-build environment](docs/validation/windows-cross-build.md#rebuild-from-reviewed-source)
-with `--bins`. Put `union-desktop.exe` and `union-host.exe` in a fresh
-`PAYLOAD_DIR`. On macOS with Xcode, a .NET 10 or newer SDK and NuGet access,
-run from the repo root:
+with `--bins`. When cross-building from macOS, add
+`--config 'profile.release.build-override.strip="none"'` to keep the host
+procedural macros loadable. Put `union-desktop.exe` and `union-host.exe` in a
+fresh `PAYLOAD_DIR`. On macOS with Xcode, a .NET 10 or newer SDK and NuGet
+access, run from the repo root:
 
 ```sh
 xcrun --sdk macosx swift apps/icon.swift target/branding
 dotnet publish apps/windows/Union.csproj --artifacts-path target/windows-dotnet -c Release -o PAYLOAD_DIR/UI
 cargo test --locked --manifest-path tools/union-msi/Cargo.toml --test package
-cargo run --locked --manifest-path tools/union-msi/Cargo.toml -- PAYLOAD_DIR Union-Setup-arm64.msi
+cargo run --locked --release --manifest-path tools/union-msi/Cargo.toml -- PAYLOAD_DIR Union-Setup-arm64.msi
 ```
 
-Use a new output file. Increment the three-part package version for each
-released upgrade. Keep the profile separate from the MSI.
+Use a new output file. This command builds an unsigned development MSI, not
+an approved release. Keep the profile separate from the MSI. See
+[Package and verify Union releases](docs/packaging.md) for signing, ARM64
+MSI upgrade checks and the manual update workflow.
 
 On the Mac, **Change…** opens the pairing editor. A desktop build keeps its
 packaged Windows fingerprint pinned. Changes are remembered only after
@@ -419,26 +428,33 @@ to quit the launcher and disconnect its viewer.
 ### Supervised desktop sessions
 
 The installed Windows app starts a foreground host without a five-minute
-cutoff. The initial connection and each fresh connection have up to two minutes
-for admission. Stay present and keep the Windows app open. The Mac starts
+cutoff. **While Union is open** keeps the approved, paired listener available
+while you stay present. This is not unattended access. The Mac starts
 each connection with both clipboard directions off.
 
-- **Reconnect…** in the Mac launcher or Session menu disconnects first,
-  then asks for fresh approval with clipboard off. **Cancel Reconnect**
-  cancels the follow-up, not the disconnect. To choose sharing again, use
-  **Disconnect**, select the directions, then connect manually.
+- Union for macOS defaults to **View only**. After you select **Interactive**,
+  approve it, and Windows admits the session, **Reconnect…** (in the launcher
+  or Session menu) disconnects first, then asks for fresh approval with
+  clipboard off. No packaged pairing is required. **Cancel Reconnect**
+  cancels the follow-up, not the disconnect. To choose clipboard sharing
+  again, start a new approval on Windows and select directions on the Mac.
 - With the Mac title bar on, use the yellow button or Command–M to minimize.
   The session stays connected and clipboard settings stay in effect. Keyboard
   and mouse control are released. Restore from the Dock and move back into
   the picture or click to request control again.
 - **Disconnect**, closing the viewer, or quitting it normally (Command–Q or
   Dock → Quit) never starts another viewer. Reopen Union to reconnect.
-  Force Quit or a network failure can still end sharing. On Windows the
-  launcher starts a fresh listener only after a verified clean disconnect
-  and successful report saves, for up to eight sessions per approval. Wait
-  for **Waiting for Mac** before confirming. A failed session, failed
-  preflight or expired admission ends the group. Choose **Stop sharing** on
-  Windows to stop waiting. There is no service, automatic sign-in or autostart.
+  Mac sleep requests disconnect and cancels pending reconnects. After a
+  verified transport timeout, the launcher can offer a fresh confirmation;
+  it never dials on its own. Wait for **Waiting for Mac** before confirming.
+  In **While Union is open** mode, Windows can reopen the listener after a
+  verified transport timeout or resume, with at most five retries (1, 2, 4,
+  8 and 8 seconds) without a clean disconnect. The Windows app must remain
+  open and the original ordinary desktop and built-in display must be
+  available. A forced host exit is not verified teardown. There is no
+  service, automatic sign-in or autostart. Long idle, Wi-Fi interruption,
+  abrupt exit, and sleep/resume with the Surface lid shut still need a
+  supervised check on the matched builds.
 - Test past both the five- and twelve-minute marks, with movement and idle
   stretches. Reconnect once and verify the old session cannot send input,
   the selected display mode and window return, and clipboard is off.
@@ -580,7 +596,9 @@ an offline child process; it does not open the remote viewer.
 Windows launcher state and tray callback decoding without starting WinUI
 or the host. Set `DOTNET_ROLL_FORWARD=Major` if only a newer runtime is installed.
 `apps/macos/package.sh build PATH/union-client-macos EXPECTED_SHA256 OUTPUT_DIRECTORY`
-packages a verified Apple Silicon release in a new `Union.app`.
+packages a validated Apple Silicon client into an **ad-hoc development app**.
+For Developer ID signing, notarization requirements and manual updates, see
+[Package and verify Union releases](docs/packaging.md).
 For a **local test build only**, append `--interactive-test PEER_JSON`.
 The JSON file contains string fields `host`, `port`, `local`, `certificate`
 (absolute path to the Windows public certificate), `pin` (independently

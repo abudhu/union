@@ -260,8 +260,12 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
     private var reconnect = Reconnect.idle
     private var viewer: Viewer?
     private var quitting = false
+    private var sleeping = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let workspace = NSWorkspace.shared.notificationCenter
+        workspace.addObserver(self, selector: #selector(willSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
+        workspace.addObserver(self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         let saved = preset.preferenceKey.flatMap { key in
             Bundle.main.bundleIdentifier.flatMap { UserDefaults.standard.persistentDomain(forName: $0)?[key] }
         }
@@ -338,7 +342,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         session.autoenablesItems = false
         for item in [menuAction, menuReconnect, menuPairing, menuReport, menuFinder] { item.target = self }
         session.addItem(menuAction)
-        if build == .desktop { session.addItem(menuReconnect) }
+        if build.supportsReconnect { session.addItem(menuReconnect) }
         session.addItem(.separator())
         session.addItem(menuPairing)
         session.addItem(menuReport)
@@ -569,7 +573,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         }
     }
 
-    private var editing: Bool { viewer == nil && !reconnect.pending && !quitting }
+    private var editing: Bool { viewer == nil && !reconnect.pending && !quitting && !sleeping }
     private var position: Placement { placement.selectedSegment == 0 ? .left : .right }
 
     private func removePreference() {
@@ -676,7 +680,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         else if selection.peer == nil { action.title = "Set Up Pairing…" }
         else { action.title = selection.isReconnect ? "Reconnect…" : "Connect…" }
         action.keyEquivalent = editing ? "\r" : ""
-        action.isEnabled = !quitting && !invalidPreset && (!stopping || reconnect.pending)
+        action.isEnabled = !quitting && !sleeping && !invalidPreset && (!stopping || reconnect.pending)
         action.hasDestructiveAction = viewer != nil && !stopping
         reconnectButton.isHidden = reconnect != .available
         menuReconnect.isHidden = reconnectButton.isHidden
@@ -709,7 +713,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
     }
 
     @objc private func sessionAction() {
-        guard window.attachedSheet == nil, !quitting else { return }
+        guard window.attachedSheet == nil, !quitting, !sleeping else { return }
         if viewer != nil || reconnect.pending { disconnect(); return }
         guard var peer = selection.peer else { editPairing(); return }
         peer.placement = position
@@ -750,7 +754,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
     }
 
     private func connect(_ peer: Peer, _ request: SessionRequest) {
-        guard viewer == nil, !quitting else { return }
+        guard viewer == nil, !quitting, !sleeping else { return }
         do {
             muteAudio.state = .off
             playbackVolume.integerValue = 100
@@ -759,6 +763,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
                 guard let self else { return }
                 switch event {
                 case .admitted:
+                    guard !sleeping, !quitting, viewer?.stopping == false else { return }
                     showAdmission(peer, request)
                 case .reportError:
                     reconnect = .idle
@@ -766,14 +771,14 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
                     updateAction()
                 case .ended(let outcome):
                     viewer = nil
-                    playbackAudio.state = .off
-                    let next = reconnect.ended(outcome)
+                    resetSharing()
+                    let next = reconnect.ended(outcome, now: ProcessInfo.processInfo.systemUptime)
                     showResult(outcome)
                     if case .failed = outcome, !quitting, !NSApp.isActive {
                         NSApp.requestUserAttention(.informationalRequest)
                     }
                     if quitting { NSApp.reply(toApplicationShouldTerminate: true) }
-                    else if let next { offerReconnect(peer, token: next) }
+                    else if let next { offerReconnect(peer, token: next.token, delay: next.delay) }
                 }
             }
             showConnecting()
@@ -794,7 +799,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         if let value = selection.admitted(peer), let key = preset.preferenceKey {
             UserDefaults.standard.set(value, forKey: key)
         }
-        reconnect.admitted(request.access, build: build)
+        if selection.reconnectPeer == peer { reconnect.admitted(request.access, build: build) }
         window.orderOut(nil)
         status(request.access == .control ? "Connected · Interactive" : "Connected · View only",
                request.admitted(for: build), active: true)
@@ -802,7 +807,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
     }
 
     @objc private func reconnectSession() {
-        guard !quitting, window.attachedSheet == nil, reconnect == .available else { return }
+        guard !quitting, !sleeping, window.attachedSheet == nil, reconnect == .available else { return }
         disconnect(reconnecting: true)
     }
 
@@ -819,15 +824,28 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         updateAction()
     }
 
-    private func offerReconnect(_ peer: Peer, token: UUID) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
-            guard let self, !self.quitting, self.viewer == nil,
-                  let request = self.reconnect.confirmation(token) else { return }
+    private func offerReconnect(_ peer: Peer, token: UUID, delay: TimeInterval) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, !self.quitting, !self.sleeping, self.viewer == nil,
+                  let request = self.reconnect.confirmation(token, now: ProcessInfo.processInfo.systemUptime) else { return }
             access.selectedSegment = 1
-            changeAccess()
-            status("Disconnected", notice.stringValue)
+            resetSharing()
+            guard selection.reconnectPeer == peer else { updateAction(); return }
+            updateAction()
             confirm(peer, request)
         }
+    }
+
+    @objc private func willSleep(_ notification: Notification) {
+        sleeping = true
+        if let sheet = window.attachedSheet { window.endSheet(sheet, returnCode: .cancel) }
+        resetSharing()
+        disconnect()
+    }
+
+    @objc private func didWake(_ notification: Notification) {
+        sleeping = false
+        updateAction()
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool { sender.attachedSheet == nil }

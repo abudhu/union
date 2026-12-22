@@ -18,6 +18,7 @@ internal readonly record struct SharingStatus(string Title, string Glyph, string
         "ready" => Active("Waiting for Mac", "\uE823", "Sharing is approved; no Mac connected"),
         "connected" => Active("Sharing with Mac", "\uE8FB", "The Mac can control this desktop"),
         "saving" => Active("Saving report…", "\uE74E", "Stop sharing to prevent another connection"),
+        "retry" => Active("Preparing to reconnect…", "\uE823", "No Mac connected; waiting to listen again"),
         "import" => new("Confirm Mac · Sharing is off", "\uE946", "Verify the fingerprint before saving", "Review sharing"),
         "review" => new("Review sharing · Sharing is off", "\uE946", "Nothing is shared until approved", "Review sharing"),
         "idle" => new("Sharing is off", "\uE711", "This display, keyboard and mouse", "Review sharing", CanEdit: true),

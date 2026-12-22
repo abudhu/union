@@ -370,6 +370,16 @@ fn read_worker_report<'a>(
         }
         return Ok((report, Some(payload)));
     }
+    if let Some(boundary) = report
+        .live_view
+        .as_ref()
+        .and_then(|live| live.desktop_boundary)
+        && (code != Some(1)
+            || report.stop_reason.as_deref() != Some("desktop_retryable_boundary")
+            || report.verified_desktop_boundary() != Some(boundary))
+    {
+        return Err("worker retry boundary disagrees with verified teardown".into());
+    }
     if !payload.is_empty() || code != Some(i32::from(report.exit_code())) {
         return Err("worker payload/exit status mismatch".into());
     }
@@ -400,7 +410,7 @@ fn drain(
                         while let Some((&tag, rest)) = chunk.split_first() {
                             match tag {
                                 PROGRESS => {
-                                    let _ = sender.try_send(Instant::now());
+                                    let _ = sender.try_send(watchdog_now());
                                 }
                                 desktop_pipe::READY | desktop_pipe::CONNECTED
                                     if *desktop_pipe::MANAGED =>
@@ -429,6 +439,7 @@ fn connect(
     child: &mut Child,
     stdout_limit: usize,
     progress: Option<mpsc::SyncSender<Instant>>,
+    stopping: &std::sync::Arc<std::sync::OnceLock<Instant>>,
 ) -> Result<(Drain, Drain), String> {
     let mut stdin = child.stdin.take().ok_or("worker stdin pipe missing")?;
     let stdout = drain(
@@ -449,9 +460,11 @@ fn connect(
         .write_all(WORKER_PRELUDE)
         .map_err(|error| format!("write worker prelude: {error}"))?;
     if *desktop_pipe::MANAGED {
+        let stopping = stopping.clone();
         std::thread::Builder::new()
             .spawn(move || {
                 let _ = io::stdin().read(&mut [0]);
+                let _ = stopping.set(watchdog_now() + STOP_GRACE);
                 drop(stdin);
             })
             .map_err(|error| format!("start desktop stop relay: {error}"))?;
@@ -492,7 +505,7 @@ fn supervise_mode(
     stdout_limit: usize,
     desktop: bool,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
-    let deadline = Instant::now() + budget;
+    let deadline = watchdog_now() + budget;
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -517,6 +530,15 @@ fn supervise_child(
 // ever extends a timed run or an outstanding input lease.
 const PROGRESS: u8 = 0x1e;
 pub(crate) const DESKTOP_GRACE: Duration = Duration::from_secs(30);
+const STOP_GRACE: Duration = Duration::from_secs(12);
+
+fn watchdog_now() -> Instant {
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    if *desktop_pipe::MANAGED {
+        return desktop_pipe::awake_instant();
+    }
+    Instant::now()
+}
 
 #[cfg(windows)]
 pub(crate) fn desktop_progress() -> io::Result<()> {
@@ -533,15 +555,17 @@ fn supervise_child_mode(
     desktop: bool,
 ) -> Result<(ExitStatus, Vec<u8>, Vec<u8>), String> {
     let (progress, pulses) = mpsc::sync_channel(1);
-    let (stdout, stderr) = connect(child, stdout_limit, desktop.then_some(progress))
+    let stopping = std::sync::Arc::new(std::sync::OnceLock::new());
+    let (stdout, stderr) = connect(child, stdout_limit, desktop.then_some(progress), &stopping)
         .map_err(|error| terminate_and_reap(child, &format!("worker handoff failed: {error}")))?;
     let mut limit = deadline;
     let status = match wait_for_progress(
         &mut limit,
-        Instant::now,
+        watchdog_now,
         || child.try_wait(),
         std::thread::sleep,
         &pulses,
+        || stopping.get().copied(),
     ) {
         Ok(Some(status)) => status,
         Ok(None) => {
@@ -575,7 +599,7 @@ fn wait_for_exit<T>(
     poll: impl FnMut() -> io::Result<Option<T>>,
     sleep: impl FnMut(Duration),
 ) -> io::Result<Option<T>> {
-    wait_for_progress(&mut deadline, now, poll, sleep, &mpsc::channel().1)
+    wait_for_progress(&mut deadline, now, poll, sleep, &mpsc::channel().1, || None)
 }
 
 fn wait_for_progress<T>(
@@ -584,6 +608,7 @@ fn wait_for_progress<T>(
     mut poll: impl FnMut() -> io::Result<Option<T>>,
     mut sleep: impl FnMut(Duration),
     pulses: &mpsc::Receiver<Instant>,
+    stop_at: impl Fn() -> Option<Instant>,
 ) -> io::Result<Option<T>> {
     loop {
         if let Ok(at) = pulses.try_recv()
@@ -591,14 +616,17 @@ fn wait_for_progress<T>(
         {
             *limit = at + DESKTOP_GRACE;
         }
-        let deadline = *limit;
+        let deadline = stop_at().map_or(*limit, |stop| stop.min(*limit));
         if now() >= deadline {
             break;
         }
         match poll()? {
             // The poll can observe an exit or return after the deadline even
             // if it started on time. Do not pass a late exit to report validation.
-            Some(status) => return Ok((now() < deadline).then_some(status)),
+            Some(status) => {
+                let end = stop_at().map_or(deadline, |stop| stop.min(deadline));
+                return Ok((now() < end).then_some(status));
+            }
             None => {
                 let remaining = deadline.saturating_duration_since(now());
                 if remaining.is_zero() {
@@ -917,10 +945,37 @@ mod tests {
                 send.send(at).unwrap();
             },
             &pulses,
+            || None,
         )
         .unwrap();
         assert_eq!(status, None);
         assert_eq!(now.get(), start + workday + DESKTOP_GRACE);
+    }
+
+    #[test]
+    fn desktop_stop_has_a_fixed_cleanup_deadline_despite_late_progress() {
+        let (send, pulses) = mpsc::sync_channel(1);
+        let start = Instant::now();
+        let now = Cell::new(start);
+        let mut limit = start + DESKTOP_GRACE;
+        let cutoff = start + STOP_GRACE;
+        let status = wait_for_progress(
+            &mut limit,
+            || now.get(),
+            || {
+                assert!(now.get() < cutoff);
+                Ok(None::<()>)
+            },
+            |_| {
+                now.set(now.get() + Duration::from_secs(1));
+                send.send(now.get()).unwrap();
+            },
+            &pulses,
+            || Some(cutoff),
+        )
+        .unwrap();
+        assert_eq!(status, None);
+        assert_eq!(now.get(), cutoff);
     }
 
     #[test]

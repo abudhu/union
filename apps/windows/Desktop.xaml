@@ -55,6 +55,10 @@
         </StackPanel>
       </Expander>
       <TextBlock Text="Sharing options" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="0,14,0,2"/>
+      <ComboBox x:Name="Availability" Header="Availability" AccessKey="B" HorizontalAlignment="Stretch" SelectedIndex="0">
+        <ComboBoxItem Content="Bounded sessions"/>
+        <ComboBoxItem Content="While Union is open"/>
+      </ComboBox>
       <Border x:Name="ClipboardCard" Style="{StaticResource Card}">
         <StackPanel Spacing="2">
           <TextBlock Text="Plain text" Style="{StaticResource BodyStrongTextBlockStyle}"/>
