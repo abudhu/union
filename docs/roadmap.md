@@ -75,6 +75,11 @@ ordinary input returns with a fresh grant. Do not treat a desktop switch as proo
 of UAC; lock and other interruptions can look the same. Minimize or quit during
 the pause must not reveal stale video or replay input.
 
+**Assessment · 2026-12-22:** [Findings, design and approvals needed](windows-consent-assessment.md).
+Control–Escape recovery from an elevated window is built but not yet tested
+through Union. Remote consent needs a LocalSystem helper, a VM experiment and
+approval from the Surface's administrator.
+
 **Windows support check:** [Microsoft's secure desktop guidance](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/user-account-control/how-it-works#securing-the-elevation-prompt)
 rules out gaining access by simply elevating the viewer's host.
 [UIAccess](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-securityoverview)
