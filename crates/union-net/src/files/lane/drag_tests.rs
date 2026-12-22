@@ -161,6 +161,8 @@ enum End {
     TargetFailed,
     CancelWhileStaging,
     EarlyRelease,
+    NoInitialPosition,
+    BeforePositionApplied,
     StaleApproval,
     ConflictingGesture,
     LateSource,
@@ -282,13 +284,26 @@ async fn probe(from_host: bool, end: End) {
             "staging is not publication authority"
         );
         assert!(!dst.finish(received, receiver, Outcome::Copied));
-        assert!(dst.native_ready(received, receiver));
+        let early = matches!(end, End::NoInitialPosition | End::BeforePositionApplied);
+        if !from_host {
+            assert!(!dst.native_ready(received, receiver));
+            if !matches!(end, End::NoInitialPosition) {
+                let first = Position { x: 30, y: 50 };
+                assert!(src.update_position(sent, sender, first));
+                turn(&mut src, &mut dst).await;
+                assert!(!dst.native_ready(received, receiver));
+                if !matches!(end, End::BeforePositionApplied) {
+                    assert!(dst.apply_position(received, receiver, |position| position == first));
+                }
+            }
+        }
+        assert_eq!(dst.native_ready(received, receiver), !early);
         assert!(
             !src.source_ready(sent, sender),
             "ready is a wire event, not shared state"
         );
         assert!(!target.exists());
-        if matches!(end, End::EarlyRelease) {
+        if early || matches!(end, End::EarlyRelease) {
             assert!(!src.release_source(sent, sender));
             // Competing ready and cancel records cannot revive this gesture.
             turn(&mut src, &mut dst).await;
@@ -296,21 +311,24 @@ async fn probe(from_host: bool, end: End) {
             assert!(!dst.request_drop(received, receiver));
             assert_eq!(src.take_outcome(sent), None);
         } else {
-            turn(&mut src, &mut dst).await;
-            assert!(src.source_ready(sent, sender));
-            assert!(!dst.request_drop(received, receiver));
             let latest = Position {
                 x: u16::MAX,
                 y: 400,
             };
-            assert!(src.update_position(sent, sender, Position { x: 0, y: 0 }));
-            assert!(src.update_position(sent, sender, latest));
-            turn(&mut src, &mut dst).await;
-            assert!(!src.source_ready(sent, sender));
-            assert!(!dst.native_ready(received, receiver));
-            assert!(dst.apply_position(received, receiver, |position| position == latest));
-            assert!(!dst.apply_position(received, receiver, |_| panic!("position replay")));
-            assert!(dst.native_ready(received, receiver));
+            if from_host {
+                assert!(!src.update_position(sent, sender, latest));
+            } else {
+                // The next client turn supersedes the destination's queued
+                // readiness before it can reply. Only the new point can rearm it.
+                assert!(src.update_position(sent, sender, Position { x: 0, y: 0 }));
+                assert!(src.update_position(sent, sender, latest));
+                turn(&mut src, &mut dst).await;
+                assert!(!src.source_ready(sent, sender));
+                assert!(!dst.native_ready(received, receiver));
+                assert!(dst.apply_position(received, receiver, |position| position == latest));
+                assert!(!dst.apply_position(received, receiver, |_| panic!("position replay")));
+                assert!(dst.native_ready(received, receiver));
+            }
             turn(&mut src, &mut dst).await;
             assert!(src.source_ready(sent, sender));
             assert!(!dst.request_drop(received, receiver));
@@ -348,6 +366,50 @@ async fn probe(from_host: bool, end: End) {
                     assert_eq!(src.take_outcome(unrelated), None);
                     assert_eq!(src.take_outcome(sent), Some(outcome));
                     assert_eq!(src.take_outcome(sent), None);
+                    if !from_host && matches!(end, End::Copied) {
+                        let fresh = Temp::new();
+                        let sender = Gesture {
+                            serial: NonZeroU64::new(sender.serial.get() + 1).unwrap(),
+                            ..sender
+                        };
+                        let receiver = Gesture {
+                            serial: NonZeroU64::new(receiver.serial.get() + 1).unwrap(),
+                            ..receiver
+                        };
+                        let sent = src
+                            .offer_selection(sender, Box::new(Selection::new(&fresh.0)))
+                            .unwrap();
+                        for _ in 0..3 {
+                            turn(&mut src, &mut dst).await;
+                        }
+                        let (binding, _) = dst.pending().unwrap();
+                        let stage = receiving.0.join("private-second");
+                        let received = dst
+                            .accept(receiver, binding, |_| {
+                                fs::create_dir(&stage)?;
+                                Ok(Box::new(Stage {
+                                    root: stage.clone(),
+                                    keep: false,
+                                }))
+                            })
+                            .unwrap();
+                        for _ in 0..15 {
+                            turn(&mut src, &mut dst).await;
+                            if src.progress().0.phase == crate::files::Phase::Verified {
+                                break;
+                            }
+                        }
+                        assert!(dst.begin_native(received, receiver).is_some());
+                        assert!(!dst.apply_position(received, receiver, |_| panic!(
+                            "previous offer replay"
+                        )));
+                        assert!(!dst.native_ready(received, receiver));
+                        turn(&mut src, &mut dst).await;
+                        assert!(!src.source_ready(sent, sender));
+                        assert!(!src.release_source(sent, sender));
+                        turn(&mut src, &mut dst).await;
+                        assert!(!dst.request_drop(received, receiver));
+                    }
                 }
                 End::ConflictingGesture => {
                     assert!(!dst.request_drop(received, sender));
@@ -408,6 +470,8 @@ async fn drag_copy_transfers_both_directions_and_reports_real_target_outcome() {
 
 #[tokio::test(start_paused = true)]
 async fn drag_copy_early_late_stale_and_cancelled_authority_never_publishes() {
+    probe(false, End::NoInitialPosition).await;
+    probe(false, End::BeforePositionApplied).await;
     for end in [
         End::CancelWhileStaging,
         End::EarlyRelease,

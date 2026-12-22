@@ -30,6 +30,14 @@ pub enum Origin {
     Client,
 }
 
+impl Origin {
+    // Finder supplies a mapped point for Explorer; the reverse direction
+    // uses the destination Mac's own live AppKit gesture.
+    fn sends_position(self) -> bool {
+        matches!(self, Self::Client)
+    }
+}
+
 /// The source's gesture, not a surrogate allocated by the receiver.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Binding {
@@ -57,7 +65,7 @@ pub enum Event {
     Bind,
     Position(Position),
     /// Acknowledge the exact source position turn approved by the native target.
-    /// `None` is valid only when the gesture has not sent a position.
+    /// `None` is reserved for Explorer → Finder's local AppKit target.
     Ready(Option<u64>),
     Release,
     Cancel,
@@ -88,6 +96,9 @@ struct Active {
     binding: Binding,
     ticket: Option<Ticket>,
     phase: Phase,
+    // Last sent (source) or received (destination) position for this offer.
+    // At the destination a received position is applied only once the pending
+    // coordinates clear via successful `apply_position`; failure cancels.
     position_turn: Option<u64>,
 }
 
@@ -242,7 +253,15 @@ impl Drag {
     }
 
     pub fn native_ready(&mut self) -> bool {
-        self.position.is_none() && self.advance(Phase::Native, Phase::ReadyQueued)
+        let Some(active) = self.active.as_mut().filter(|a| {
+            a.phase == Phase::Native
+                && self.position.is_none()
+                && (!a.binding.origin.sends_position() || a.position_turn.is_some())
+        }) else {
+            return false;
+        };
+        active.phase = Phase::ReadyQueued;
+        true
     }
 
     pub fn source_ready(&self) -> bool {
@@ -253,7 +272,8 @@ impl Drag {
 
     pub fn position(&mut self, position: Position) -> bool {
         let Some(active) = self.active.as_mut().filter(|a| {
-            a.binding.origin == self.origin
+            self.origin.sends_position()
+                && a.binding.origin == self.origin
                 && matches!(a.phase, Phase::Binding | Phase::Offered | Phase::Ready(_))
         }) else {
             return false;
@@ -401,7 +421,7 @@ impl Drag {
                 | Phase::ReadyQueued
                 | Phase::Ready(_),
                 Event::Position(position),
-            ) => {
+            ) if binding.origin.sends_position() => {
                 active.position_turn = Some(turn);
                 self.position = Some(position);
                 if matches!(active.phase, Phase::ReadyQueued | Phase::Ready(_)) {
@@ -409,7 +429,10 @@ impl Drag {
                 }
             }
             (false, Phase::Offered, Event::Ready(after)) => {
-                if after > active.position_turn || after.is_some_and(|position| position > turn) {
+                if after.is_some() != binding.origin.sends_position()
+                    || after > active.position_turn
+                    || after.is_some_and(|position| position > turn)
+                {
                     return false;
                 }
                 // A ready message can cross a new local position in flight.

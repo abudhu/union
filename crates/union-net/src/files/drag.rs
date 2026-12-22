@@ -101,6 +101,8 @@ impl DragCopy {
     }
 
     /// Call only after native readiness is observed, not when staging finishes.
+    /// Explorer requires an applied position from this offer. Finder requires
+    /// its own still-live local gesture, not a position supplied by the peer.
     pub fn native_ready(&mut self, ticket: Ticket, current: Gesture) -> bool {
         self.current(ticket, current, LocalDirection::Receive) && self.transfer.drag.native_ready()
     }
@@ -109,7 +111,7 @@ impl DragCopy {
         self.current(ticket, current, LocalDirection::Send) && self.transfer.drag.source_ready()
     }
 
-    /// Only the latest position is sent; no input effect is attached.
+    /// Only Finder → Explorer sends a position; no input effect is attached.
     pub fn update_position(
         &mut self,
         ticket: Ticket,

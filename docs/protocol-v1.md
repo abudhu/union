@@ -381,9 +381,13 @@ Each ordered turn prefixes the existing file record with `0` (no drag signal)
 or a 26-byte signal: one-byte event, one-byte source role, 8-byte offer ID,
 8-byte source gesture serial and 8 event-specific bytes. All multibyte values
 are big endian. `Bind` accompanies `OfferBegin`; `Position` carries two `u16`
-normalized coordinates followed by zeroes. `Ready` carries the applied position
-turn (`u64::MAX` if no position has been sent), only after native target review
-and staged-file verification. Later motion invalidates readiness. `Release`
+normalized coordinates followed by zeroes and is sent only by the Mac source.
+A Windows destination must apply at least one position from the current offer
+before sending `Ready` with the applied position turn. The Mac source accepts
+only a `Ready` matching its latest sent position. In the reverse direction the
+Mac signals `Ready` with `u64::MAX` only from its own live AppKit gesture; the
+Windows source sends no positions. Both directions require native target review
+and staged-file verification. Later motion invalidates Windows readiness. `Release`
 requires a subsequent exact turn after matching readiness and is consumed at
 most once by the still-current destination gesture. `Cancel`, `CompleteCopied`
 and `CompleteFailed` have zero event data, as do `Bind` and `Release`.
