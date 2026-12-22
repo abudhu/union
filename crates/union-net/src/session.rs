@@ -10536,36 +10536,91 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn legacy_receive_cancellation_and_owner_drop_revoke_only_as_required() {
+    async fn legacy_receive_video_cancellation_and_owner_drop_revoke_only_as_required() {
         for cancel_partial in [false, true] {
             let lab = InputLab::new_video().unwrap();
-            let (host, mut client) = lab.pair().await.unwrap();
-            let data = client.data();
-            let host_data = host.data();
-            let authority = client.presentation_authority();
-            let (writer, reader) =
-                tokio::try_join!(host_data.open(DataKind::Video), data.accept()).unwrap();
-            assert!(authority.current_scope().is_some());
-            assert!(!data.is_drained());
+            let (host, client) = lab.pair().await.unwrap();
+            assert_legacy_receive_retirement(&host, client, DataKind::Video, cancel_partial).await;
+            drop(host);
+            lab.shutdown().await.unwrap();
+        }
+    }
 
-            // This idle async receive is canceled by dropping the future.
-            async fn cancel_pending(client: &mut ClientConnection) {
-                let mut receive = std::pin::pin!(client.receive());
-                poll_fn(|cx| {
-                    assert!(receive.as_mut().poll(cx).is_pending());
-                    Poll::Ready(())
-                })
-                .await;
-            }
-            cancel_pending(&mut client).await;
-            assert!(authority.current_scope().is_some());
-            assert!(client.control.as_ref().unwrap().read.deadline.is_none());
+    #[tokio::test]
+    async fn legacy_receive_loopback_bulk_cancellation_and_owner_drop_revoke_only_as_required() {
+        for cancel_partial in [false, true] {
+            let host_id = Identity::generate(Role::Host).unwrap();
+            let client_id = Identity::generate(Role::Client).unwrap();
+            let config = |local, expected_peer| SessionConfig {
+                local: [local; 16],
+                expected_peer: [expected_peer; 16],
+                capabilities: CAP_BULK,
+            };
+            let listener =
+                SessionListener::bind_loopback(&host_id, &pin(&client_id), config(1, 2)).unwrap();
+            let host_pin = pin(&host_id);
+            let (host, client) = tokio::try_join!(
+                listener.accept(),
+                ClientConnection::connect(
+                    listener.local_addr().unwrap(),
+                    &client_id,
+                    &host_pin,
+                    config(2, 1),
+                ),
+            )
+            .unwrap();
+            assert_legacy_receive_retirement(&host, client, DataKind::Bulk, cancel_partial).await;
+            drop(host);
+            listener.shutdown().await.unwrap();
+        }
+    }
+
+    async fn assert_legacy_receive_retirement(
+        host: &HostConnection<'_>,
+        mut client: ClientConnection,
+        kind: DataKind,
+        cancel_partial: bool,
+    ) {
+        let data = client.data();
+        let host_data = host.data();
+        let authority = client.presentation_authority();
+        let (sender, receiver) = match kind {
+            DataKind::Video => (&host_data, &data),
+            DataKind::Bulk => (&data, &host_data),
+        };
+        let (writer, reader) = tokio::try_join!(sender.open(kind), receiver.accept()).unwrap();
+        assert!(authority.current_scope().is_some());
+        assert!(!data.is_drained());
+
+        // This idle async receive is canceled by dropping the future.
+        async fn cancel_pending(client: &mut ClientConnection) {
+            let mut receive = std::pin::pin!(client.receive());
             poll_fn(|cx| {
-                assert!(client.poll_receive(cx).is_pending());
+                assert!(receive.as_mut().poll(cx).is_pending());
                 Poll::Ready(())
             })
             .await;
-            let deadline = client
+        }
+        cancel_pending(&mut client).await;
+        assert!(authority.current_scope().is_some());
+        assert!(client.control.as_ref().unwrap().read.deadline.is_none());
+        poll_fn(|cx| {
+            assert!(client.poll_receive(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let deadline = client
+            .control
+            .as_ref()
+            .unwrap()
+            .read
+            .deadline
+            .as_ref()
+            .unwrap()
+            .deadline();
+        cancel_pending(&mut client).await;
+        assert_eq!(
+            client
                 .control
                 .as_ref()
                 .unwrap()
@@ -10573,46 +10628,36 @@ mod tests {
                 .deadline
                 .as_ref()
                 .unwrap()
-                .deadline();
-            cancel_pending(&mut client).await;
-            assert_eq!(
-                client
-                    .control
-                    .as_ref()
-                    .unwrap()
-                    .read
-                    .deadline
-                    .as_ref()
-                    .unwrap()
-                    .deadline(),
-                deadline,
-                "an async caller did not reset the already pending scheduler read",
-            );
+                .deadline(),
+            deadline,
+            "an async caller did not reset the already pending scheduler read",
+        );
 
-            if cancel_partial {
-                // Feed progress only to the owner's cursor, not the socket.
-                // The old async API joins it and must retire on cancellation.
-                let (_, encoded) = generation_notice();
-                let mut prefix = &encoded.as_slice()[..3];
-                let read = &mut client.control.as_mut().unwrap().read;
-                let mut cx = Context::from_waker(std::task::Waker::noop());
-                assert!(
-                    read.poll(&mut cx, |_, dest| chunk(&mut prefix, dest))
-                        .is_pending()
-                );
-                assert!(prefix.is_empty());
-                cancel_pending(&mut client).await;
-                assert!(matches!(
-                    client.receive().await,
-                    Err(SessionFailure::Closed)
-                ));
-                assert!(data.is_drained());
-                client.shutdown().await.unwrap();
-            } else {
-                drop(client); // Live owner with a positively pending scheduler read.
-            }
+        if cancel_partial {
+            // Feed progress only to the owner's cursor, not the socket.
+            // The old async API joins it and must retire on cancellation.
+            let (_, encoded) = generation_notice();
+            let mut prefix = &encoded.as_slice()[..3];
+            let read = &mut client.control.as_mut().unwrap().read;
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(
+                read.poll(&mut cx, |_, dest| chunk(&mut prefix, dest))
+                    .is_pending()
+            );
+            assert!(prefix.is_empty());
+            cancel_pending(&mut client).await;
+            assert!(matches!(
+                client.receive().await,
+                Err(SessionFailure::Closed)
+            ));
             assert!(data.is_drained());
-            assert!(authority.current_scope().is_none());
+            client.shutdown().await.unwrap();
+        } else {
+            drop(client); // Live owner with a positively pending scheduler read.
+        }
+        assert!(data.is_drained());
+        assert!(authority.current_scope().is_none());
+        if kind == DataKind::Video {
             let reason = timeout(IO_LIMIT, host.owner.link.0.closed()).await.unwrap();
             let ConnectionError::ApplicationClosed(close) = reason else {
                 panic!("expected the client's close, got {reason:?}");
@@ -10624,10 +10669,8 @@ mod tests {
             };
             assert_eq!(close.error_code, code.into());
             assert_eq!(close.reason, message);
-            drop((writer, reader)); // Neither retained handle kept resources alive.
-            drop(host);
-            lab.shutdown().await.unwrap();
         }
+        drop((writer, reader)); // Neither retained handle kept resources alive.
     }
 
     #[tokio::test]
