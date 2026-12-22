@@ -267,7 +267,7 @@ fn receive(
     Ok((data, stage))
 }
 
-fn outcome(code: i32, stage: Stage, data: &[u8]) -> End {
+pub(super) fn outcome(code: i32, stage: Stage, data: &[u8]) -> End {
     let Ok(r) = serde_json::from_slice::<serde_json::Value>(data) else {
         return End::Unconfirmed;
     };

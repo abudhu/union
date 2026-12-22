@@ -291,6 +291,10 @@ Windows or policy blocks it, stop. Do not change protections to continue.
    the last admitted report. Uninstall through **Settings → Apps → Installed
    apps**. Per-user files and existing pairing credentials are not removed.
 
+See the [daily endurance gate](docs/validation/daily-endurance.md) for the
+virtual workday checks and how to compare paired stall and shutdown reports
+from a later supervised session.
+
 To package on a build machine, use the [ARM64 cross-build environment](docs/validation/windows-cross-build.md#rebuild-from-reviewed-source)
 with `--bins`. Put `union-desktop.exe` and `union-host.exe` in a fresh
 `PAYLOAD_DIR`. On macOS with Xcode, a .NET 10 or newer SDK and NuGet access,

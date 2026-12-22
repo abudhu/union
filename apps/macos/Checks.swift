@@ -106,12 +106,18 @@ struct Checks {
         }
         precondition(result(admission + success) == .completed(nil))
         let clean = result(admission + disconnect, status: 1, request: both, foreground: true)
-        let timeout = #"{"mode":"connect_control","ok":false,"error":"control stream failed","window_enqueued":1,"transport_timeout":true,\#(teardown)}"# + "\n"
+        let timeout = #"{"mode":"connect_control","ok":false,"error":"control stream failed","window_enqueued":1,"transport_timeout":true,"viewer_timing":{"since_last_enqueue_us":610000},\#(teardown)}"# + "\n"
         let transportLoss = result(admission + timeout, status: 1, request: both, foreground: true)
-        guard case .interrupted = transportLoss else { fatalError("verified transport timeout did not offer reconnect") }
-        for field in ["decoder_joined", "window_disposed", "shutdown_quiescent", "local_endpoint_idle"] {
-            let refused = timeout.replacingOccurrences(of: "\"\(field)\":true", with: "\"\(field)\":false")
-            guard case .failed = result(admission + refused, status: 1, request: both, foreground: true) else { fatalError(field) }
+        guard case .interrupted(let shutdownEvidence?) = transportLoss else { fatalError("verified transport timeout did not offer reconnect") }
+        precondition(shutdownEvidence.contains("Viewer shutdown · Decoder joined yes · Window disposed yes · Decoder quiescent yes · Endpoint idle yes"))
+        precondition(shutdownEvidence.contains("Enqueue tail 610.0 ms"))
+        for (field, label) in [("decoder_joined", "Decoder joined"), ("window_disposed", "Window disposed"),
+                               ("shutdown_quiescent", "Decoder quiescent"), ("local_endpoint_idle", "Endpoint idle")] {
+            for (value, expected) in [("false", "no"), (#""private""#, "unreported")] {
+                let refused = timeout.replacingOccurrences(of: "\"\(field)\":true", with: "\"\(field)\":\(value)")
+                guard case .failed(_, let detail?) = result(admission + refused, status: 1, request: both, foreground: true),
+                      detail.contains("\(label) \(expected)"), !detail.contains("private") else { fatalError(field) }
+            }
         }
         let changedDesktop = timeout.replacingOccurrences(of: "\"desktop_pauses\":0", with: "\"desktop_pauses\":1")
         guard case .failed = result(admission + changedDesktop, status: 1, request: both, foreground: true) else { fatalError("desktop changed") }
@@ -170,7 +176,8 @@ struct Checks {
         let failed = admission + #"{"mode":"connect_view","ok":false,"error":"untrusted text 192.168.1.2","failure_stage":"video",\#(timing)}"# + "\n"
         let interrupted = result(failed, status: 1)
         let report = TrialResult(interrupted, build: .trial)!
-        let desktopReport = TrialResult(interrupted, build: .desktop)!
+        let desktopReport = TrialResult(interrupted, build: .desktop, endedAt: Date(timeIntervalSince1970: 1234.5))!
+        precondition(desktopReport.fileText.hasSuffix("\nended_unix_ms=1234500\n"))
         precondition(desktopReport.text.contains(summary) && desktopReport.text.contains("video stream"))
         precondition(!desktopReport.text.contains("untrusted text") && !desktopReport.text.contains("Trial"))
         guard case .failed(_, let frames) = interrupted, frames == summary,
@@ -411,6 +418,30 @@ struct Checks {
         let afterLoss = state.ended(interrupted, now: now)!
         let afterLossRequest = state.confirmation(afterLoss.token, now: now + 2)!
         precondition(afterLossRequest.access == .control && afterLossRequest.clipboard == nil && !state.pending)
+
+        // The launcher only presents a fresh confirmation, including after hours
+        // of activity or idle time. A stale timer must never start another view.
+        var retired = afterLoss.token
+        for hour in 1...8 {
+            let end = TimeInterval(hour * 3600)
+            let dropped = hour.isMultiple(of: 3)
+            state.admitted(.control, build: .desktop)
+            if !dropped { state.stop(reconnect: true) }
+            guard let attempt = state.ended(dropped ? interrupted : clean, now: end) else {
+                fatalError("hour \(hour): verified end did not offer fresh confirmation")
+            }
+            let deadline = end + (dropped ? 2 : 1)
+            precondition(state.confirmation(attempt.token, now: deadline.nextDown) == nil,
+                         "hour \(hour): early reconnect")
+            precondition(state.confirmation(retired, now: deadline) == nil, "hour \(hour): stale token reused")
+            if hour == 4 { state.stop(reconnect: false) }
+            let request = state.confirmation(attempt.token, now: deadline)
+            precondition(hour == 4 ? request == nil : request?.access == .control && request?.clipboard == nil,
+                         "hour \(hour): cancellation or fresh permission reset failed")
+            precondition(state.confirmation(attempt.token, now: deadline) == nil && !state.pending,
+                         "hour \(hour): token was not retired")
+            retired = attempt.token
+        }
     }
 
     static func checkPersistence(_ report: TrialResult, replacement: TrialResult) throws {
@@ -418,16 +449,16 @@ struct Checks {
         defer { try? FileManager.default.removeItem(at: scratch) }
         let url = try report.save(in: scratch)
         let saved = try String(contentsOf: url, encoding: .utf8)
-        precondition(saved == report.text)
+        precondition(saved == report.fileText)
         let updated = try replacement.save(in: scratch, previous: report)
         let latest = try String(contentsOf: url, encoding: .utf8)
-        precondition(updated == url && latest == replacement.text)
+        precondition(updated == url && latest == replacement.fileText)
         let prior = url.deletingLastPathComponent().appendingPathComponent("Previous Trial.txt")
         let previous = try String(contentsOf: prior, encoding: .utf8)
-        precondition(previous == report.text)
+        precondition(previous == report.fileText)
         _ = try replacement.save(in: scratch, previous: replacement)
         let rotated = try String(contentsOf: prior, encoding: .utf8)
-        precondition(rotated == replacement.text && !rotated.contains("Sharper Fit"))
+        precondition(rotated == replacement.fileText && !rotated.contains("Sharper Fit"))
     }
 
     @MainActor

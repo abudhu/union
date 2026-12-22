@@ -410,6 +410,23 @@ impl Controller {
         stopped: bool,
         copy_failed: bool,
     ) -> Result<String, &'static str> {
+        self.complete_at(
+            group,
+            end,
+            stopped,
+            copy_failed,
+            controller_now() - self.epoch,
+        )
+    }
+
+    fn complete_at(
+        &mut self,
+        group: Group,
+        end: End,
+        stopped: bool,
+        copy_failed: bool,
+        now: Duration,
+    ) -> Result<String, &'static str> {
         let boundary = match end {
             End::Disconnected => Boundary::CleanDisconnect,
             End::IdleTimeout => Boundary::IdleTimeout,
@@ -418,7 +435,7 @@ impl Controller {
         };
         if !stopped
             && !copy_failed
-            && let Some(sharing) = group.sharing.after(boundary, controller_now() - self.epoch)
+            && let Some(sharing) = group.sharing.after(boundary, now)
         {
             self.phase = Phase::Retry(Group {
                 sharing,
@@ -507,6 +524,17 @@ impl Controller {
         ))
     }
 
+    fn take_due_retry(&mut self, now: Duration) -> Option<Group> {
+        let Phase::Retry(group) = self.phase else {
+            return None;
+        };
+        if !group.sharing.may_start(now, false) {
+            return None;
+        }
+        self.phase = Phase::Idle;
+        Some(group)
+    }
+
     fn advance(&mut self) -> Option<Result<String, &'static str>> {
         match &mut self.phase {
             Phase::Host(group, session) => {
@@ -536,13 +564,8 @@ impl Controller {
                 })
             }
             Phase::Copy(_) => self.finish_copy(false),
-            Phase::Retry(group)
-                if group
-                    .sharing
-                    .may_start(controller_now() - self.epoch, false) =>
-            {
-                let group = *group;
-                self.phase = Phase::Idle;
+            Phase::Retry(_) => {
+                let group = self.take_due_retry(controller_now() - self.epoch)?;
                 Some(self.next(group))
             }
             _ => None,
@@ -666,6 +689,10 @@ pub(super) fn run() -> std::process::ExitCode {
     }
     ExitCode::SUCCESS
 }
+
+#[cfg(test)]
+#[path = "controller/endurance.rs"]
+mod endurance;
 
 #[cfg(test)]
 mod tests {

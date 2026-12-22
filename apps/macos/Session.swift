@@ -355,13 +355,17 @@ enum Reconnect: Equatable {
 // load a prior file into the UI or persist the viewer's receipt or error.
 struct TrialResult {
     let text: String
+    private let endedUnixMS: Int64
 
-    init?(_ end: SessionEnd, build: LauncherBuild) {
+    init?(_ end: SessionEnd, build: LauncherBuild, endedAt: Date = .now) {
         guard build.recordsResults else { return nil }
         var status = end.notice(for: build)
         if build == .trial, case .failed = end { status = "Trial failed · " + status }
         text = status + "\n" + (end.summary ?? "No validated frame timings available.")
+        endedUnixMS = Int64(endedAt.timeIntervalSince1970 * 1000)
     }
+
+    var fileText: String { text + "\nended_unix_ms=\(endedUnixMS)\n" }
 
     static func location(in support: URL? = nil) throws -> URL {
         let root = try support ?? FileManager.default.url(for: .applicationSupportDirectory,
@@ -379,9 +383,9 @@ struct TrialResult {
         // back an existing file or copy arbitrary content from disk.
         if let previous {
             let prior = url.deletingLastPathComponent().appendingPathComponent("Previous Trial.txt")
-            try previous.text.write(to: prior, atomically: true, encoding: .utf8)
+            try previous.fileText.write(to: prior, atomically: true, encoding: .utf8)
         }
-        try text.write(to: url, atomically: true, encoding: .utf8)
+        try fileText.write(to: url, atomically: true, encoding: .utf8)
         return url
     }
 }
@@ -457,6 +461,7 @@ private struct ViewerTiming: Decodable {
     let final_quic_rtt_us: Supplemental<UInt64>?
     let inter_enqueue: Supplemental<Intervals>?
     let inter_enqueue_over_250ms: Supplemental<UInt64>?
+    let since_last_enqueue_us: Supplemental<UInt64>?
     let drawable_misses: Supplemental<UInt64>?
     let by_display_mode: Supplemental<Modes>?
 
@@ -563,7 +568,7 @@ struct Transcript {
         let decoded_idrs: Supplemental<UInt64>?
         let renderer_backpressure: Supplemental<UInt64>?
 
-        func summary(for request: SessionRequest, testBuild: Bool) -> String? {
+        func summary(for request: SessionRequest, testBuild: Bool, foreground: Bool) -> String? {
             let sharing: String? = request.clipboard == nil ? nil
                 : clipboard?.value?.summary ?? "Clipboard · No validated statistics"
             guard testBuild else { return sharing }
@@ -620,7 +625,19 @@ struct Transcript {
             }
             if let n = renderer_backpressure?.value { focus.append("Busy polls \(n)") }
             if let n = viewer_timing?.value?.drawable_misses?.value { focus.append("Drawable misses \(n)") }
+            var teardown = ""
+            var tail = ""
+            if foreground && request.access == .control {
+                func evidence(_ value: Supplemental<Bool>?) -> String {
+                    value?.value.map { $0 ? "yes" : "no" } ?? "unreported"
+                }
+                teardown = "Viewer shutdown · Decoder joined \(evidence(decoder_joined)) · Window disposed \(evidence(window_disposed)) · Decoder quiescent \(evidence(shutdown_quiescent)) · Endpoint idle \(evidence(local_endpoint_idle))"
+                if (window_enqueued?.value ?? 0) > 0, let us = viewer_timing?.value?.since_last_enqueue_us?.value {
+                    tail = "Enqueue tail \(ms(us)) ms"
+                }
+            }
             let lines = [sharing ?? "", session.joined(separator: " · "), video.joined(separator: " · "),
+                         teardown, tail,
                          ok == false ? video_recovery?.value?.progress(from: 1) ?? "" : "",
                          ok == false ? second_video_recovery?.value?.progress(from: 2) ?? "" : "",
                          hover.joined(separator: " · "), pauses.joined(separator: " · "),
@@ -673,7 +690,7 @@ struct Transcript {
         if signal { return .failed("The viewer stopped unexpectedly (signal \(status)).") }
         let consistent = !invalid && line.isEmpty && receipt?.ok == (status == 0)
         let summary = consistent && admitted && receipt?.mode == request.access.rawValue
-            ? receipt?.summary(for: request, testBuild: testBuild) : nil
+            ? receipt?.summary(for: request, testBuild: testBuild, foreground: foreground) : nil
         if status == 124 {
             return .failed("The viewer timed out. Session cleanup could not be confirmed.", partial: summary)
         }
