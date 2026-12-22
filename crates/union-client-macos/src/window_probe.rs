@@ -1562,8 +1562,8 @@ impl<R: Send + 'static> LiveWorker<R> {
             self.gate.presentation.send_replace(present.last_attempt);
         } else {
             state.check_time(report, now)?;
-            // One grace for a newly borrowed asynchronous source, never
-            // an indefinite extension from polling the same pending job.
+            // A newly pinned source can overlap one decode in Interactive.
+            // Polling the same pending job never grants more look-ahead.
             if report.control.is_some()
                 && matches!(present.last_attempt, Some(EnqueueAttempt::Started(_)))
                 && present.last_attempt != previous.last_attempt

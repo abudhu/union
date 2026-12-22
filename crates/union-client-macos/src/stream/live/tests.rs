@@ -3,7 +3,7 @@ use std::{cell::Cell, sync::mpsc, time::Duration};
 use super::*;
 use crate::{
     presentation::{EnqueueStatus, PictureStamp, Presenter, Renderer, test_support::TestAuthority},
-    stream::tests::{FIRST, NEXT, au, config},
+    stream::tests::{FIRST, NEXT, au, au_with_duration, config},
 };
 
 const LIMIT: Duration = Duration::from_secs(2);
@@ -260,8 +260,134 @@ async fn drive_until(
         if ready() {
             return;
         }
-        assert!(Instant::now() < deadline, "ordered intake stopped");
+        assert!(
+            Instant::now() < deadline,
+            "ordered intake stopped at fixed virtual time"
+        );
         tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sharp_decode_overlaps_one_render_job_without_acknowledging_it() {
+    use tokio::time::{Instant as Clock, advance};
+
+    // The next 60 Hz AU arrives 16.667 ms into a 24 ms Sharp job.
+    // View-only is the serial control: both runs use the same rendered sequence.
+    for interactive in [false, true] {
+        let owner = TestAuthority::new(FIRST);
+        let (_stop, ui, gate) = gate();
+        let (tx, records) = tokio::sync::mpsc::channel(2);
+        let duration = union_core::session::ViewRate::Hz60.duration_us();
+        let picture = |seq| {
+            tx.try_send(Some(au_with_duration(
+                FIRST,
+                seq,
+                100 + seq * u64::from(duration),
+                duration,
+            )))
+            .unwrap();
+        };
+        let shutdown = Cell::new(0);
+        let decoded = Cell::new(0);
+        let third_decode = Cell::new(None);
+        let complete = |timing: Timing| {
+            assert_eq!(timing.pts_us, decoded.get() * i64::from(duration));
+            if decoded.get() == 2 {
+                third_decode.set(Some(Clock::now()));
+            }
+            decoded.set(decoded.get() + 1);
+        };
+        let (mut output, mut presenter) = Presenter::pair(owner.clone());
+        let mut display = Display {
+            scope: FIRST,
+            ready: true,
+            next: 0,
+        };
+        let mut chain = Chain::new(owner.source(FIRST)).unwrap();
+        output.bind(&chain.source).unwrap();
+        chain.presentation = Some(output);
+        let end = {
+            let mut playback = pin!(play(
+                &mut chain,
+                Feed {
+                    scope: FIRST,
+                    records,
+                },
+                gate,
+                interactive,
+                |_| Ok(Device {
+                    complete: &complete,
+                    shutdown: &shutdown,
+                    fail_shutdown: false,
+                }),
+                || panic!("no reset"),
+            ));
+            tx.try_send(Some(config(FIRST))).unwrap();
+            picture(0);
+            drive_until(playback.as_mut(), || decoded.get() == 1).await;
+            display.ready = false;
+            presenter.service(&owner, &mut display).unwrap();
+            ui.send(presenter.report().last_attempt).unwrap();
+            picture(1);
+            drive_until(playback.as_mut(), || tx.capacity() == 2).await;
+            advance(ENQUEUE_GRACE + Duration::from_millis(1)).await;
+            drive_until(playback.as_mut(), || true).await;
+            assert_eq!(decoded.get(), 1, "a Started first IDR is not an enqueue");
+            display.ready = true;
+            presenter.service(&owner, &mut display).unwrap();
+            ui.send(presenter.report().last_attempt).unwrap();
+
+            drive_until(playback.as_mut(), || decoded.get() == 2).await;
+            display.ready = false;
+            presenter.service(&owner, &mut display).unwrap();
+            ui.send(presenter.report().last_attempt).unwrap();
+            advance(Duration::from_micros(u64::from(duration))).await;
+            let arrival = Clock::now();
+            picture(2);
+            if interactive {
+                drive_until(playback.as_mut(), || decoded.get() == 3).await;
+                assert_eq!(display.next, 1, "decode must not enqueue the pinned image");
+            } else {
+                drive_until(playback.as_mut(), || tx.capacity() == 2).await;
+            }
+            let remaining = Duration::from_micros(7_333);
+            advance(remaining).await;
+            display.ready = true;
+            presenter.service(&owner, &mut display).unwrap();
+            ui.send(presenter.report().last_attempt).unwrap();
+            drive_until(playback.as_mut(), || decoded.get() == 3).await;
+            let wait = third_decode.get().unwrap() - arrival;
+            eprintln!(
+                "interactive={interactive} synthetic arrival-to-decode: {} us",
+                wait.as_micros()
+            );
+            assert_eq!(
+                wait,
+                if interactive {
+                    Duration::ZERO
+                } else {
+                    remaining
+                }
+            );
+
+            tx.try_send(None).unwrap();
+            drive_until(playback.as_mut(), || tx.is_closed()).await;
+            assert_eq!(shutdown.get(), 0, "prior enqueue cannot ACK the last image");
+            presenter.service(&owner, &mut display).unwrap();
+            ui.send(presenter.report().last_attempt).unwrap();
+            assert_eq!(display.next, 3);
+            playback.await
+        };
+        assert_eq!(end.end, LaneEnd::Eof);
+        assert_eq!(end.result, Ok(()));
+        assert_eq!(shutdown.get(), 1);
+        assert!(chain.report.clean_eof);
+        assert_eq!(chain.report.replaced_images, 0);
+        assert_eq!(
+            chain.report.decoded_ahead_of_enqueue,
+            usize::from(interactive)
+        );
     }
 }
 
@@ -362,18 +488,20 @@ async fn blocked_ui_drains_only_interactive_lanes_and_waits_for_the_actual_last_
                 assert_eq!(presenter.report().enqueued, 1);
                 if terminal == LaneEnd::Eof {
                     let received = Clock::now();
-                    // On resume, the first Sharp poll starts work. Protect
-                    // the borrowed source until the following ready turn.
+                    // On resume, Sharp pins the borrowed source so its
+                    // successor can decode into the only waiting slot.
                     display.ready = false;
                     display.next = 20;
                     presenter.service(&owner, &mut display).unwrap();
                     ui.send(presenter.report().last_attempt).unwrap();
                     drive_until(playback.as_mut(), || true).await;
                     picture(21);
+                    drive_until(playback.as_mut(), || decoded.get() == 22).await;
+                    picture(22);
                     drive_until(playback.as_mut(), || tx.capacity() == 2).await;
                     advance(Duration::from_millis(12)).await;
                     drive_until(playback.as_mut(), || true).await;
-                    assert_eq!(decoded.get(), 21);
+                    assert_eq!(decoded.get(), 22, "only one decode ahead of Sharp");
                     display.ready = true;
                     presenter.service(&owner, &mut display).unwrap();
                     presenter.observe(presenter.last_submission());
@@ -381,10 +509,18 @@ async fn blocked_ui_drains_only_interactive_lanes_and_waits_for_the_actual_last_
                         presenter.image_deadline(),
                         Some(received + Duration::from_millis(250))
                     );
-                    // AppKit blocks after the actual enqueue but before
-                    // the scheduler can relay its ACK. Intake must resume.
+                    ui.send(presenter.report().last_attempt).unwrap();
+                    drive_until(playback.as_mut(), || true).await;
+                    assert_eq!(
+                        decoded.get(),
+                        22,
+                        "old ACK cannot release the waiting frame"
+                    );
+                    // The stalled renderer still allows ordered decoding
+                    // after the waiting frame's grace has elapsed.
                     advance(ENQUEUE_GRACE).await;
-                    drive_until(playback.as_mut(), || decoded.get() == 22).await;
+                    drive_until(playback.as_mut(), || decoded.get() == 23).await;
+                    display.next = 22;
                 }
             } else {
                 advance(Duration::from_millis(300)).await;
@@ -432,7 +568,13 @@ async fn blocked_ui_drains_only_interactive_lanes_and_waits_for_the_actual_last_
         assert_eq!(chain.report.completed, completed);
         assert_eq!(
             chain.report.replaced_images,
-            if interactive { 19 } else { 0 }
+            if interactive && terminal == LaneEnd::Eof {
+                20
+            } else if interactive {
+                19
+            } else {
+                0
+            }
         );
         assert_eq!(
             presenter.report().enqueued,

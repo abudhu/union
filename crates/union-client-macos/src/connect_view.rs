@@ -528,7 +528,7 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
             ",\"{}video_recovery\":{{\"retired_generation\":{},\"verified_successor_generation\":{},",
             "\"retired_codec\":{},\"retired_reset_observed\":{},\"retired_frames_received\":{},\"retired_submitted\":{},",
             "\"retired_decoded\":{},\"retired_decoded_idrs\":{},\"retired_enqueued\":{},\"retired_replaced_completed_images\":{},",
-            "\"retired_decoder_quiescent\":{},\"renderer_flushed\":{},",
+            "\"retired_decoded_ahead_of_enqueue\":{},\"retired_decoder_quiescent\":{},\"renderer_flushed\":{},",
             "\"successor_lane_accepted\":{},\"successor_first_enqueued\":{},",
             "\"renderer_total_enqueued\":{},\"renderer_observations_scope\":\"window_lifetime\",",
             "\"gap_to_first_successor_enqueue_ms\":{},\"uninterrupted_playback\":false}}"
@@ -544,6 +544,7 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
             retired(|d| d.keyframes),
             r.retired_enqueued,
             retired(|d| d.replaced_images),
+            retired(|d| d.decoded_ahead_of_enqueue),
             r.retired_quiescent,
             r.renderer_flushed,
             r.successor_lane_accepted,
@@ -557,7 +558,7 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
             "{{\"ok\":{},\"mode\":\"{}\",\"error\":{},\"failure_stage\":{},\"admitted_session_elapsed_ms\":{},",
             "\"host_requested_seconds\":{},\"host_capture_elapsed_us\":{},\"host_frames_published\":{},",
             "\"frames_received\":{},\"submitted\":{},\"decoded\":{},\"replaced_completed_images\":{},\"enqueued\":{},",
-            "\"window_enqueued\":{},\"decoded_idrs\":{},",
+            "\"window_enqueued\":{},\"decoded_idrs\":{},\"decoded_ahead_of_enqueue\":{},",
             "\"renderer_backpressure\":{},\"displayed_image_observations\":{},\"renderer_consumed_frames\":null,",
             "\"codec\":{},\"hardware_required\":true,\"hardware_verified\":{},\"software_fallback\":false,",
             "\"callbacks\":{},\"callback_errors\":{},\"callback_panics\":{},\"queue_overflow\":{},\"callback_after_close\":{},",
@@ -586,6 +587,7 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
             .map_or_else(|| "null".into(), |n| n.to_string()),
         report.present.enqueued,
         measured(d.keyframes),
+        measured(d.decoded_ahead_of_enqueue),
         report.present.renderer_backpressure,
         report.present.displayed_image_observations,
         codec(d.codec),
@@ -966,6 +968,7 @@ mod tests {
             codec: Some(VideoCodec::Hevc),
             received: 2,
             keyframes: 1,
+            decoded_ahead_of_enqueue: 1,
             ..Default::default()
         });
         assert!(!receipt(&report, None).contains("video_recovery"));
@@ -985,6 +988,7 @@ mod tests {
                 codec: Some(VideoCodec::Hevc),
                 received: 61,
                 keyframes: 2,
+                decoded_ahead_of_enqueue: 9,
                 replaced_images: 1,
                 ..Default::default()
             }),
@@ -1036,9 +1040,11 @@ mod tests {
         assert!(final_lane.contains("\"codec\":\"hevc\""));
         assert!(first.contains("\"retired_codec\":null"));
         assert!(second.contains("\"retired_codec\":\"hevc\""));
-        assert!(final_lane.contains("\"decoded_idrs\":1,"));
+        assert!(final_lane.contains("\"decoded_idrs\":1,\"decoded_ahead_of_enqueue\":1,"));
         assert!(first.contains("\"retired_decoded_idrs\":null,"));
         assert!(second.contains("\"retired_decoded_idrs\":2,"));
+        assert!(first.contains("\"retired_decoded_ahead_of_enqueue\":null,"));
+        assert!(second.contains("\"retired_decoded_ahead_of_enqueue\":9,"));
         assert!(final_lane.contains("\"frames_received\":2,"));
         assert!(final_lane.contains("\"enqueued\":2,"));
         assert!(final_lane.contains("\"window_enqueued\":63,"));

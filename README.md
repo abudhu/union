@@ -206,10 +206,15 @@ stream. This uses a newer capture within the original five-second recovery
 deadline. No picture is replayed, and neither a failed connection nor a
 partially written keyframe is retried.
 
-If a menu or another Mac UI operation blocks playback, Interactive mode
-can skip displaying older decoded pictures to catch up. It still decodes
-the video in order. `replaced_completed_images` counts those replacements
-on the final stream. View only still requires every picture to be enqueued.
+In Interactive Sharper Fit, the Mac can decode the next picture while Metal
+works on the previous one. `decoded_ahead_of_enqueue` counts pictures decoded
+without waiting for that prior enqueue acknowledgment on the final stream.
+Compare it with `viewer_timing.receive_to_submit` to check decoder queueing;
+neither measures display latency. If a menu or another Mac UI operation
+blocks playback, Interactive can skip displaying older decoded pictures to
+catch up, but still decodes the video in order. `replaced_completed_images`
+counts those replacements on the final stream. View only still requires
+every picture to be enqueued.
 
 To check idle behavior, leave a nonsensitive desktop unchanged for three
 minutes during a five-minute run, then resume moving windows and typing.
