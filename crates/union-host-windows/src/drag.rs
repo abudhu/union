@@ -280,6 +280,7 @@ pub(crate) enum Portal {
     Armed,
     Reading(Rc<()>),
     Offered(Vec<PathBuf>),
+    Observed,
 }
 
 impl Portal {
@@ -289,7 +290,7 @@ impl Portal {
 
     pub(crate) fn take(&mut self) -> Option<Vec<PathBuf>> {
         if matches!(self, Self::Offered(_))
-            && let Self::Offered(paths) = std::mem::take(self)
+            && let Self::Offered(paths) = std::mem::replace(self, Self::Observed)
         {
             Some(paths)
         } else {
@@ -340,8 +341,17 @@ impl IDropTarget_Impl for DropTarget_Impl {
         Ok(())
     }
 
-    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        refuse(effect).map(drop)
+    fn DragOver(
+        &self,
+        keys: MODIFIERKEYS_FLAGS,
+        _: &POINTL,
+        effect: *mut DROPEFFECT,
+    ) -> Result<()> {
+        refuse(effect)?;
+        if keys.0 != MK_LBUTTON.0 {
+            self.DragLeave()?;
+        }
+        Ok(())
     }
 
     fn DragLeave(&self) -> Result<()> {

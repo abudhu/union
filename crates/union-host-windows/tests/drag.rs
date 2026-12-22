@@ -4,6 +4,10 @@
 mod drag;
 #[path = "../src/file_drop.rs"]
 mod file_drop;
+#[path = "drag/gesture.rs"]
+mod gesture;
+#[path = "drag/live.rs"]
+mod live;
 
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 use windows::Win32::{
