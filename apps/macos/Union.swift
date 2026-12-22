@@ -286,7 +286,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         session.autoenablesItems = false
         for item in [menuAction, menuReconnect, menuPairing, menuReport, menuFinder] { item.target = self }
         session.addItem(menuAction)
-        if build == .desktop { session.addItem(menuReconnect) }
+        if build.supportsReconnect { session.addItem(menuReconnect) }
         session.addItem(.separator())
         session.addItem(menuPairing)
         session.addItem(menuReport)
@@ -640,7 +640,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
                     if let value = selection.admitted(peer), let key = preset.preferenceKey {
                         UserDefaults.standard.set(value, forKey: key)
                     }
-                    reconnect.admitted(request.access, build: build)
+                    if selection.reconnectPeer == peer { reconnect.admitted(request.access, build: build) }
                     status(request.access == .control ? "Connected · Interactive" : "Connected · View only",
                            request.admitted(for: build), active: true)
                     updateAction()
@@ -689,8 +689,9 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, !self.quitting, !self.sleeping, self.viewer == nil,
                   let request = self.reconnect.confirmation(token, now: ProcessInfo.processInfo.systemUptime) else { return }
-            access.selectedSegment = 1
-            changeAccess()
+            resetSharing()
+            guard selection.reconnectPeer == peer else { updateAction(); return }
+            updateAction()
             confirm(peer, request)
         }
     }

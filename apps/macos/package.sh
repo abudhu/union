@@ -16,7 +16,7 @@ build: package an already validated Apple Silicon client, preserving its ad-hoc 
        Supply the lowercase SHA-256 from validation. OUTPUT_DIRECTORY/Union.app must not exist.
        Both interactive options embed public peer settings from a JSON file. Keep this app local.
        --interactive-test uses temporary display settings.
-       --interactive-desktop saves viewer settings and enables confirmed reconnect.
+       --interactive-desktop prefills pairing and saves viewer settings.
 Neither command launches Union, connects to a host, installs software or provisions an identity.
 EOF
 }

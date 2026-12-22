@@ -319,8 +319,10 @@ cutoff. **While Union is open** keeps the approved, paired listener available
 while you stay present. This is not unattended access. The Mac starts
 each connection with both clipboard directions off.
 
-- **Reconnect…** in the Mac launcher or Session menu disconnects first,
-  then asks for fresh approval with clipboard off. **Cancel Reconnect**
+- Union for macOS defaults to **View only**. After you select **Interactive**,
+  approve it, and Windows admits the session, **Reconnect…** (in the launcher
+  or Session menu) disconnects first, then asks for fresh approval with
+  clipboard off. No packaged pairing is required. **Cancel Reconnect**
   cancels the follow-up, not the disconnect. To choose clipboard sharing
   again, start a new approval on Windows and select directions on the Mac.
 - With the Mac title bar on, use the yellow button or Command–M to minimize.

@@ -156,9 +156,10 @@ enum LauncherBuild {
     case standard, trial, desktop
 
     var recordsResults: Bool { self != .standard }
+    var supportsReconnect: Bool { self != .trial }
 
     var reconnectNotice: String {
-        self == .desktop
+        supportsReconnect
             ? "\n\nReconnect requires fresh approval and starts with clipboard off. Windows must still be sharing."
             : ""
     }
@@ -240,20 +241,24 @@ struct PairingSelection {
 
     var access: Access { peer.map(preset.access(for:)) ?? .view }
 
-    var isReconnect: Bool {
-        guard let previous, let peer else { return false }
-        return peer.sameConnection(as: previous)
+    var reconnectPeer: Peer? {
+        guard let previous, let peer, peer.sameConnection(as: previous) else { return nil }
+        return peer
     }
+
+    var isReconnect: Bool { reconnectPeer != nil }
 
     @discardableResult
     mutating func change(to peer: Peer, remember: Bool) -> Bool {
         guard preset.accepts(peer) else { return false }
+        if self.peer?.sameConnection(as: peer) != true { previous = nil }
         self.peer = peer
         self.remember = remember && preset.build != .trial
         return true
     }
 
     mutating func admitted(_ peer: Peer) -> Any? {
+        guard self.peer?.sameConnection(as: peer) == true else { return nil }
         self.peer = peer
         previous = peer
         return preset.preference(afterAdmission: peer, remember: remember)
@@ -297,7 +302,7 @@ enum SessionEnd: Equatable {
             case .desktop: "Session finished."
             case .standard: "Session finished. Start the Windows host again before reconnecting."
             }
-        case .disconnected where build == .desktop:
+        case .disconnected where build.supportsReconnect:
             "Clipboard off. Reconnect after Windows is waiting again."
         case .interrupted:
             "The network connection was lost. Reconnect with fresh approval when Windows is waiting again."
@@ -323,7 +328,7 @@ enum Reconnect: Equatable {
     }
 
     mutating func admitted(_ access: Access, build: LauncherBuild) {
-        self = build == .desktop && access == .control ? .available : .idle
+        self = build.supportsReconnect && access == .control ? .available : .idle
     }
 
     mutating func stop(reconnect: Bool) {
@@ -668,12 +673,12 @@ struct Transcript {
 
     mutating func readFailed() { invalid = true }
 
-    func end(status: Int32, signal: Bool, forced: Bool, testBuild: Bool, foreground: Bool = false) -> SessionEnd {
+    func end(status: Int32, signal: Bool, forced: Bool, build: LauncherBuild) -> SessionEnd {
         if forced { return .failed("The viewer did not respond to Disconnect. Check Windows before reconnecting.") }
         if signal { return .failed("The viewer stopped unexpectedly (signal \(status)).") }
         let consistent = !invalid && line.isEmpty && receipt?.ok == (status == 0)
         let summary = consistent && admitted && receipt?.mode == request.access.rawValue
-            ? receipt?.summary(for: request, testBuild: testBuild) : nil
+            ? receipt?.summary(for: request, testBuild: build.recordsResults) : nil
         if status == 124 {
             return .failed("The viewer timed out. Session cleanup could not be confirmed.", partial: summary)
         }
@@ -682,7 +687,8 @@ struct Transcript {
         }
         guard let error = receipt.error else { return .completed(summary) }
         if status == 1, admitted, receipt.mode == request.access.rawValue {
-            if foreground && request.access == .control && receipt.transport_timeout?.value == true
+            let foreground = build.supportsReconnect && request.access == .control
+            if foreground && receipt.transport_timeout?.value == true
                 && receipt.desktopTeardown && receipt.desktop_pauses?.value == 0 {
                 return .interrupted(summary)
             }
@@ -693,14 +699,14 @@ struct Transcript {
                     return .failed("Disconnected before a picture was confirmed. Check Windows before reconnecting.",
                                    partial: summary)
                 }
-                if foreground && request.access == .control && (!receipt.desktopTeardown || receipt.desktop_pauses?.value != 0) {
+                if foreground && (!receipt.desktopTeardown || receipt.desktop_pauses?.value != 0) {
                     return .failed("Viewer teardown was not confirmed. Check Windows before reconnecting.", partial: summary)
                 }
                 return .disconnected(summary)
             }
             if error == "view window closed or no longer visible; trial incomplete" { return .closed(summary) }
         }
-        let stage = testBuild && admitted ? receipt.failure_stage?.value : nil
+        let stage = build.recordsResults && admitted ? receipt.failure_stage?.value : nil
         return .failed(failureReason(error, stage: stage), partial: summary)
     }
 
@@ -833,8 +839,7 @@ final class Viewer {
             DispatchQueue.main.async {
                 notify(.ended(result.end(status: process.terminationStatus,
                                          signal: process.terminationReason == .uncaughtSignal,
-                                         forced: self.forced, testBuild: build.recordsResults,
-                                         foreground: build == .desktop)))
+                                         forced: self.forced, build: build)))
             }
         }
     }
