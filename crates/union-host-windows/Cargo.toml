@@ -21,7 +21,7 @@ union-net = { path = "../union-net" }
 tokio = { version = "1", default-features = false, features = ["time"] }
 
 [dev-dependencies]
-tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync", "test-util"] }
 
 [target.'cfg(windows)'.dependencies]
 tokio = { version = "1", default-features = false, features = ["macros", "net", "rt", "sync"] }

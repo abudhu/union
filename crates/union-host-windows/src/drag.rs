@@ -1,4 +1,9 @@
 //! Native OLE data and continuation adapters, with no system clipboard access.
+#[path = "drag/authority.rs"]
+mod authority;
+use authority::Authority;
+pub(crate) use authority::{LaneDrop, Target};
+
 use std::{
     cell::RefCell,
     mem::ManuallyDrop,
@@ -126,11 +131,14 @@ impl IEnumFORMATETC_Impl for Formats_Impl {
 struct DragData {
     payload: Vec<u8>,
     intent: Intent,
+    authority: Option<Rc<Authority>>,
 }
 
 impl IDataObject_Impl for DragData_Impl {
     fn QueryGetData(&self, request: *const FORMATETC) -> HRESULT {
-        if self.intent.status() == CANCEL {
+        if self.intent.status() == CANCEL
+            || self.authority.as_ref().is_some_and(|gate| !gate.live())
+        {
             E_FAIL
         } else {
             query(request)
@@ -139,6 +147,9 @@ impl IDataObject_Impl for DragData_Impl {
 
     fn GetData(&self, request: *const FORMATETC) -> Result<STGMEDIUM> {
         self.QueryGetData(request).ok()?;
+        if self.authority.is_some() && self.intent.status() != COMMIT {
+            return Err(E_FAIL.into());
+        }
         // SAFETY: fresh movable HGLOBAL owned until the successful STGMEDIUM return.
         let storage = unsafe { Owned::new(GlobalAlloc(GHND, self.payload.len())?) };
         // SAFETY: valid unlocked storage; the pointer remains valid until GlobalUnlock.
@@ -199,16 +210,21 @@ impl IDataObject_Impl for DragData_Impl {
     }
 }
 
-pub(crate) fn data(roots: &[PathBuf], intent: &Intent) -> Option<IDataObject> {
+fn encode_roots(roots: &[PathBuf]) -> Option<Vec<u8>> {
     let roots = roots
         .iter()
         .map(|p| p.to_str())
         .collect::<Option<Vec<_>>>()?;
-    let payload = file_drop::encode(roots.into_iter())?;
+    file_drop::encode(roots.into_iter())
+}
+
+pub(crate) fn data(roots: &[PathBuf], intent: &Intent) -> Option<IDataObject> {
+    let payload = encode_roots(roots)?;
     Some(
         DragData {
             payload,
             intent: intent.clone(),
+            authority: None,
         }
         .into(),
     )
@@ -248,27 +264,40 @@ pub(crate) fn paths(data: &IDataObject) -> Option<Vec<PathBuf>> {
 }
 
 #[implement(IDropSource)]
-struct DropSource(Intent);
+struct DropSource {
+    intent: Intent,
+    authority: Option<Rc<Authority>>,
+}
 impl IDropSource_Impl for DropSource_Impl {
-    fn QueryContinueDrag(&self, escape: BOOL, _: MODIFIERKEYS_FLAGS) -> HRESULT {
+    fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+        if let Some(gate) = &self.authority {
+            return gate.query(escape.as_bool(), keys);
+        }
         // Physical button state, including generic release-all, never authorizes
         // a drop. Only the authenticated original gesture can request commit.
         if escape.as_bool() {
-            self.0.cancel();
+            self.intent.cancel();
         }
-        match self.0.status() {
+        match self.intent.status() {
             CANCEL => DRAGDROP_S_CANCEL,
             COMMIT => DRAGDROP_S_DROP,
             _ => S_OK,
         }
     }
-    fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
+    fn GiveFeedback(&self, effect: DROPEFFECT) -> HRESULT {
+        if let Some(gate) = &self.authority {
+            gate.feedback(effect);
+        }
         DRAGDROP_S_USEDEFAULTCURSORS
     }
 }
 
 pub(crate) fn source(intent: &Intent) -> IDropSource {
-    DropSource(intent.clone()).into()
+    DropSource {
+        intent: intent.clone(),
+        authority: None,
+    }
+    .into()
 }
 
 /// The portal is preparatory only. In particular a generic mouse-up cannot

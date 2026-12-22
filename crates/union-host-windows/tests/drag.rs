@@ -6,6 +6,8 @@ mod drag;
 mod file_drop;
 #[path = "drag/gesture.rs"]
 mod gesture;
+#[path = "drag/lane.rs"]
+mod lane;
 #[path = "drag/live.rs"]
 mod live;
 
@@ -21,6 +23,28 @@ use windows::Win32::{
 use windows_core::w;
 
 struct Window(HWND);
+impl Window {
+    fn offscreen() -> Self {
+        // SAFETY: creates an unshown built-in STATIC class window on this STA.
+        Self(unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("Union Offscreen Drag"),
+                WS_POPUP,
+                0,
+                0,
+                64,
+                64,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        })
+    }
+}
 impl Drop for Window {
     fn drop(&mut self) {
         // SAFETY: this test owns the window and stays on its thread.
@@ -35,24 +59,7 @@ fn drag_copy_offscreen_ole_objects() {
     // Only an owned, never-visible window; no OLE modal loop, shell window,
     // native clipboard, or pointer input.
     let sta = drag::OleSta::enter().unwrap();
-    // SAFETY: creates an unshown built-in STATIC class window on this STA.
-    let window = Window(unsafe {
-        CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            w!("STATIC"),
-            w!("Union Offscreen Drag"),
-            WS_POPUP,
-            0,
-            0,
-            64,
-            64,
-            None,
-            None,
-            None,
-            None,
-        )
-        .unwrap()
-    });
+    let window = Window::offscreen();
     let roots = vec![
         PathBuf::from(r"C:\Synthetic\résumé.txt"),
         PathBuf::from(r"C:\Synthetic\資料"),

@@ -9,6 +9,7 @@
 - The drag-only wire binds the authenticated admission, displayed generation, source gesture serial and offer. The receiver separately binds its own current local gesture. For Finder → Explorer, Windows cannot signal readiness until it has applied a position from the current offer, and the Mac must see an acknowledgment of its latest sent position. Later motion invalidates readiness. For Explorer → Finder, readiness comes from the Mac's live local gesture, not a remote position. A wrong generation, mismatched offer or gesture, duplicate release, or late readiness after cancellation does not grant a drop.
 - Offscreen AppKit checks use only an isolated drag board and Copy. A combined Mac check passes verified staging paths from an authenticated, socket-free drag lane to the actual promise adapter, releases it only after the ordered source drop, and checks destination bytes and a cancelled run. It creates neither a Finder drag nor a native drag session.
 - **Windows ARM64 guest evidence (coordinator):** the `3cd1610` offscreen adapter run on union-baseline exited `0` with **4 passed, 0 failed, 1 filtered**. The release `UnionDragProbe.exe` built from `40ba900b`, with its SHA-256 verified inside the same guest, ran `--skip live:: --nocapture` and exited `0` with **5 passed, 0 failed, 1 filtered**, including scroll feedback and offscreen OLE registration. Neither run exercised a live Explorer gesture. The `40ba900b` interactive source diagnostic rerun is still outstanding. These native VM runs do not establish native publication into either shell or paired D1/D2.
+- The combined Windows gate feeds a file and directory verified by the authenticated, socket-free drag lane to Union's actual COM source and data object on an STA. A successful `QueryContinueDrag` drop receipt requires the current applied position, Copy feedback, matching local target, and one live peer release consumed in that callback. The gate never calls `DoDragDrop` or a shell target. An HDROP receipt names verified staging, not files deposited into Explorer. The combined test is cross-linked only until the operator runs it on Windows.
 
 ## Operator-only local probes
 
@@ -23,7 +24,13 @@ $env:CARGO_BUILD_JOBS = '2'
 cargo test --offline --locked --manifest-path crates/union-host-windows/Cargo.toml --target aarch64-pc-windows-msvc --test drag --no-run --message-format=json
 ```
 
-The `compiler-artifact` record for target `drag` identifies the runnable `drag-<hash>.exe` in `executable`. This is the binary to package, not `union-host.exe`. Its Explorer gate is ignored by default. From a normal interactive Windows session, set `$Probe` to that printed or packaged path, then run one mode at a time:
+The `compiler-artifact` record for target `drag` identifies the runnable `drag-<hash>.exe` in `executable`. This is the binary to package, not `union-host.exe`. Set `$Probe` to that printed or packaged path. On Windows ARM64, run the offscreen suite (including `lane::drag_copy_authenticated_lane_to_offscreen_ole_objects`) without launching either Explorer gesture mode:
+
+```powershell
+& $Probe --skip live:: --nocapture
+```
+
+The isolated gate covers explicit release, premature/raw button-up, peer cancellation after release (including between the OLE drop receipt and a later data read), Escape, old generation, revoked admission, destroyed target, changed position, loss of Copy feedback, expired release and late COM callbacks after owner teardown. It reports no destination outcome. The standalone Explorer gate remains ignored by default; when a real native run is approved, run one mode at a time from a normal interactive Windows session:
 
 ```powershell
 $env:UNION_DRAG_PROBE = 'source'
