@@ -1,0 +1,745 @@
+use super::{
+    session::{End, Group, LIMIT, Receipt, Session, Stage, Video},
+    store::{self, Import, Profile, Store},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{self, BufRead, Write},
+    mem,
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError},
+    thread,
+    time::{Duration, Instant},
+};
+use union_core::{video::VideoCodec, wire::CONTROL_ADMISSION_SECONDS};
+
+const MAX_COMMAND: u64 = 256 * 1024;
+const COPY_TIMEOUT: Duration = Duration::from_secs(5);
+const OFF: &str = "Sharing is off. Review again to share.";
+const NO_MAC: &str = "Import Union Desktop.json to add your Mac.";
+const UNCONFIRMED: &str = "Host exit or cleanup not confirmed. Check Task Manager for union-host.exe and check the keyboard and buttons before reopening Union.";
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+enum Request {
+    Import {
+        path: PathBuf,
+    },
+    Accept {},
+    Forget {},
+    Review {
+        codec: VideoCodec,
+        mbps: u8,
+        fps: u8,
+        clipboard: bool,
+    },
+    Start {},
+    Cancel {},
+    Stop {},
+}
+
+// Only newline-terminated requests count. In particular a partial Start at
+// EOF is not consent. Bound the line and the backlog independently.
+fn requests(mut input: impl BufRead, tx: mpsc::SyncSender<Result<Request, &'static str>>) {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match io::Read::take(&mut input, MAX_COMMAND + 1).read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) if line.len() as u64 > MAX_COMMAND || !line.ends_with(b"\n") => {
+                let _ = tx.send(Err("Invalid or incomplete Union request."));
+                return;
+            }
+            Ok(_) => (),
+        }
+        let request = serde_json::from_slice(&line).map_err(|_| "Invalid Union request.");
+        if tx.send(request).is_err() {
+            return;
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Snapshot<'a> {
+    state: &'static str,
+    message: &'a str,
+    mac: String,
+    bind: String,
+    pin: &'a str,
+    reports: &'a str,
+    #[serde(flatten)]
+    video: Video,
+    clipboard: bool,
+    remaining: u8,
+    saved: bool,
+}
+
+impl<'a> Snapshot<'a> {
+    fn new(
+        state: &'static str,
+        message: &'a str,
+        profile: Option<&'a Profile>,
+        folder: Option<&'a Path>,
+        video: Video,
+        group: Option<Group>,
+    ) -> Self {
+        Self {
+            state,
+            message,
+            mac: profile.map(|p| p.mac.to_string()).unwrap_or_default(),
+            bind: profile.map(|p| p.bind.to_string()).unwrap_or_default(),
+            pin: profile.map_or("", |p| &p.pin),
+            reports: folder.and_then(Path::to_str).unwrap_or_default(),
+            video: group.map_or(video, |g| g.video),
+            clipboard: group.is_some_and(|g| g.clipboard),
+            remaining: group.map_or(LIMIT, |g| g.remaining),
+            saved: profile.is_some(),
+        }
+    }
+
+    fn send(&self, out: &mut impl Write) -> io::Result<()> {
+        serde_json::to_writer(&mut *out, self)?;
+        out.write_all(b"\n")?;
+        out.flush()
+    }
+}
+
+struct CopyJob {
+    group: Group,
+    stopped: bool,
+    end: End,
+    started: Instant,
+    done: Receiver<io::Result<()>>,
+}
+
+impl CopyJob {
+    fn start(group: Group, stopped: bool, receipt: Receipt, dir: PathBuf) -> io::Result<Self> {
+        let (tx, done) = mpsc::sync_channel(1);
+        thread::Builder::new().spawn(move || {
+            let _ = tx.send(store::save(&dir, receipt.shared_name, &receipt.log));
+        })?;
+        Ok(Self {
+            group,
+            stopped,
+            end: receipt.end,
+            started: Instant::now(),
+            done,
+        })
+    }
+
+    fn time_left(&self) -> Duration {
+        COPY_TIMEOUT.saturating_sub(self.started.elapsed())
+    }
+}
+
+enum Phase {
+    Idle,
+    Import(Import),
+    Review(Group),
+    Host(Group, Session),
+    Copy(CopyJob),
+    Fatal,
+}
+
+struct Controller {
+    store: Store,
+    downloads: Option<PathBuf>,
+    eligible: fn() -> bool,
+    profile: Option<Profile>,
+    video: Video,
+    // Only an explicitly selected folder, never a field in any saved file.
+    shared: Option<PathBuf>,
+    // Stop never waits for network I/O. Do not race an abandoned write with
+    // another import while this process is still finishing it.
+    abandoned: Option<Receiver<io::Result<()>>>,
+    phase: Phase,
+}
+
+impl Controller {
+    fn open(
+        store: Store,
+        downloads: Option<PathBuf>,
+        eligible: fn() -> bool,
+    ) -> (Self, &'static str) {
+        let (profile, mut message) = match store.profile() {
+            Ok(Some(p)) => (
+                Some(p),
+                "Sharing is off. Review the Mac and settings to share.",
+            ),
+            Ok(None) => (None, NO_MAC),
+            Err(reason) => (None, reason),
+        };
+        let video = store.video().unwrap_or_else(|_| {
+            message = "Saved video settings are invalid. Using H.264, 24 Mbps, 60 fps.";
+            Video::default()
+        });
+        (
+            Self {
+                store,
+                downloads,
+                eligible,
+                profile,
+                video,
+                shared: None,
+                abandoned: None,
+                phase: Phase::Idle,
+            },
+            message,
+        )
+    }
+
+    fn snapshot<'a>(&'a self, message: &'a str) -> Snapshot<'a> {
+        let (state, group) = match &self.phase {
+            Phase::Idle => ("idle", None),
+            Phase::Import(candidate) => {
+                return Snapshot::new(
+                    "import",
+                    message,
+                    Some(&candidate.profile),
+                    Some(&candidate.folder),
+                    self.video,
+                    None,
+                );
+            }
+            Phase::Review(group) => ("review", Some(*group)),
+            Phase::Host(group, session) => {
+                let state = match session.stage {
+                    Stage::Starting => "starting",
+                    Stage::Ready => "ready",
+                    Stage::Connected => "connected",
+                    Stage::Saving => "saving",
+                    Stage::Stopping => "stopping",
+                };
+                (state, Some(*group))
+            }
+            Phase::Copy(copy) => ("saving", Some(copy.group)),
+            Phase::Fatal => ("fatal", None),
+        };
+        let mut result = Snapshot::new(
+            state,
+            message,
+            self.profile.as_ref(),
+            self.shared.as_deref(),
+            self.video,
+            group,
+        );
+        if !result.saved && matches!(self.phase, Phase::Idle) {
+            result.saved = self.store.has_saved_files();
+        }
+        result
+    }
+
+    fn import(&mut self, path: &Path) -> Result<String, &'static str> {
+        if self
+            .abandoned
+            .as_ref()
+            .is_some_and(|job| matches!(job.try_recv(), Err(TryRecvError::Empty)))
+        {
+            return Err(
+                "The previous shared report is still pending. Only local reports are available.",
+            );
+        }
+        self.abandoned = None;
+        let downloads = self
+            .downloads
+            .as_deref()
+            .ok_or("Cannot locate Downloads.")?;
+        let candidate = Import::read(path, downloads)?;
+        let p = &candidate.profile;
+        let message = format!(
+            "Save this Mac for your Windows account, replacing any saved Mac?\n\nThis PC: {}\nMac: {}\n\nIndependently compare the full Mac fingerprint:\n{}\n{}\n\nThis saves the public certificate, not permission to share. If you approve sharing, also copy diagnostics to this folder for this launch only:\n{}",
+            p.bind,
+            p.mac,
+            &p.pin[..32],
+            &p.pin[32..],
+            candidate.folder.display()
+        );
+        self.phase = Phase::Import(candidate);
+        Ok(message)
+    }
+
+    fn review(&mut self, video: Video, clipboard: bool) -> Result<String, &'static str> {
+        let p = self.profile.as_ref().ok_or(NO_MAC)?;
+        self.store.peer(p)?;
+        let group = Group::review(video, clipboard)?;
+        let text = if clipboard {
+            "New plain text copied in ANY app, including passwords, can replace either clipboard. The Mac must opt in each time."
+        } else {
+            "Clipboard sharing is off."
+        };
+        let mut message = format!(
+            "Allow this Mac to view your entire built-in display and control the keyboard and mouse?\n\nThis PC: {}\nMac: {}\nVerify the full Mac fingerprint independently:\n{}\n{}\n\nVideo: {video}\n{text}\n\nStay present. Up to {LIMIT} sessions, including reconnects after clean disconnects. The Mac must approve each session and connect within {CONTROL_ADMISSION_SECONDS} seconds each time. Stop or close Union to end access.\n\nSave diagnostics locally in:\n{}",
+            p.bind,
+            p.mac,
+            &p.pin[..32],
+            &p.pin[32..],
+            self.store.local.display()
+        );
+        if let Some(dir) = &self.shared {
+            use std::fmt::Write;
+            write!(
+                message,
+                "\nAlso replace Windows Trial.txt and Windows Listener.txt in:\n{}",
+                dir.display()
+            )
+            .unwrap();
+        }
+        self.phase = Phase::Review(group);
+        Ok(message)
+    }
+
+    fn next(&mut self, group: Group) -> Result<String, &'static str> {
+        let profile = self.profile.as_ref().ok_or(NO_MAC)?;
+        let peer = self.store.peer(profile)?;
+        if group.remaining == LIMIT {
+            self.store.remember(group.video)?;
+            self.video = group.video;
+        }
+        if !(self.eligible)() {
+            return Err("Use a non-administrator session with only the built-in panel active.");
+        }
+        let session = Session::start(profile, &peer, group, self.store.local.clone())?;
+        self.phase = Phase::Host(group, session);
+        Ok("Wait for Ready before connecting on your Mac.".into())
+    }
+
+    fn request(&mut self, request: Result<Request, &'static str>) -> Result<String, &'static str> {
+        match &mut self.phase {
+            Phase::Host(_, session) => {
+                if matches!(request, Ok(Request::Stop {}) | Err(_)) {
+                    session.stop();
+                    return Ok("Waiting for the host to exit and save diagnostics.".into());
+                }
+                return Err("Stop sharing before making changes.");
+            }
+            Phase::Copy(_) => {
+                if matches!(request, Ok(Request::Stop {}) | Err(_)) {
+                    return self.finish_copy(true).unwrap();
+                }
+                return Err("Saving diagnostics. Stop to prevent reconnects.");
+            }
+            _ => (),
+        }
+        // A confirmation is single-use. Cancel, malformed input, a new
+        // command and a failed start all invalidate the old dialog.
+        let pending = mem::replace(&mut self.phase, Phase::Idle);
+        match (request?, pending) {
+            (Request::Import { path }, Phase::Idle) => self.import(&path),
+            (Request::Accept {}, Phase::Import(candidate)) => {
+                if let Err(reason) = self.store.accept(&candidate) {
+                    self.profile = self.store.profile().ok().flatten();
+                    self.shared = None;
+                    return Err(reason);
+                }
+                self.profile = Some(candidate.profile);
+                self.shared = Some(candidate.folder);
+                Ok("Mac saved. Sharing is off.".into())
+            }
+            (Request::Forget {}, Phase::Idle) => {
+                self.profile = None;
+                self.shared = None;
+                self.video = Video::default();
+                self.store.forget()?;
+                Ok(
+                    "Saved Mac and video settings removed. Reports and pairing credentials remain."
+                        .into(),
+                )
+            }
+            (
+                Request::Review {
+                    codec,
+                    mbps,
+                    fps,
+                    clipboard,
+                },
+                Phase::Idle,
+            ) => self.review(Video { codec, mbps, fps }, clipboard),
+            (Request::Start {}, Phase::Review(group)) => self.next(group),
+            (Request::Cancel {} | Request::Stop {}, _) => {
+                Ok(if self.profile.is_some() { OFF } else { NO_MAC }.into())
+            }
+            _ => Err("No matching approval. Review again to continue."),
+        }
+    }
+
+    fn complete(
+        &mut self,
+        group: Group,
+        end: End,
+        stopped: bool,
+        copy_failed: bool,
+    ) -> Result<String, &'static str> {
+        if !copy_failed && let Some(next) = group.reconnect(end, stopped) {
+            return self.next(next);
+        }
+        let reason = match end {
+            End::Disconnected if stopped || copy_failed => OFF,
+            End::Disconnected => "All approved sessions have ended. Review again to share.",
+            End::ListenerInterrupted if stopped => OFF,
+            End::ListenerInterrupted => "Listener interrupted. See Last Listener.txt.",
+            End::Failed(reason) => reason,
+            End::Unconfirmed => {
+                self.phase = Phase::Fatal;
+                UNCONFIRMED
+            }
+        };
+        if copy_failed {
+            self.shared = None;
+            return Ok(format!(
+                "{reason} Shared copy not confirmed. The local report is in {}. Import the profile again for shared reports.",
+                self.store.local.display()
+            ));
+        }
+        Ok(reason.into())
+    }
+
+    fn save_copy(
+        &mut self,
+        group: Group,
+        stopped: bool,
+        receipt: Receipt,
+    ) -> Result<String, &'static str> {
+        let end = receipt.end;
+        let Some(dir) = self.shared.clone() else {
+            return self.complete(group, end, stopped, false);
+        };
+        let Ok(job) = CopyJob::start(group, stopped, receipt, dir) else {
+            return self.complete(group, end, stopped, true);
+        };
+        self.phase = Phase::Copy(job);
+        Ok("Saved locally. Copying diagnostics to the selected folder.".into())
+    }
+
+    fn finish_copy(&mut self, stop: bool) -> Option<Result<String, &'static str>> {
+        let Phase::Copy(job) = &self.phase else {
+            unreachable!()
+        };
+        let result = job.done.try_recv();
+        let pending = matches!(result, Err(TryRecvError::Empty));
+        if pending && !stop && !job.time_left().is_zero() {
+            return None;
+        }
+        let Phase::Copy(job) = mem::replace(&mut self.phase, Phase::Idle) else {
+            unreachable!()
+        };
+        if pending {
+            self.abandoned = Some(job.done);
+        }
+        Some(self.complete(
+            job.group,
+            job.end,
+            stop || job.stopped,
+            !matches!(result, Ok(Ok(()))),
+        ))
+    }
+
+    fn advance(&mut self) -> Option<Result<String, &'static str>> {
+        match &mut self.phase {
+            Phase::Host(_, session) => {
+                let finished = session.finished();
+                if session.advance() {
+                    let message = match session.stage {
+                        Stage::Ready => "Connect on the Mac within two minutes. Stop ends access.",
+                        Stage::Connected => "Stop ends control and prevents reconnects.",
+                        Stage::Saving => "Host exited. Saving local diagnostics.",
+                        Stage::Starting | Stage::Stopping => unreachable!(),
+                    };
+                    return Some(Ok(message.into()));
+                }
+                if !finished {
+                    return None;
+                }
+                let Phase::Host(group, session) = mem::replace(&mut self.phase, Phase::Idle) else {
+                    unreachable!()
+                };
+                let stopped = session.stage == Stage::Stopping;
+                Some(match session.finish() {
+                    Ok(receipt) => self.save_copy(group, stopped, receipt),
+                    Err(end) => self.complete(group, end, stopped, false),
+                })
+            }
+            Phase::Copy(_) => self.finish_copy(false),
+            _ => None,
+        }
+    }
+
+    fn serve(
+        &mut self,
+        commands: Receiver<Result<Request, &'static str>>,
+        out: &mut impl Write,
+    ) -> io::Result<()> {
+        loop {
+            let result = if matches!(self.phase, Phase::Host(..) | Phase::Copy(_)) {
+                match commands.recv_timeout(Duration::from_millis(50)) {
+                    Ok(cmd) => self.request(cmd),
+                    Err(RecvTimeoutError::Disconnected) => break,
+                    Err(RecvTimeoutError::Timeout) => match self.advance() {
+                        Some(result) => result,
+                        None => continue,
+                    },
+                }
+            } else {
+                let Ok(cmd) = commands.recv() else { break };
+                self.request(cmd)
+            };
+            let message = result.as_deref().unwrap_or_else(|e| e);
+            self.snapshot(message).send(out)?;
+            if matches!(self.phase, Phase::Fatal) {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        // The UI closes its pipe rather than waiting for an acknowledgement.
+        // Revoke first, reap and save locally. A previously approved copy may
+        // finish within its normal deadline, but cannot hold the host open.
+        let job = match mem::replace(&mut self.phase, Phase::Idle) {
+            Phase::Host(group, mut session) => {
+                session.stop();
+                let (Ok(receipt), Some(dir)) = (session.finish(), self.shared.take()) else {
+                    return;
+                };
+                let Ok(job) = CopyJob::start(group, true, receipt, dir) else {
+                    return;
+                };
+                job
+            }
+            Phase::Copy(job) => job,
+            _ => return,
+        };
+        let _ = job.done.recv_timeout(job.time_left());
+    }
+}
+
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub(super) fn run() -> std::process::ExitCode {
+    use super::{ordinary, panel};
+    use std::{env, os::windows::io::AsRawHandle, process::ExitCode};
+    use windows::Win32::{
+        Foundation::{HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, SetHandleInformation},
+        Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType},
+    };
+
+    fn pipe(stream: &impl AsRawHandle) -> bool {
+        let handle = HANDLE(stream.as_raw_handle());
+        // SAFETY: borrowed process stdio. Do not pass the UI's pipes through
+        // to the host; its stdin and stdout are a separate protocol.
+        unsafe {
+            GetFileType(handle) == FILE_TYPE_PIPE
+                && SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)).is_ok()
+        }
+    }
+
+    if !pipe(&io::stdin()) || !pipe(&io::stdout()) {
+        return ExitCode::from(2);
+    }
+    let mut out = io::stdout().lock();
+    let launch = || {
+        if !ordinary::ordinary_process() {
+            return Err("Open Union normally from Start, not as administrator.");
+        }
+        let local = env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .ok_or("Cannot locate local app data.")?
+            .join("Union");
+        let store = Store::open(local)?;
+        let downloads = env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Downloads"));
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .spawn(move || requests(io::stdin().lock(), tx))
+            .map_err(|_| "Cannot monitor the Union window.")?;
+        let (controller, message) = Controller::open(store, downloads, || {
+            ordinary::ordinary_process() && panel::single_internal()
+        });
+        Ok((controller, message, rx))
+    };
+    let (mut controller, message, rx) = match launch() {
+        Ok(ready) => ready,
+        Err(reason) => {
+            let _ =
+                Snapshot::new("fatal", reason, None, None, Video::default(), None).send(&mut out);
+            return ExitCode::FAILURE;
+        }
+    };
+    if controller.snapshot(message).send(&mut out).is_err()
+        || controller.serve(rx, &mut out).is_err()
+        || matches!(controller.phase, Phase::Fatal)
+    {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use store::tests::Setup;
+
+    // Run the real framing, approvals and persistence with no native eligibility.
+    fn transcript(setup: &Setup, commands: &[Value]) -> Vec<Value> {
+        let (mut controller, message) =
+            Controller::open(setup.store(), Some(setup.0.clone()), || false);
+        let mut output = Vec::new();
+        controller.snapshot(message).send(&mut output).unwrap();
+        let mut input = Vec::new();
+        for cmd in commands {
+            serde_json::to_writer(&mut input, cmd).unwrap();
+            input.extend_from_slice(b"\r\n");
+        }
+        let (tx, rx) = mpsc::sync_channel(commands.len());
+        requests(input.as_slice(), tx);
+        controller.serve(rx, &mut output).unwrap();
+        serde_json::Deserializer::from_slice(&output)
+            .into_iter::<Value>()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn import_requires_its_own_confirmation_before_replacing_a_saved_mac() {
+        let setup = Setup::new("import-confirmation");
+        let import = json!({"op":"import","path":setup.profile()});
+        let cancel = json!({"op":"cancel"});
+        let accept = json!({"op":"accept"});
+        let snapshots = transcript(&setup, &[import.clone(), cancel.clone(), accept.clone()]);
+        assert_eq!(snapshots[1]["state"], "import");
+        assert_eq!(snapshots[2]["mac"], "");
+        assert_eq!(snapshots[3]["pin"], "");
+        assert!(setup.store().profile().unwrap().is_none());
+
+        let first = transcript(&setup, &[import.clone(), accept.clone()]);
+        let original = &first[2]["pin"];
+        assert_eq!(first[2]["state"], "idle");
+        assert_eq!(first[2]["reports"], json!(setup.0));
+        let other = Setup::new("substitute-mac");
+        let replacement = store::Import::read(&other.profile(), &other.0).unwrap();
+        store::save(
+            &setup.0,
+            "mac.union-peer",
+            &std::fs::read(other.0.join("mac.union-peer")).unwrap(),
+        )
+        .unwrap();
+        store::save(
+            &setup.0,
+            "Desktop.json",
+            &serde_json::to_vec(&replacement.profile).unwrap(),
+        )
+        .unwrap();
+        let second = transcript(&setup, &[import, cancel, accept]);
+        assert_ne!(second[1]["pin"], *original);
+        assert_eq!(second[2]["pin"], *original);
+        assert_eq!(second[3]["pin"], *original);
+        assert_eq!(second[3]["reports"], "");
+    }
+
+    #[test]
+    fn incomplete_forget_allows_cleanup_but_never_starts_with_an_unverified_mac() {
+        let setup = Setup::new("incomplete-forget");
+        let store = setup.store();
+        store
+            .accept(&Import::read(&setup.profile(), &setup.0).unwrap())
+            .unwrap();
+        let blocked = store.local.join("Video.json");
+        std::fs::create_dir(&blocked).unwrap();
+        drop(store);
+        let forget = json!({"op":"forget"});
+        let failed = transcript(&setup, std::slice::from_ref(&forget));
+        assert_eq!(failed[1]["saved"], true);
+        assert_eq!(failed[1]["mac"], "");
+        assert_eq!(failed[1]["state"], "idle");
+        std::fs::remove_dir(&blocked).unwrap();
+        let remaining = setup.store().local.join("Video.json");
+        std::fs::write(&remaining, b"unreadable").unwrap();
+        let retry = transcript(&setup, &[forget]);
+        assert_eq!(retry[0]["saved"], true);
+        assert_eq!(retry[1]["saved"], false);
+        assert!(!remaining.exists());
+    }
+
+    #[test]
+    fn only_confirmed_video_is_remembered_and_start_cannot_replay() {
+        let setup = Setup::new("review-confirmation");
+        let review = json!({"op":"review","codec":"hevc","mbps":16,"fps":30,"clipboard":true});
+        let start = json!({"op":"start"});
+        let results = transcript(
+            &setup,
+            &[
+                json!({"op":"import","path":setup.profile()}),
+                json!({"op":"accept"}),
+                review.clone(),
+                json!({"op":"cancel"}),
+                start.clone(),
+            ],
+        );
+        assert_eq!(results[3]["state"], "review");
+        let consent = results[3]["message"].as_str().unwrap();
+        assert!(consent.contains("passwords"));
+        assert!(consent.contains("Windows Trial.txt"));
+        assert!(consent.contains("HEVC · 16 Mbps · 30 fps"));
+        assert_eq!(results[4]["clipboard"], false);
+        assert_eq!(results[5]["state"], "idle");
+        assert_eq!(setup.store().video().unwrap(), Video::default());
+
+        let approved = transcript(&setup, &[review, start.clone(), start]);
+        assert_eq!(approved[1]["reports"], "");
+        assert_eq!(approved[1]["clipboard"], true);
+        assert_eq!(approved[2]["state"], "idle");
+        assert_eq!(approved[2]["clipboard"], false);
+        assert_ne!(approved[2]["message"], approved[3]["message"]);
+        let reopened = transcript(&setup, &[json!({"op":"forget"})]);
+        assert_eq!(reopened[0]["codec"], "hevc");
+        assert_eq!(reopened[0]["mbps"], 16);
+        assert_eq!(reopened[0]["fps"], 30);
+        assert_eq!(reopened[0]["clipboard"], false);
+        assert_eq!(reopened[1]["mac"], "");
+        let store = setup.store();
+        assert_eq!(store.video().unwrap(), Video::default());
+        assert!(store.profile().unwrap().is_none());
+    }
+
+    #[test]
+    fn truncated_and_extra_field_requests_cannot_grant_control() {
+        for invalid in [
+            br#"{"op":"start"}"#.as_slice(),
+            b"{\"op\":\"start\",\"clipboard\":true}\n",
+            b"{\"op\":\"review\",\"codec\":\"h264\",\"mbps\":24,\"fps\":60}\n",
+        ] {
+            let (tx, rx) = mpsc::sync_channel(1);
+            requests(invalid, tx);
+            assert!(rx.recv().unwrap().is_err());
+        }
+    }
+
+    #[test]
+    fn stop_during_a_failed_shared_copy_ends_the_group_and_clears_the_destination() {
+        let setup = Setup::new("bad-copy");
+        let (mut controller, _) = Controller::open(setup.store(), None, || false);
+        controller.shared = Some(setup.profile()); // A file, never a directory.
+        let group = Group::review(Video::default(), true).unwrap();
+        controller
+            .save_copy(
+                group,
+                false,
+                Receipt {
+                    end: End::Disconnected,
+                    shared_name: "Windows Trial.txt",
+                    log: b"admitted".to_vec(),
+                },
+            )
+            .unwrap();
+        let result = controller.request(Ok(Request::Stop {})).unwrap();
+        let snapshot = controller.snapshot(&result);
+        assert_eq!(snapshot.state, "idle");
+        assert!(!snapshot.clipboard);
+        assert_eq!(snapshot.reports, "");
+        assert!(snapshot.message.contains("not confirmed"));
+        if let Some(job) = controller.abandoned.take() {
+            assert!(job.recv().unwrap().is_err());
+        }
+    }
+}

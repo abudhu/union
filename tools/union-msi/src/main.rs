@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 mod installer;
+mod payload;
 
 fn run() -> Result<(), Box<dyn Error>> {
     let mut args = env::args_os().skip(1);

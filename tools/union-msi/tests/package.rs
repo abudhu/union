@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
@@ -32,13 +33,91 @@ fn image(subsystem: u16) -> [u8; 1024] {
     data
 }
 
+fn dll() -> [u8; 1024] {
+    let mut data = image(pe::IMAGE_SUBSYSTEM_WINDOWS_CUI);
+    data[0x96..0x98]
+        .copy_from_slice(&(pe::IMAGE_FILE_EXECUTABLE_IMAGE | pe::IMAGE_FILE_DLL).to_le_bytes());
+    data
+}
+
+// AnyCPU projections use PE32/i386 with an IL-only CLR header, not ARM64.
+fn projection(flags: u32) -> [u8; 1024] {
+    let mut data = dll();
+    data[0x84..0x86].copy_from_slice(&pe::IMAGE_FILE_MACHINE_I386.to_le_bytes());
+    let optional = &mut data[0x98..];
+    optional[..2].copy_from_slice(&pe::IMAGE_NT_OPTIONAL_HDR32_MAGIC.to_le_bytes());
+    optional[92] = 16;
+    let clr = 96 + pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR * 8;
+    optional[clr..clr + 4].copy_from_slice(&0x1000_u32.to_le_bytes());
+    optional[clr + 4] = 72;
+    data[512] = 72;
+    data[528..532].copy_from_slice(&flags.to_le_bytes());
+    data
+}
+
+const NATIVE: &[&str] = &[
+    "UI/coreclr.dll",
+    "UI/hostpolicy.dll",
+    "UI/hostfxr.dll",
+    "UI/System.Private.CoreLib.dll",
+    "UI/Microsoft.ui.xaml.dll",
+    "UI/Microsoft.UI.Xaml.Controls.dll",
+    "UI/Microsoft.Internal.FrameworkUdk.dll",
+    "UI/Microsoft.Windows.SDK.NET.dll",
+    "UI/WinRT.Runtime.dll",
+    "UI/Microsoft.InteractiveExperiences.Projection.dll",
+    "UI/Microsoft.Windows.Storage.Pickers.Projection.dll",
+    "UI/Microsoft.WindowsAppRuntime.dll",
+];
+
+const RESOURCES: &[(&str, &[u8])] = &[
+    ("UI/Union.ico", b"icon"),
+    ("UI/Union.deps.json", b"{}"),
+    ("UI/Union.runtimeconfig.json", b"{}"),
+    ("UI/Microsoft.UI.Xaml.Controls.pri", b"controls"),
+    ("UI/resources.pri", b"merged"),
+    ("UI/Microsoft.UI.pri", b"ui"),
+    ("UI/Microsoft.WindowsAppRuntime.pri", b"runtime"),
+    ("UI/en-US/Microsoft.ui.xaml.dll.mui", b"English"),
+    ("UI/fr-FR/Microsoft.ui.xaml.dll.mui", b"French"),
+    (
+        "UI/Microsoft.UI.Xaml/Assets/NoiseAsset_256x256_PNG.png",
+        b"noise",
+    ),
+];
+
 fn payload() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("UI")).unwrap();
     for (name, subsystem) in [
-        ("Union.exe", pe::IMAGE_SUBSYSTEM_WINDOWS_GUI),
+        ("UI/Union.exe", pe::IMAGE_SUBSYSTEM_WINDOWS_GUI),
         ("union-host.exe", pe::IMAGE_SUBSYSTEM_WINDOWS_CUI),
+        ("union-desktop.exe", pe::IMAGE_SUBSYSTEM_WINDOWS_CUI),
+        ("UI/createdump.exe", pe::IMAGE_SUBSYSTEM_WINDOWS_CUI),
     ] {
-        fs::write(dir.path().join(name), image(subsystem)).unwrap();
+        fs::write(root.join(name), image(subsystem)).unwrap();
+    }
+    for name in NATIVE {
+        fs::write(root.join(name), dll()).unwrap();
+    }
+    let mut managed = image(pe::IMAGE_SUBSYSTEM_WINDOWS_GUI);
+    let clr = 0x98 + 112 + pe::IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR * 8;
+    managed[clr..clr + 4].copy_from_slice(&0x1000_u32.to_le_bytes());
+    managed[clr + 4..clr + 8].copy_from_slice(&72u32.to_le_bytes());
+    managed[512] = 72;
+    managed[528] = pe::COMIMAGE_FLAGS_ILONLY as u8;
+    managed[532..536].copy_from_slice(&0x0600_0001_u32.to_le_bytes());
+    fs::write(root.join("UI/Union.dll"), managed).unwrap();
+    fs::write(
+        root.join("UI/Microsoft.WinUI.dll"),
+        projection(pe::COMIMAGE_FLAGS_ILONLY),
+    )
+    .unwrap();
+    for (name, data) in RESOURCES {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
     }
     dir
 }
@@ -67,10 +146,34 @@ fn find<'a>(rows: &'a [Row], column: &str, value: &str) -> &'a Row {
         .unwrap_or_else(|| panic!("missing {column} = {value}"))
 }
 
+fn long_name(value: &Value) -> &str {
+    value.as_str().unwrap().split_once('|').unwrap().1
+}
+
+fn install_path(dirs: &[Row], directory: &Value, name: &str) -> String {
+    let mut segments = vec![name];
+    let mut id = directory;
+    while id.as_str() != Some("INSTALLDIR") {
+        let dir = find(dirs, "Directory", id.as_str().unwrap());
+        segments.push(long_name(&dir["DefaultDir"]));
+        id = &dir["Directory_Parent"];
+    }
+    segments.reverse();
+    segments.join("/")
+}
+
 #[test]
-fn installs_only_the_two_arm64_images_and_links_the_gui() {
+fn installs_the_complete_runtime_tree_and_links_only_the_gui() {
     let dir = payload();
-    fs::write(dir.path().join("private.union-peer"), b"not a payload").unwrap();
+    let long = format!(
+        "UI/runtimes/win-arm64/native/{}/Library.dll",
+        "a".repeat(120)
+    );
+    let path = dir.path().join(&long);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut library = Vec::from(dll());
+    library.resize(70_000, 0xa5); // span multiple MSZIP blocks
+    fs::write(path, library).unwrap();
     let out = dir.path().join("Union.msi");
     let result = build(dir.path(), &out);
     assert!(
@@ -119,27 +222,67 @@ fn installs_only_the_two_arm64_images_and_links_the_gui() {
         .flat_map(|folder| folder.file_entries())
         .map(|member| member.name());
     let components = rows(&mut package, "Component");
+    let features = rows(&mut package, "FeatureComponents");
     let mut files = rows(&mut package, "File");
     files.sort_by_key(|file| file["Sequence"].as_int());
-    assert_eq!(files.len(), 2);
+    let mut expected: HashSet<_> = [
+        "union-host.exe",
+        "union-desktop.exe",
+        "UI/Union.exe",
+        "UI/createdump.exe",
+        "UI/Union.dll",
+        "UI/Microsoft.WinUI.dll",
+        &long,
+    ]
+    .into_iter()
+    .chain(NATIVE.iter().copied())
+    .chain(RESOURCES.iter().map(|(name, _)| *name))
+    .collect();
+    assert_eq!(files.len(), expected.len());
+    assert_eq!(media["LastSequence"].as_int(), Some(files.len() as i32));
     assert!(members.eq(files.iter().map(|file| file["File"].as_str().unwrap())));
-    for name in ["Union.exe", "union-host.exe"] {
-        let suffix = format!("|{name}");
-        let file = files
-            .iter()
-            .find(|row| row["FileName"].as_str().unwrap().ends_with(&suffix))
-            .unwrap();
-        let component = find(&components, "Component", file["Component_"].as_str().unwrap());
+    assert_eq!(components.len(), files.len() + 1);
+    let mut guids = HashSet::new();
+    for component in &components {
+        assert!(guids.insert(component["ComponentId"].as_str().unwrap()));
+        find(
+            &features,
+            "Component_",
+            component["Component"].as_str().unwrap(),
+        );
+    }
+    for file in files {
+        let component = find(
+            &components,
+            "Component",
+            file["Component_"].as_str().unwrap(),
+        );
         assert_eq!(component["Attributes"], Value::Int(256)); // 64-bit file key path
-        assert_eq!(component["Directory_"].as_str(), Some("INSTALLDIR"));
         assert_eq!(component["KeyPath"], file["File"]);
+        let path = install_path(
+            &dirs,
+            &component["Directory_"],
+            long_name(&file["FileName"]),
+        );
+        assert!(expected.remove(path.as_str()), "unexpected file {path}");
         let id = file["File"].as_str().unwrap();
-        if name == "Union.exe" {
+        if path == "UI/Union.exe" {
             assert_eq!(shortcut["Target"], Value::Str(format!("[#{id}]")));
+            assert_eq!(shortcut["WkDir"], component["Directory_"]);
+            // Moving the launcher from the 0.2.0 root changes its key path.
+            assert_ne!(
+                component["ComponentId"].as_str(),
+                Some("{239A7213-0AB0-5D8A-85E8-E0902FC73B8A}")
+            );
+        } else if path == "union-host.exe" {
+            assert_eq!(
+                component["ComponentId"].as_str(),
+                Some("{E5249B38-3B45-5F18-A872-7ED395DD0BFB}")
+            );
         }
         let mut bytes = Vec::new();
         cab.read_file(id).unwrap().read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, fs::read(dir.path().join(name)).unwrap());
+        assert_eq!(bytes, fs::read(dir.path().join(path)).unwrap());
     }
 }
 
@@ -149,11 +292,16 @@ fn machine_install_can_be_removed_or_upgraded_but_not_downgraded() {
     let out = dir.path().join("Union.msi");
     assert!(build(dir.path(), &out).status.success());
     let mut package = msi::open(out).unwrap();
+    let package_code = package.summary_info().uuid().unwrap();
     let props = rows(&mut package, "Property");
     let value = |key| find(&props, "Property", key)["Value"].as_str().unwrap();
     assert_eq!(value("ALLUSERS"), "1");
     assert_eq!(value("ProductName"), "Union");
     assert_eq!(value("ProductVersion"), env!("CARGO_PKG_VERSION"));
+    assert_ne!(
+        value("ProductCode"),
+        "{44427C12-15F4-5FFA-AB45-C64479A00B5C}"
+    ); // 0.2.0
     assert_eq!(
         value("UpgradeCode"),
         "{7A74680A-4A3E-5E0F-919E-33905CA19850}"
@@ -172,7 +320,9 @@ fn machine_install_can_be_removed_or_upgraded_but_not_downgraded() {
     assert_eq!(newer["VersionMax"], Value::Null);
     let older = find(&upgrades, "ActionProperty", "OLDPRODUCTFOUND");
     assert_eq!(older["VersionMax"].as_str(), Some(value("ProductVersion")));
-    assert_eq!(older["Attributes"].as_int().unwrap() & 2, 0);
+    assert_eq!(older["VersionMin"], Value::Null);
+    assert_eq!(older["Remove"], Value::Null);
+    assert_eq!(older["Attributes"].as_int().unwrap() & 6, 0); // remove; don't ignore failure
     let conditions = rows(&mut package, "LaunchCondition");
     find(&conditions, "Condition", "NOT NEWERVERSIONDETECTED");
     let actions = rows(&mut package, "InstallExecuteSequence");
@@ -190,6 +340,17 @@ fn machine_install_can_be_removed_or_upgraded_but_not_downgraded() {
     ] {
         assert!(seq(action) < seq("InstallFinalize"));
     }
+
+    let second = tempfile::tempdir().unwrap();
+    let rebuilt = second.path().join("Union.msi");
+    assert!(build(payload().path(), &rebuilt).status.success());
+    let mut rebuilt = msi::open(rebuilt).unwrap();
+    assert_ne!(rebuilt.summary_info().uuid(), Some(package_code));
+    let properties = rows(&mut rebuilt, "Property");
+    assert_eq!(
+        find(&properties, "Property", "ProductCode")["Value"].as_str(),
+        Some(value("ProductCode"))
+    );
 }
 
 #[test]
@@ -200,6 +361,7 @@ fn refuses_existing_output_and_bad_images_without_publishing() {
     assert!(!build(dir.path(), &out).status.success());
     assert_eq!(fs::read(&out).unwrap(), b"keep");
     let out = dir.path().join("new.msi");
+    fs::remove_file(dir.path().join("existing.msi")).unwrap();
     let gui = image(pe::IMAGE_SUBSYSTEM_WINDOWS_GUI);
     let mut x64 = gui;
     x64[0x84..0x86].copy_from_slice(&pe::IMAGE_FILE_MACHINE_AMD64.to_le_bytes());
@@ -212,12 +374,111 @@ fn refuses_existing_output_and_bad_images_without_publishing() {
         &gui[..1023],
         &image(pe::IMAGE_SUBSYSTEM_WINDOWS_CUI),
     ] {
-        fs::write(dir.path().join("Union.exe"), bad).unwrap();
+        fs::write(dir.path().join("UI/Union.exe"), bad).unwrap();
         assert!(!build(dir.path(), &out).status.success());
         assert!(!out.exists());
     }
-    fs::write(dir.path().join("Union.exe"), gui).unwrap();
-    fs::write(dir.path().join("union-host.exe"), gui).unwrap();
-    assert!(!build(dir.path(), &out).status.success());
-    assert!(!out.exists());
+    fs::write(dir.path().join("UI/Union.exe"), gui).unwrap();
+    for name in ["union-desktop.exe", "union-host.exe"] {
+        let path = dir.path().join(name);
+        fs::write(&path, gui).unwrap();
+        assert!(!build(dir.path(), &out).status.success());
+        assert!(!out.exists());
+        fs::write(path, image(pe::IMAGE_SUBSYSTEM_WINDOWS_CUI)).unwrap();
+    }
+    let managed = dir.path().join("UI/Union.dll");
+    let correct = fs::read(&managed).unwrap();
+    fs::write(&managed, gui).unwrap();
+    assert!(
+        !build(dir.path(), &out).status.success(),
+        "native file instead of managed entry point"
+    );
+    fs::write(managed, correct).unwrap();
+    let path = dir.path().join("UI/Microsoft.WinUI.dll");
+    for bad in [gui, projection(pe::COMIMAGE_FLAGS_32BITREQUIRED)] {
+        fs::write(&path, bad).unwrap();
+        assert!(!build(dir.path(), &out).status.success());
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn refuses_incomplete_runtime_or_unrelated_files() {
+    let dir = payload();
+    let root = dir.path();
+    let out = root.join("Union.msi");
+    for name in NATIVE.iter().copied().chain([
+        "UI/Union.dll",
+        "UI/Union.runtimeconfig.json",
+        "UI/Union.deps.json",
+        "UI/Microsoft.WinUI.dll",
+        "UI/Microsoft.UI.Xaml.Controls.pri",
+        "UI/resources.pri",
+        "union-desktop.exe",
+    ]) {
+        let path = root.join(name);
+        let saved = fs::read(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(!build(root, &out).status.success(), "missing {name}");
+        assert!(!out.exists());
+        fs::write(path, saved).unwrap();
+    }
+    for name in [
+        "Union.exe",
+        "private.union-peer",
+        "UI/private.json",
+        "UI/Union.pdb",
+        "UI/unexpected.exe",
+        "UI/fr-FR/Union Desktop.json",
+        "UI/en-US/private.dll",
+        #[cfg(unix)]
+        "UI/CON.pri",
+        "UI/.hidden.pri",
+    ] {
+        let path = root.join(name);
+        fs::write(&path, b"not runtime data").unwrap();
+        assert!(!build(root, &out).status.success(), "unexpected {name}");
+        assert!(!out.exists());
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_windows_path_aliases_and_too_long_installed_paths() {
+    let dir = payload();
+    let root = dir.path();
+    let out = root.join("Union.msi");
+    let long = format!("UI/{}.pri", "r".repeat(235));
+    for name in ["UI/..\\outside.pri", "UI/info:stream.pri", &long] {
+        let path = root.join(name);
+        fs::write(&path, b"resource").unwrap();
+        assert!(!build(root, &out).status.success(), "invalid path {name}");
+        assert!(!out.exists());
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn never_follows_symlinks_into_or_inside_the_publish_tree() {
+    use std::os::unix::fs::symlink;
+
+    let dir = payload();
+    let root = dir.path();
+    let outside = tempfile::tempdir().unwrap();
+    let out = outside.path().join("Union.msi");
+    let link = outside.path().join("payload");
+    symlink(root, &link).unwrap();
+    assert!(!build(&link, &out).status.success());
+    for name in ["UI", "UI/Union.dll", "UI/fr-FR", "union-host.exe"] {
+        let path = root.join(name);
+        let saved = outside.path().join("saved");
+        fs::rename(&path, &saved).unwrap();
+        symlink(&saved, &path).unwrap();
+        assert!(!build(root, &out).status.success(), "symlink {name}");
+        assert!(!out.exists());
+        fs::remove_file(&path).unwrap();
+        fs::rename(saved, path).unwrap();
+    }
 }

@@ -17,19 +17,32 @@ static double sharp_weight(double t, BOOL chroma) {
     return 0;
 }
 
+// The cubic crosses zero at ~0.93756. Through 15:8 reduction, each half
+// of its positive lobe and each negative lobe spans <2 texels and fits
+// in one linear fetch. Wider kernels need at most one extra pair beyond
+// ceil(span / 2) because of the two sign changes.
+static uint32_t sharp_stride(double step, BOOL chroma) {
+    if (chroma) return (uint32_t)ceil(fmax(1, step));
+    if (step <= 1) return 3;
+    if (step <= 15.0 / 8) return 4;
+    return (uint32_t)ceil(2 * step) + 1;
+}
+
 // Widen the kernel in source pixels when reducing. Pair adjacent coefficients
-// of like sign into one hardware linear fetch. The cubic has two sign changes,
-// so at most one more pair than ceil(span / 2) is needed per output position.
+// of like sign into one hardware linear fetch.
 static void sharp_axis(SharpTap *table, SharpAxis axis, NSUInteger count, double start,
                        double length, double phase, BOOL chroma) {
     double step = length / count, scale = fmax(1, step);
     double radius = (chroma ? 1 : 2) * scale;
     int span = (int)ceil(2 * radius);
     double lo = floor(start) + .5, hi = ceil(start + length) - .5;
+    // Keep the two sides of a fractional stroke distinct for the range limiter.
+    BOOL separateCenter = !chroma && axis.stride == 4;
     SharpTap *row = table + axis.offset;
     for (NSUInteger i = 0; i < count; ++i, row += axis.stride) {
         double center = start + (i + .5) * step + phase - .5;
         int first = (int)floor(center - radius) + 1;
+        int split = separateCenter ? (int)floor(center) + 1 : first;
         double total = 0;
         unsigned n = 0;
         BOOL pending = NO;
@@ -37,7 +50,7 @@ static void sharp_axis(SharpTap *table, SharpAxis axis, NSUInteger count, double
             double w = sharp_weight(fabs(j - center) / scale, chroma);
             if (!w) continue;
             total += w;
-            if (pending && (row[n - 1].weight > 0) == (w > 0)) {
+            if (pending && j != split && (row[n - 1].weight > 0) == (w > 0)) {
                 row[n - 1].weight += w;
                 row[n - 1].position += w / row[n - 1].weight;
                 pending = NO;
@@ -50,7 +63,8 @@ static void sharp_axis(SharpTap *table, SharpAxis axis, NSUInteger count, double
             row[j].position = fmin(hi, fmax(lo, row[j].position));
             row[j].weight /= total;
         }
-        while (n < axis.stride) row[n++] = (SharpTap){lo, 0};
+        // Padding must not contribute unrelated pixels to the shader's extrema.
+        while (n < axis.stride) row[n++] = (SharpTap){row[0].position, 0};
     }
 }
 
@@ -86,11 +100,14 @@ static NSString *const sharp_source = @"#include <metal_stdlib>\n" UNION_MSL(
         device const float2 *xs = taps + axes[0].x + p.x * axes[0].y;
         device const float2 *ys = taps + axes[1].x + p.y * axes[1].y;
         float filtered = 0, base = 0, norm = 0;
+        float low = 1, high = 0;
         for (uint j = 0; j < axes[1].y; ++j) {
             float2 v = ys[j];
             for (uint i = 0; i < axes[0].y; ++i) {
                 float2 u = xs[i];
                 float value = luma.sample(linearPixel, float2(u.x, v.x)).r;
+                low = min(low, value);
+                high = max(high, value);
                 float positive = max(0.0f, u.y) * max(0.0f, v.y);
                 filtered += value * (u.y * v.y);
                 base += value * positive;
@@ -98,7 +115,15 @@ static NSString *const sharp_source = @"#include <metal_stdlib>\n" UNION_MSL(
             }
         }
         base /= norm;
-        float y = (clamp(filtered, base - 0.04f, base + 0.04f) * 255 - 16) / 219;
+        // Recover more cubic detail inside an edge, but allow very little
+        // beyond the sampled luma envelope. Both budgets vanish on flat areas;
+        // even at a high-contrast step ringing is limited to three Y codes.
+        float span = high - low;
+        float detail = 0.14f * span;
+        float halo = min(0.04f * span, 3.0f / 255.0f);
+        float enhanced = clamp(base + 1.4f * (filtered - base),
+                               max(low - halo, base - detail), min(high + halo, base + detail));
+        float y = (enhanced * 255 - 16) / 219;
         xs = taps + axes[2].x + p.x * axes[2].y;
         ys = taps + axes[3].x + p.y * axes[3].y;
         float2 uv = 0;
@@ -163,8 +188,8 @@ static NSString *const sharp_source = @"#include <metal_stdlib>\n" UNION_MSL(
     for (unsigned i = 0; i < 4; ++i) {
         double length = i & 1 ? clean.size.height : clean.size.width;
         NSUInteger pixels = i & 1 ? size.height : size.width;
-        double radius = i < 2 ? 2 * fmax(1, length / pixels) : fmax(1, length / (2 * pixels));
-        axes[i] = (SharpAxis){count, (uint32_t)ceil(radius) + (i < 2)};
+        double step = length / pixels;
+        axes[i] = (SharpAxis){count, i < 2 ? sharp_stride(step, NO) : sharp_stride(step / 2, YES)};
         count += pixels * axes[i].stride;
     }
     NSUInteger bytes = count * sizeof(SharpTap);

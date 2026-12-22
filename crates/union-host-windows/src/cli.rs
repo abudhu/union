@@ -10,6 +10,7 @@ use union_net::{Fingerprint, ShiftTapPair};
 pub const HELP: &str = "union-host --inventory-only [--json]
 union-host --video-capabilities --json
 union-host --codec-benchmark NEW_DIRECTORY
+union-host --h264-gop-benchmark
 union-host --probe [--seconds 10] [--monitor-index N] [--json]
 union-host --synthetic-fixture <new-path.h264> --json
 union-host --synthetic-stream --json
@@ -38,6 +39,8 @@ also opt in and may request only permitted directions.
 disconnects or you press Ctrl+C. It is not a timed trial or a background service.
 --codec-benchmark writes nine independent synthetic hardware trials to a new
 directory. No display capture, network session, pairing or input.
+--h264-gop-benchmark compares H.264 keyframe intervals with synthetic
+GPU input only. No display capture, files, network session or input control.
 --video-capabilities --json inspects local video capabilities without capture,
 input, network, or access to the paired identities.
 No file transfer, desktop recording or software codec fallback.

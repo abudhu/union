@@ -114,7 +114,12 @@ fn desktop_owner_relay_returns_the_real_worker_platform_refusal() {
 #[test]
 fn synthetic_comparison_cannot_be_combined_with_capture_or_launch_a_worker_by_accident() {
     let flag = "--codec-benchmark";
+    let gop = "--h264-gop-benchmark";
     for args in [
+        &[gop, "--probe"][..],
+        &["--video-capabilities", gop],
+        &[gop, flag, "results"],
+        &["--union-desktop-owner-v1", gop],
         &[flag][..],
         &[flag, "--probe"],
         &[flag, "--monitor-index", "0"],

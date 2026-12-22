@@ -1,0 +1,104 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <SupportedOSPlatformVersion>10.0.22000.0</SupportedOSPlatformVersion>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <RuntimeIdentifier>win-arm64</RuntimeIdentifier>
+    <PlatformTarget>ARM64</PlatformTarget>
+    <SelfContained>true</SelfContained>
+    <ApplicationManifest>$(BaseIntermediateOutputPath)Union.manifest</ApplicationManifest>
+    <ApplicationIcon>$(MSBuildThisFileDirectory)../../target/branding/Union.ico</ApplicationIcon>
+    <Version>0.3.0</Version>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <PublishReferencesDocumentationFiles>false</PublishReferencesDocumentationFiles>
+    <AllowedReferenceRelatedFileExtensions>.pdb</AllowedReferenceRelatedFileExtensions>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <!-- Embedded WinUI markup needs no XAML compiler or Windows-only MSIX tasks.
+       Use the matched self-contained component payloads of Windows App SDK 1.8.260921001. -->
+  <PropertyGroup>
+    <WinUI>1.8.260803003</WinUI>
+    <Interactions>1.8.260708001</Interactions>
+    <Foundation>1.8.260803002</Foundation>
+    <DWrite>1.8.25122902</DWrite>
+    <Runtime>1.8.260921001</Runtime>
+    <SdkRoot>$(NuGetPackageRoot)/microsoft.windowsappsdk.</SdkRoot>
+    <Projection>lib/net6.0-windows10.0.17763.0</Projection>
+    <Native>runtimes-framework/win-arm64/native</Native>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageDownload Include="Microsoft.WindowsAppSDK.WinUI" Version="[$(WinUI)]" />
+    <PackageDownload Include="Microsoft.WindowsAppSDK.InteractiveExperiences" Version="[$(Interactions)]" />
+    <PackageDownload Include="Microsoft.WindowsAppSDK.Foundation" Version="[$(Foundation)]" />
+    <PackageDownload Include="Microsoft.WindowsAppSDK.DWrite" Version="[$(DWrite)]" />
+    <PackageDownload Include="Microsoft.WindowsAppSDK.Runtime" Version="[$(Runtime)]" />
+    <Content Include="$(BaseIntermediateOutputPath)resources.pri" Link="resources.pri" CopyToOutputDirectory="PreserveNewest" />
+    <Reference Include="$(SdkRoot)winui/$(WinUI)/$(Projection)/Microsoft.WinUI.dll" />
+    <Reference Include="$(SdkRoot)interactiveexperiences/$(Interactions)/$(Projection)/Microsoft.InteractiveExperiences.Projection.dll" />
+    <Reference Include="$(SdkRoot)foundation/$(Foundation)/$(Projection)/Microsoft.Windows.Foundation.Projection.dll" />
+    <Reference Include="$(SdkRoot)foundation/$(Foundation)/$(Projection)/Microsoft.Windows.Storage.Pickers.Projection.dll" />
+    <Reference Include="$(SdkRoot)foundation/$(Foundation)/$(Projection)/Microsoft.Windows.Storage.Projection.dll" />
+    <Reference Include="$(SdkRoot)foundation/$(Foundation)/$(Projection)/Microsoft.Windows.ApplicationModel.Resources.Projection.dll" />
+    <Compile Include="$(SdkRoot)foundation/$(Foundation)/include/UndockedRegFreeWinRT-AutoInitializer.cs" />
+    <Content Include="$(SdkRoot)winui/$(WinUI)/$(Native)/**/*;$(SdkRoot)interactiveexperiences/$(Interactions)/$(Native)/*;$(SdkRoot)dwrite/$(DWrite)/$(Native)/DWriteCore.dll;$(SdkRoot)foundation/$(Foundation)/$(Native)/Microsoft.WindowsAppRuntime.*;$(SdkRoot)foundation/$(Foundation)/$(Native)/MRM.dll;$(SdkRoot)foundation/$(Foundation)/$(Native)/Microsoft.Windows.ApplicationModel.Resources.dll"
+             Exclude="$(SdkRoot)winui/$(WinUI)/$(Native)/Microsoft.UI.Xaml/Assets/map.html" Link="%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="$(ApplicationIcon)" Link="Union.ico" CopyToOutputDirectory="PreserveNewest" />
+    <EmbeddedResource Include="Desktop.xaml" LogicalName="Union.Desktop.xaml" />
+    <AppFragment Include="$(SdkRoot)foundation/$(Foundation)/runtimes-framework/package.appxfragment;$(SdkRoot)interactiveexperiences/$(Interactions)/runtimes-framework/package.appxfragment;$(SdkRoot)winui/$(WinUI)/runtimes-framework/package.appxfragment" />
+  </ItemGroup>
+  <!-- Take the SDK's merged theme index rather than running makepri.exe.
+       Individual component .pri files alone cannot resolve ThemeResources. -->
+  <PropertyGroup>
+    <RuntimePackage>$(SdkRoot)runtime/$(Runtime)/tools/MSIX/win10-arm64/Microsoft.WindowsAppRuntime.1.8.msix</RuntimePackage>
+  </PropertyGroup>
+  <Target Name="WinUIResources" BeforeTargets="PrepareForBuild" Inputs="$(RuntimePackage)" Outputs="$(BaseIntermediateOutputPath)resources.pri">
+    <Unzip SourceFiles="$(RuntimePackage)" DestinationFolder="$(BaseIntermediateOutputPath)" Include="resources.pri" />
+  </Target>
+  <!-- The Windows SDK uses mt.exe for this merge. Build the equivalent WinRT
+       activation table from the pinned component manifests on macOS. Register
+       only in-process DLLs shipped here, not WebView or singleton services. -->
+  <UsingTask TaskName="UnionManifest" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Fragments ParameterType="System.String[]" Required="true" />
+      <Binaries ParameterType="System.String[]" Required="true" />
+      <Destination ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.Xml.Linq" />
+      <Using Namespace="System.Linq" />
+      <Using Namespace="System.IO" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        XNamespace appx = "http://schemas.microsoft.com/appx/manifest/foundation/windows10";
+        XNamespace asm = "urn:schemas-microsoft-com:asm.v3";
+        XNamespace rt = "urn:schemas-microsoft-com:winrt.v1";
+        var doc = XDocument.Load("Union.manifest");
+        doc.Root.SetAttributeValue(XNamespace.Xmlns + "asmv3", asm);
+        doc.Root.SetAttributeValue(XNamespace.Xmlns + "winrt", rt);
+        foreach (var path in Fragments)
+        foreach (var server in XDocument.Load(path).Descendants(appx + "InProcessServer"))
+        {
+            var name = server.Element(appx + "Path").Value;
+            if (!Binaries.Select(Path.GetFileName).Contains(name, StringComparer.OrdinalIgnoreCase))
+            {
+                if (name != "Microsoft.Web.WebView2.Core.dll") Log.LogError("Missing WinRT server: " + name);
+                continue;
+            }
+            doc.Root.Add(new XElement(asm + "file", new XAttribute("name", name),
+                server.Elements(appx + "ActivatableClass").Select(c =>
+                    new XElement(rt + "activatableClass",
+                        new XAttribute("name", c.Attribute("ActivatableClassId").Value),
+                        new XAttribute("threadingModel", "both")))));
+        }
+        doc.Save(Destination);
+      ]]></Code>
+    </Task>
+  </UsingTask>
+  <Target Name="MergeUnionManifest" BeforeTargets="CoreCompile" Inputs="$(MSBuildProjectFullPath);Union.manifest;@(AppFragment)" Outputs="$(ApplicationManifest)">
+    <UnionManifest Fragments="@(AppFragment)" Binaries="@(Content)" Destination="$(ApplicationManifest)" />
+  </Target>
+</Project>

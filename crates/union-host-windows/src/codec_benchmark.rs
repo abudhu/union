@@ -3,6 +3,11 @@
 use std::process::ExitCode;
 
 pub(super) const FLAG: &str = "--codec-benchmark";
+pub(super) const GOP_FLAG: &str = "--h264-gop-benchmark";
+
+#[cfg(any(test, all(windows, target_arch = "aarch64")))]
+#[path = "gop_benchmark.rs"]
+mod gop;
 
 #[cfg(any(test, all(windows, target_arch = "aarch64")))]
 use union_core::codec_bench::{Case, Codec};
@@ -12,6 +17,7 @@ use union_core::codec_bench::{Case, Codec};
 pub(crate) enum Trial {
     Dxgi(Case),
     MemoryCheck(Case),
+    Gop(Option<u32>),
 }
 
 #[cfg(any(test, all(windows, target_arch = "aarch64")))]
@@ -25,12 +31,18 @@ impl Trial {
         match self {
             Self::Dxgi(case) => case.name(),
             Self::MemoryCheck(case) => format!("memory-{}", case.name()),
+            Self::Gop(None) => "default".into(),
+            Self::Gop(Some(size)) => size.to_string(),
         }
     }
 
     pub(crate) fn case(self) -> Case {
         match self {
             Self::Dxgi(case) | Self::MemoryCheck(case) => case,
+            Self::Gop(_) => Case {
+                codec: Codec::H264,
+                mbps: 24,
+            },
         }
     }
 }
@@ -83,14 +95,23 @@ struct MemoryReceipt {
 }
 
 #[cfg(not(all(windows, target_arch = "aarch64")))]
-pub(super) fn run(_: &[String]) -> ExitCode {
-    eprintln!("--codec-benchmark requires native Windows ARM64");
+pub(super) fn run(args: &[String]) -> ExitCode {
+    let flag = if args.iter().any(|s| s == GOP_FLAG) {
+        GOP_FLAG
+    } else {
+        FLAG
+    };
+    eprintln!("{flag} requires native Windows ARM64");
     ExitCode::from(2)
 }
 
 #[cfg(all(windows, target_arch = "aarch64"))]
 pub(super) fn run(args: &[String]) -> ExitCode {
     let result = match args {
+        [flag] if flag == GOP_FLAG => native::compare_gop(),
+        [worker, flag, name] if worker == crate::supervisor::WORKER_FLAG && flag == GOP_FLAG => {
+            native::gop_worker(name)
+        }
         [flag, output] if flag == FLAG && !output.is_empty() && !output.starts_with('-') => {
             batch::run(output.as_ref(), native::collect)
         }
@@ -110,7 +131,7 @@ pub(super) fn run(args: &[String]) -> ExitCode {
 
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod native {
-    use super::{FLAG, MemoryReceipt, Trial};
+    use super::{FLAG, GOP_FLAG, MemoryReceipt, Trial, gop};
     use crate::supervisor;
     use std::{
         io::{self, Write},
@@ -144,13 +165,42 @@ mod native {
         pipe.flush().map_err(|e| e.to_string())
     }
 
+    const GOP_TRIALS: [Trial; 2] = [Trial::Gop(None), Trial::Gop(Some(120))];
+
+    pub(super) fn gop_worker(name: &str) -> Result<(), String> {
+        let trial = GOP_TRIALS
+            .into_iter()
+            .find(|trial| trial.name() == name)
+            .ok_or("unknown GOP trial")?;
+        supervisor::check_worker_handoff(crate::cli::Mode::SyntheticStream)?;
+        let recording = crate::windows_probe::benchmark(trial)?;
+        let row = gop::summary(trial, &recording)?;
+        writeln!(io::stdout().lock(), "{row}").map_err(|e| e.to_string())
+    }
+
+    pub(super) fn compare_gop() -> Result<(), String> {
+        let mut encoder = None;
+        for trial in GOP_TRIALS {
+            let bytes = collect(trial).map_err(|e| format!("GOP {}: {e}", trial.name()))?;
+            let row: serde_json::Value =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            let id = row["encoder"].as_str().ok_or("missing hardware encoder")?;
+            if encoder.get_or_insert_with(|| id.to_owned()).as_str() != id {
+                return Err("GOP trials selected different hardware encoders".into());
+            }
+            writeln!(io::stdout().lock(), "{row}").map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
     pub(super) fn collect(trial: Trial) -> Result<Vec<u8>, String> {
         let mut cmd = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-        cmd.args([supervisor::WORKER_FLAG, FLAG, &trial.name()]);
-        let limit = match trial {
-            Trial::Dxgi(_) => MAX_CASE,
-            Trial::MemoryCheck(_) => 1024,
+        let (flag, limit) = match trial {
+            Trial::Dxgi(_) => (FLAG, MAX_CASE),
+            Trial::MemoryCheck(_) => (FLAG, 1024),
+            Trial::Gop(_) => (GOP_FLAG, 8192),
         };
+        cmd.args([supervisor::WORKER_FLAG, flag, &trial.name()]);
         let (status, data, err) = supervisor::supervise(cmd, Duration::from_secs(45), limit)?;
         if !status.success() {
             return Err(format!(

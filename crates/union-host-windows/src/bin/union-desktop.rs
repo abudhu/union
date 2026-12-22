@@ -1,4 +1,6 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+#[cfg(any(test, all(windows, target_arch = "aarch64")))]
+#[path = "desktop/controller.rs"]
+mod controller;
 
 #[cfg(all(windows, target_arch = "aarch64"))]
 #[path = "../ordinary.rs"]
@@ -9,9 +11,9 @@ mod panel;
 #[cfg(any(test, all(windows, target_arch = "aarch64")))]
 #[path = "desktop/session.rs"]
 mod session;
-#[cfg(all(windows, target_arch = "aarch64"))]
-#[path = "desktop/window.rs"]
-mod window;
+#[cfg(any(test, all(windows, target_arch = "aarch64")))]
+#[path = "desktop/store.rs"]
+mod store;
 #[cfg(any(test, all(windows, target_arch = "aarch64")))]
 #[path = "../desktop_wire.rs"]
 pub mod wire;
@@ -21,7 +23,7 @@ fn main() -> std::process::ExitCode {
     if std::env::args_os().len() != 1 {
         return std::process::ExitCode::from(2);
     }
-    window::run()
+    controller::run()
 }
 
 #[cfg(not(all(windows, target_arch = "aarch64")))]

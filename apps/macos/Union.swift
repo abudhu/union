@@ -1,8 +1,210 @@
 import AppKit
 
+@MainActor
+private func row(_ views: [NSView], gap: CGFloat = 10) -> NSStackView {
+    let stack = NSStackView(views: views)
+    stack.orientation = .horizontal
+    stack.alignment = .centerY
+    stack.distribution = .fill
+    stack.spacing = gap
+    return stack
+}
+
+@MainActor
+private func column(_ views: [NSView], gap: CGFloat = 8) -> NSStackView {
+    let stack = NSStackView(views: views)
+    stack.orientation = .vertical
+    stack.alignment = .leading
+    stack.distribution = .fill
+    stack.spacing = gap
+    for view in views { view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
+    return stack
+}
+
+@MainActor
+private func inset(_ view: NSView, in parent: NSView, x: CGFloat, y: CGFloat) {
+    view.translatesAutoresizingMaskIntoConstraints = false
+    NSLayoutConstraint.activate([
+        view.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: x),
+        view.trailingAnchor.constraint(equalTo: parent.trailingAnchor, constant: -x),
+        view.topAnchor.constraint(equalTo: parent.topAnchor, constant: y),
+        view.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -y),
+    ])
+}
+
+@MainActor
+private func label(_ text: String, _ style: NSFont.TextStyle = .body, secondary: Bool = false) -> NSTextField {
+    let field = NSTextField(wrappingLabelWithString: text)
+    field.font = .preferredFont(forTextStyle: style)
+    field.textColor = secondary ? .secondaryLabelColor : .labelColor
+    field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+    field.setContentCompressionResistancePriority(.required, for: .vertical)
+    return field
+}
+
+@MainActor
+private func symbol(_ name: String, size: CGFloat = 16) -> NSImageView {
+    let view = NSImageView()
+    view.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+    view.symbolConfiguration = .init(pointSize: size, weight: .medium)
+    view.contentTintColor = .secondaryLabelColor
+    view.setAccessibilityElement(false) // Adjacent text names the control or state.
+    view.widthAnchor.constraint(equalToConstant: size * 1.4).isActive = true
+    return view
+}
+
+@MainActor
+private func announce(_ text: String) {
+    NSAccessibility.post(element: NSApplication.shared, notification: .announcementRequested,
+                         userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+}
+
+// Keep the confirmation path separate from editing. Cancel discards the entire
+// draft (including the file URL), and Apply doesn't write an unadmitted peer.
+@MainActor
+private final class PairingEditor: NSObject {
+    private let sheet = NSPanel(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: false)
+    private let host = NSTextField(string: "")
+    private let port = NSTextField(string: "")
+    private let local = NSTextField(string: "")
+    private let pin = NSTextField(string: "")
+    private let file = NSTextField(labelWithString: "No file selected")
+    private let remember = NSButton(checkboxWithTitle: "Remember this pairing after connecting", target: nil, action: nil)
+    private let hint = label("", .callout, secondary: true)
+    private var certificate = ""
+
+    private func selectCertificate(_ path: String) {
+        certificate = path
+        file.stringValue = (path as NSString).lastPathComponent
+        file.toolTip = path
+        file.setAccessibilityLabel(path)
+    }
+    private let build: LauncherBuild
+    private let placement: Placement
+    private(set) var selection: PairingSelection
+    private(set) var reset = false
+
+    init(_ selection: PairingSelection, build: LauncherBuild, placement: Placement) {
+        self.selection = selection
+        self.build = build
+        self.placement = placement
+        super.init()
+        sheet.title = "Windows Pairing"
+        sheet.isReleasedWhenClosed = false
+        sheet.isRestorable = false
+        if let peer = selection.peer {
+            host.stringValue = peer.host
+            local.stringValue = peer.local
+            port.stringValue = peer.port
+            pin.stringValue = peer.pin
+            selectCertificate(peer.certificate)
+        }
+        remember.state = selection.remember ? .on : .off
+        remember.toolTip = "Save addresses, port, certificate path, fingerprint and viewer position. Uncheck and apply to remove saved pairing details."
+        pin.isEditable = build != .desktop
+        pin.isSelectable = true
+        func field(_ title: String, _ input: NSTextField, _ placeholder: String) -> NSStackView {
+            input.usesSingleLineMode = true
+            input.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+            input.setAccessibilityLabel(title)
+            input.placeholderString = placeholder
+            input.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            return column([label(title, .headline), input], gap: 5)
+        }
+        let windows = field("Windows IPv4", host, "192.168.1.10")
+        let service = field("Port", port, "1–65535")
+        let mac = field("This Mac’s IPv4", local, "192.168.1.20")
+        let addresses = row([windows, service, mac], gap: 16)
+        windows.widthAnchor.constraint(equalTo: mac.widthAnchor).isActive = true
+        service.widthAnchor.constraint(equalToConstant: 94).isActive = true
+        let choose = NSButton(title: "Choose…", target: self, action: #selector(chooseFile))
+        choose.setAccessibilityLabel("Choose Windows public certificate")
+        file.lineBreakMode = .byTruncatingMiddle
+        file.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        file.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let identity = column([label("Windows public certificate", .headline),
+                               row([symbol("doc.badge.gearshape"), file, choose])], gap: 5)
+        let digest = field("SHA-256 fingerprint", pin, "64 hexadecimal digits")
+        hint.stringValue = build == .desktop
+            ? "This app is pinned to the Windows fingerprint above. Verify it on Windows."
+            : "Verify the fingerprint independently on Windows. Never enter a private key."
+        let storage: NSView = build == .trial ? label("Changes last until you quit this trial.", .callout, secondary: true) : remember
+        let forget = NSButton(title: build == .standard ? "Forget Pairing…" : "Reset to Preset…",
+                              target: self, action: #selector(forgetPairing))
+        forget.hasDestructiveAction = true
+        forget.isHidden = selection.peer == nil
+        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelEdit))
+        cancel.keyEquivalent = "\u{1b}"
+        let apply = NSButton(title: "Use Pairing", target: self, action: #selector(applyEdit))
+        apply.keyEquivalent = "\r"
+        let body = column([label("Windows pairing", .title2), addresses, identity,
+                           column([digest, hint], gap: 6), storage, row([forget, NSView(), cancel, apply])], gap: 18)
+        body.widthAnchor.constraint(equalToConstant: 520).isActive = true
+        sheet.contentView!.addSubview(body)
+        inset(body, in: sheet.contentView!, x: 24, y: 24)
+        sheet.setContentSize(sheet.contentView!.fittingSize)
+        sheet.initialFirstResponder = host
+    }
+
+    func present(on window: NSWindow, apply: @escaping @MainActor (PairingEditor) -> Void) {
+        window.beginSheet(sheet) { [self] response in
+            if response == .OK { apply(self) }
+        }
+    }
+
+    @objc private func chooseFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Windows public certificate"
+        panel.message = "Select the .union-peer file exported on Windows. Never select a private key."
+        panel.resolvesAliases = false
+        panel.beginSheetModal(for: sheet) { [weak self] result in
+            guard result == .OK, let url = panel.url, url.isFileURL else { return }
+            self?.selectCertificate(url.path)
+        }
+    }
+
+    @objc private func cancelEdit() { sheet.sheetParent?.endSheet(sheet, returnCode: .cancel) }
+
+    @objc private func applyEdit() {
+        sheet.makeFirstResponder(nil)
+        do throws(ValidationError) {
+            let peer = try Peer(host: host.stringValue, port: port.stringValue, local: local.stringValue,
+                                certificate: certificate, pin: pin.stringValue, placement: placement)
+            guard selection.change(to: peer, remember: remember.state == .on) else {
+                throw ValidationError("Use the Windows fingerprint pinned in this app.")
+            }
+            sheet.sheetParent?.endSheet(sheet, returnCode: .OK)
+        } catch {
+            hint.textColor = .systemRed
+            hint.stringValue = error.message
+            announce(error.message)
+        }
+    }
+
+    @objc private func forgetPairing() {
+        let alert = NSAlert()
+        alert.messageText = build == .standard ? "Forget this pairing?" : "Restore the packaged pairing?"
+        alert.informativeText = build == .standard
+            ? "This removes the saved connection from Union, not your certificate or Keychain identity."
+            : "This clears your edits and restores the addresses, certificate and viewer position supplied with this app."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: build == .standard ? "Forget" : "Reset").hasDestructiveAction = true
+        alert.beginSheetModal(for: sheet) { [weak self] result in
+            guard let self, result == .alertSecondButtonReturn else { return }
+            selection.forget()
+            reset = true
+            sheet.sheetParent?.endSheet(sheet, returnCode: .OK)
+        }
+    }
+}
+
+private final class LauncherDocument: NSView {
+    override var isFlipped: Bool { true }
+}
+
 @main
 @MainActor
-final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate {
+final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate {
     static func main() {
         let app = NSApplication.shared
         let delegate = Union()
@@ -10,72 +212,56 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         withExtendedLifetime(delegate) { app.run() }
     }
 
-    private let window = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable],
+    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 570, height: 452),
+                                  styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
-    private let host = NSTextField(string: "")
-    private let port = NSTextField(string: "")
-    private let local = NSTextField(string: "")
-    private let pin = NSTextField(string: "")
-    private let file = NSTextField(labelWithString: "No file selected")
-    private var certificate = "" {
-        didSet {
-            file.stringValue = (certificate as NSString).lastPathComponent
-            file.toolTip = certificate
-        }
-    }
-    private let choose = NSButton(title: "Choose…", target: nil, action: #selector(chooseFile))
+    private let destination = label("", .title1)
+    private let route = label("", .body, secondary: true)
+    private let change = NSButton(title: "Change…", target: nil, action: #selector(editPairing))
     private let access = NSSegmentedControl(labels: ["View only", "Interactive"], trackingMode: .selectOne,
                                             target: nil, action: #selector(changeAccess))
     private let placement = NSSegmentedControl(labels: ["Left half", "Right half"], trackingMode: .selectOne,
                                                target: nil, action: nil)
-    private let explanation = NSTextField(labelWithString: "")
+    private let explanation = label("", .callout, secondary: true)
     private let toMac = NSButton(checkboxWithTitle: SessionRequest.Clipboard.toMac.direction, target: nil, action: nil)
     private let toWindows = NSButton(checkboxWithTitle: SessionRequest.Clipboard.toWindows.direction, target: nil, action: nil)
-    private let remember = NSButton(checkboxWithTitle: "Remember this peer on this Mac", target: nil,
-                                    action: #selector(changeRemember))
     private let action = NSButton(title: "Connect…", target: nil, action: #selector(sessionAction))
-    private let menuAction = NSMenuItem(title: "Connect…", action: #selector(sessionAction), keyEquivalent: "")
     private let reconnectButton = NSButton(title: "Reconnect…", target: nil, action: #selector(reconnectSession))
-    private let menuReconnect = NSMenuItem(title: "Reconnect…", action: #selector(reconnectSession), keyEquivalent: "")
-    private let symbol = NSImageView()
-    private let headline = NSTextField(labelWithString: "")
-    private let details = NSTextView.scrollableTextView()
-    private var detail: NSTextView { details.documentView as! NSTextView }
-    private lazy var trialLocation = NSTextField(labelWithString: "")
-    private lazy var revealTrial = NSButton(title: "Show in Finder", target: self, action: #selector(showTrialFile))
+    private let menuAction = NSMenuItem(title: "Connect…", action: #selector(sessionAction), keyEquivalent: "")
+    private let menuReconnect = NSMenuItem(title: "Reconnect…", action: #selector(reconnectSession), keyEquivalent: "r")
+    private let menuPairing = NSMenuItem(title: "Windows Pairing…", action: #selector(editPairing), keyEquivalent: ",")
+    private let menuReport = NSMenuItem(title: "Session Details…", action: #selector(showReport), keyEquivalent: "d")
+    private let menuFinder = NSMenuItem(title: "Show in Finder", action: #selector(showTrialFile), keyEquivalent: "")
+    private let stateIcon = symbol("circle")
+    private let headline = label("", .headline)
+    private let notice = label("", .body, secondary: true)
+    private let reportButton = NSButton(title: "Details…", target: nil, action: #selector(showReport))
+    private var report: String?
     private var trialURL: URL?
     private var lastTrial: TrialResult?
     private let preset = LauncherPreset(info: Bundle.main.infoDictionary ?? [:])
     private var build: LauncherBuild { preset.build }
+    private lazy var selection = PairingSelection(preset, saved: nil)
     private var reconnect = Reconnect.idle
-    private var lastPeer: Peer?
     private var viewer: Viewer?
     private var quitting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        installMenu()
-        layoutWindow()
         let saved = preset.preferenceKey.flatMap { key in
             Bundle.main.bundleIdentifier.flatMap { UserDefaults.standard.persistentDomain(forName: $0)?[key] }
         }
-        if let peer = preset.restore(saved) {
-            host.stringValue = peer.host
-            port.stringValue = peer.port
-            local.stringValue = peer.local
-            certificate = peer.certificate
-            pin.stringValue = peer.pin
-            placement.selectedSegment = peer.placement == .left ? 0 : 1
-            access.selectedSegment = preset.access(for: peer) == .control ? 1 : 0
-            changeAccess()
-            if build == .standard {
-                lastPeer = peer
-                remember.state = .on
-            }
-        } else if build.recordsResults || saved != nil {
-            if build == .standard { changeRemember() }
-            status("Pairing details not restored", "The settings were invalid. Enter the peer details again.", error: true)
+        selection = PairingSelection(preset, saved: saved)
+        if build.recordsResults, let url = try? TrialResult.location(), FileManager.default.fileExists(atPath: url.path) {
+            trialURL = url
         }
-        updateAction()
+        installMenu()
+        layoutWindow()
+        displaySelection()
+        if selection.peer == nil, saved != nil || build.recordsResults {
+            if build == .standard { removePreference() }
+            status("Invalid pairing", build == .desktop ? "Rebuild this app with a valid Windows pairing."
+                                                       : "Enter the Windows pairing details again.", error: true)
+        }
         window.center()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate()
@@ -94,12 +280,13 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         app.addItem(withTitle: "Quit Union", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let session = menu("Session")
         session.autoenablesItems = false
-        menuAction.target = self
+        for item in [menuAction, menuReconnect, menuPairing, menuReport, menuFinder] { item.target = self }
         session.addItem(menuAction)
-        if build == .desktop {
-            menuReconnect.target = self
-            session.addItem(menuReconnect)
-        }
+        if build == .desktop { session.addItem(menuReconnect) }
+        session.addItem(.separator())
+        session.addItem(menuPairing)
+        session.addItem(menuReport)
+        if build.recordsResults { session.addItem(menuFinder) }
         let edit = menu("Edit")
         edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
         edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
@@ -114,148 +301,249 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
         NSApp.mainMenu = bar
     }
 
+    private static let diagnostics = NSToolbarItem.Identifier("SessionDetails")
+    private static let finder = NSToolbarItem.Identifier("ShowReportInFinder")
+
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        build.recordsResults ? [.flexibleSpace, Self.diagnostics, Self.finder] : [.flexibleSpace, Self.diagnostics]
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar)
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier id: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        let command = id == Self.finder ? menuFinder : menuReport
+        let item = NSToolbarItem(itemIdentifier: id)
+        item.label = command.title
+        item.toolTip = command.title
+        item.image = NSImage(systemSymbolName: id == Self.finder ? "folder" : "waveform.path.ecg",
+                             accessibilityDescription: command.title)
+        item.target = self
+        item.action = command.action
+        item.autovalidates = false
+        item.isEnabled = command.isEnabled
+        return item
+    }
+
+    private func group(_ views: [NSView]) -> NSBox {
+        let box = NSBox()
+        box.boxType = .custom
+        box.titlePosition = .noTitle
+        box.cornerRadius = 15
+        box.borderWidth = 0
+        box.fillColor = .quaternarySystemFill
+        box.contentViewMargins = .zero
+        let stack = column(views, gap: 12)
+        box.contentView!.addSubview(stack)
+        inset(stack, in: box, x: 16, y: 14)
+        return box
+    }
+
+    private func sessionOptions() -> NSView {
+        func option(_ title: String, _ name: String, _ control: NSSegmentedControl) -> NSStackView {
+            control.controlSize = .large
+            control.segmentDistribution = .fillEqually
+            control.setAccessibilityLabel(title)
+            return row([symbol(name), label(title, .headline), NSView(), control])
+        }
+        let line = NSBox()
+        line.boxType = .separator
+        access.target = self
+        access.widthAnchor.constraint(greaterThanOrEqualToConstant: 224).isActive = true
+        let accessRow = option("Access", "cursorarrow", access)
+        let positionRow = option("Viewer position", "rectangle.split.2x1", placement)
+        let settings = group([column([accessRow, explanation], gap: 6), line, positionRow])
+        placement.widthAnchor.constraint(equalTo: access.widthAnchor).isActive = true
+        toMac.setAccessibilityLabel("Share plain text from Windows to this Mac for this session")
+        toWindows.setAccessibilityLabel("Share plain text from this Mac to Windows for this session")
+        let clipboard = group([row([symbol("doc.on.clipboard"), label("Clipboard", .headline), NSView(),
+                                    toWindows, toMac], gap: 12)])
+        return column([settings, column([clipboard, label("Plain text only. Sharing ends with this session.", .callout,
+                                                         secondary: true)], gap: 7)], gap: 16)
+    }
+
+    private func sessionBar() -> NSView {
+        action.controlSize = .large
+        action.widthAnchor.constraint(greaterThanOrEqualToConstant: 132).isActive = true
+        reconnectButton.controlSize = .large
+        reconnectButton.toolTip = "Disconnect, then confirm a new interactive session with clipboard off."
+        let controls = row([stateIcon, headline, NSView(), reconnectButton, action], gap: 8)
+        controls.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 0, right: 12)
+        let bar: NSView
+        // The session commands are the only custom glass layer. The document
+        // uses ordinary system fills, and AppKit owns the unified toolbar.
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.style = .regular
+            glass.cornerRadius = 28
+            glass.contentView = controls
+            bar = glass
+        } else {
+            bar = NSView()
+            bar.addSubview(controls)
+        }
+        bar.heightAnchor.constraint(greaterThanOrEqualToConstant: 54).isActive = true
+        inset(controls, in: bar, x: 0, y: 8)
+        return bar
+    }
+
     private func layoutWindow() {
-        window.title = "Union"
+        window.title = build == .trial ? "Desktop Trial" : "Remote Desktop"
         window.isReleasedWhenClosed = false
         window.isRestorable = false
         window.delegate = self
-        let width: CGFloat = 568
-        func stack(_ views: [NSView], vertical: Bool = false, gap: CGFloat = 8) -> NSStackView {
-            let group = NSStackView(views: views)
-            group.orientation = vertical ? .vertical : .horizontal
-            group.alignment = vertical ? .leading : .centerY
-            group.spacing = gap
-            group.distribution = .fill
-            return group
-        }
-        func label(_ title: String) -> NSTextField {
-            let label = NSTextField(labelWithString: title)
-            label.font = .systemFont(ofSize: 12, weight: .medium)
-            return label
-        }
-        func field(_ title: String, _ control: NSControl, _ size: CGFloat) -> NSStackView {
-            control.setAccessibilityLabel(title)
-            control.widthAnchor.constraint(equalToConstant: size).isActive = true
-            return stack([label(title), control], vertical: true, gap: 5)
-        }
-        func rule() -> NSBox {
-            let line = NSBox()
-            line.boxType = .separator
-            return line
-        }
-        for button in [choose, remember, action, reconnectButton] { button.target = self }
-        access.target = self
-        access.selectedSegment = 0
-        placement.selectedSegment = 1
-        changeAccess()
-        remember.toolTip = "Save addresses, port, certificate path, fingerprint and placement after admission. Uncheck to forget immediately."
-        headline.font = .systemFont(ofSize: 20, weight: .semibold)
-        // Keep long trial and recovery reports accessible without pushing Connect off screen.
-        detail.isRichText = false
-        detail.isEditable = false
-        detail.isSelectable = build.recordsResults
-        detail.drawsBackground = false
-        detail.font = .systemFont(ofSize: build.recordsResults ? 12 : 13)
-        detail.textColor = .secondaryLabelColor
-        details.borderType = .noBorder
-        details.drawsBackground = false
-        details.hasVerticalScroller = true
-        details.autohidesScrollers = true
-        details.widthAnchor.constraint(equalToConstant: width - 60).isActive = true
-        details.heightAnchor.constraint(equalToConstant: build.recordsResults ? 210 : 56).isActive = true
-        symbol.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 32, weight: .regular)
-        symbol.widthAnchor.constraint(equalToConstant: 48).isActive = true
-        status("Not connected", build == .desktop
-               ? "Start the paired desktop host on Windows, then choose Connect. Each session needs your approval. Clipboard sharing starts off."
-               : "Start the matching Union host on Windows, then connect with your existing pairing.")
-        let header = stack([symbol, stack([headline, details], vertical: true, gap: 3)], gap: 12)
-        for input in [host, port, local, pin] {
-            input.usesSingleLineMode = true
-            input.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
-            input.delegate = self
-        }
-        host.placeholderString = "192.168.1.10"
-        local.placeholderString = "192.168.1.20"
-        port.placeholderString = "1–65535"
-        pin.placeholderString = "64 hexadecimal digits"
-        let addresses = stack([field("Windows IPv4", host, 218), field("Port", port, 100),
-                               field("This Mac’s IPv4", local, 218)], gap: 16)
-        file.lineBreakMode = .byTruncatingMiddle
-        file.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        file.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let certificate = stack([label("Windows public certificate"), file, choose], gap: 12)
-        let digest = field("Expected SHA-256 fingerprint · Verify independently on Windows", pin, width)
-        let options = stack([field("Access", access, 276), field("Viewer position", placement, 276)], gap: 16)
-        explanation.font = .systemFont(ofSize: 12)
-        toMac.setAccessibilityLabel("Share plain text from Windows to this Mac for this session")
-        toWindows.setAccessibilityLabel("Share plain text from this Mac to Windows for this session")
-        let sharing = stack([label("Clipboard · plain text this session"), toWindows, toMac, NSView()], gap: 16)
-        let storage: NSView = switch build {
-        case .standard: remember
-        case .trial: label("Test build · Edits last until you quit")
-        case .desktop: label("Saves viewer settings, not access")
-        }
-        reconnectButton.isHidden = true
-        reconnectButton.controlSize = .large
-        reconnectButton.toolTip = "Disconnect, then confirm a new interactive session with clipboard off."
-        let footer = stack([storage, NSView(), reconnectButton, action])
-        action.controlSize = .large
-        action.widthAnchor.constraint(greaterThanOrEqualToConstant: 136).isActive = true
-        var rows: [NSView] = [header]
-        if build.recordsResults {
-            trialLocation.font = .systemFont(ofSize: 12)
-            trialLocation.isSelectable = true
-            let url = try? TrialResult.location()
-            setTrialFile(url.flatMap { FileManager.default.fileExists(atPath: $0.path) ? $0 : nil })
-            rows.append(stack([trialLocation, NSView(), revealTrial]))
-        }
-        rows += [rule(), addresses, certificate, digest, rule(), options, explanation, sharing, rule(), footer]
-        let body = stack(rows, vertical: true, gap: build.recordsResults ? 9 : 15)
-        body.setCustomSpacing(6, after: options)
-        for row in body.arrangedSubviews { row.widthAnchor.constraint(equalToConstant: width).isActive = true }
-        let size = body.fittingSize
-        window.setContentSize(NSSize(width: width + 48, height: size.height + 40))
+        window.autorecalculatesKeyViewLoop = true
+        let toolbar = NSToolbar(identifier: "RemoteDesktop")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        window.toolbarStyle = .unified
+        window.toolbar = toolbar
+        for button in [action, change, reconnectButton, reportButton] { button.target = self }
+        change.setAccessibilityLabel("Change Windows pairing")
+        change.toolTip = "Edit connection details or forget this pairing"
+        let display = symbol("desktopcomputer", size: 38)
+        display.contentTintColor = .controlAccentColor
+        destination.font = .systemFont(ofSize: NSFont.preferredFont(forTextStyle: .title1).pointSize, weight: .semibold)
+        change.setContentHuggingPriority(.required, for: .horizontal)
+        let header = row([display, column([destination, route], gap: 4), change], gap: 14)
+        reportButton.title = build == .trial ? "Last trial…" : "Details…"
+        let body = column([header, sessionOptions(), row([notice, reportButton])], gap: 20)
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        let document = LauncherDocument()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(body)
+        body.translatesAutoresizingMaskIntoConstraints = false
+        scroll.documentView = document
+        let clip = scroll.contentView
+        let bar = sessionBar()
         let content = window.contentView!
-        content.addSubview(body)
+        for view in [scroll, bar] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(view)
+        }
+        let fill = body.widthAnchor.constraint(equalTo: document.widthAnchor, constant: -48)
+        fill.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            body.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
-            body.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 24),
-            body.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -24),
-            body.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
+            content.widthAnchor.constraint(greaterThanOrEqualToConstant: 496),
+            content.heightAnchor.constraint(greaterThanOrEqualToConstant: 280),
+            scroll.topAnchor.constraint(equalTo: content.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            scroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -6),
+            document.topAnchor.constraint(equalTo: clip.topAnchor),
+            document.leadingAnchor.constraint(equalTo: clip.leadingAnchor),
+            document.widthAnchor.constraint(equalTo: clip.widthAnchor),
+            body.topAnchor.constraint(equalTo: document.topAnchor, constant: 18),
+            body.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -14),
+            body.centerXAnchor.constraint(equalTo: document.centerXAnchor),
+            body.widthAnchor.constraint(lessThanOrEqualTo: document.widthAnchor, constant: -48),
+            body.widthAnchor.constraint(lessThanOrEqualToConstant: 700), fill,
+            bar.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            bar.widthAnchor.constraint(equalTo: body.widthAnchor, constant: 12),
+            bar.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -16),
         ])
+    }
+
+    private func displaySelection() {
+        if let peer = selection.peer {
+            destination.stringValue = "Windows desktop"
+            route.stringValue = "\(peer.host):\(peer.port)  ·  This Mac \(peer.local)"
+        } else {
+            destination.stringValue = "Add a Windows desktop"
+            route.stringValue = "Use an existing Union pairing."
+        }
+        change.isHidden = selection.peer == nil
+        placement.selectedSegment = selection.peer?.placement == .left ? 0 : 1
+        access.selectedSegment = selection.access == .control ? 1 : 0
+        changeAccess()
+        let prompt = switch build {
+        case .standard: selection.peer == nil ? "Have your Windows public certificate and fingerprint ready."
+                                             : "Start Union on Windows with the same access mode."
+        case .trial: "Start the matching Windows trial. Changes last until you quit."
+        case .desktop: "Start Union on Windows. Each session needs your approval."
+        }
+        status("Not connected", prompt)
     }
 
     private func status(_ title: String, _ text: String, error: Bool = false, active: Bool = false) {
         headline.stringValue = title
-        detail.string = text
-        detail.scrollRangeToVisible(NSRange(location: 0, length: 0))
-        symbol.image = NSImage(systemSymbolName: error ? "exclamationmark.triangle" : "desktopcomputer",
-                               accessibilityDescription: nil)
-        symbol.contentTintColor = error ? .systemOrange : (active ? .systemBlue : .secondaryLabelColor)
+        notice.stringValue = text
+        notice.textColor = error || active ? .labelColor : .secondaryLabelColor
+        let icon = error ? "exclamationmark.triangle.fill" : active ? "checkmark.circle.fill" : viewer != nil ? "clock" : "circle"
+        stateIcon.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
+        stateIcon.contentTintColor = error ? .systemOrange : active ? .systemGreen : .secondaryLabelColor
+        if window.isVisible { announce(error ? "\(title). \(text)" : title) }
     }
 
-    private func setTrialFile(_ url: URL?, saveFailed: Bool = false) {
-        trialURL = url
-        revealTrial.isEnabled = url != nil
-        trialLocation.stringValue = saveFailed ? "Could not save this result. Copy the report above."
-                                               : "Latest result: ~/Library/Application Support/Union/Last Trial.txt"
+    private var editing: Bool { viewer == nil && !reconnect.pending && !quitting }
+    private var position: Placement { placement.selectedSegment == 0 ? .left : .right }
+
+    private func removePreference() {
+        if let key = preset.preferenceKey { UserDefaults.standard.removeObject(forKey: key) }
+    }
+
+    @objc private func editPairing() {
+        guard editing, window.attachedSheet == nil, menuPairing.isEnabled else { return }
+        let editor = PairingEditor(selection, build: build, placement: position)
+        editor.present(on: window) { [weak self] editor in
+            guard let self else { return }
+            if selection.peer != editor.selection.peer || editor.reset { report = nil }
+            selection = editor.selection
+            if editor.reset || !selection.remember { removePreference() }
+            displaySelection()
+        }
     }
 
     @objc private func showTrialFile() {
-        if let trialURL { NSWorkspace.shared.activateFileViewerSelecting([trialURL]) }
+        guard window.attachedSheet == nil, let trialURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([trialURL])
+    }
+
+    @objc private func showReport() {
+        guard editing, window.attachedSheet == nil, let report else { return }
+        let alert = NSAlert()
+        alert.messageText = build == .trial ? "Last trial" : "Session details"
+        if build.recordsResults {
+            alert.informativeText = trialURL == nil ? "Could not save this result. Copy the report below."
+                : "~/Library/Application Support/Union/Last Trial.txt"
+        }
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame.size = NSSize(width: 500, height: 260)
+        let text = scroll.documentView as! NSTextView
+        text.isRichText = false
+        text.isEditable = false
+        text.isSelectable = true
+        text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        text.textContainerInset = NSSize(width: 8, height: 8)
+        text.string = report
+        text.setAccessibilityLabel("Session report")
+        alert.accessoryView = scroll
+        alert.addButton(withTitle: "Done")
+        if trialURL != nil { alert.addButton(withTitle: "Show in Finder") }
+        alert.beginSheetModal(for: window) { [weak self] response in
+            if response == .alertSecondButtonReturn { self?.showTrialFile() }
+        }
     }
 
     private func showResult(_ outcome: SessionEnd, failureTitle: String = "Session failed") {
-        resetSharing()
+        access.selectedSegment = selection.access == .control ? 1 : 0
+        changeAccess()
+        let failed: Bool
+        if case .failed = outcome { failed = true } else { failed = false }
+        var message = outcome.notice(for: build)
+        report = outcome.summary
         if let result = TrialResult(outcome, build: build) {
-            let failed: Bool
-            if case .failed = outcome { failed = true } else { failed = false }
-            let title = build == .desktop ? (failed ? failureTitle : "Disconnected") : "Last trial"
-            status(title, result.text, error: failed)
+            report = result.text
             do {
-                setTrialFile(try result.save(previous: lastTrial))
+                trialURL = try result.save(previous: lastTrial)
             } catch {
-                setTrialFile(nil, saveFailed: true)
+                trialURL = nil
+                message += " Could not save the report."
             }
             lastTrial = result
             // Save even when Quit requested the disconnect, but don't reopen the window.
@@ -265,31 +553,9 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 window.makeKeyAndOrderFront(nil)
                 NSApp.activate()
             }
-        } else {
-            func message(_ text: String, _ summary: String?) -> String {
-                guard let summary else { return text }
-                return text + "\n" + summary
-            }
-            switch outcome {
-            case .completed(let summary):
-                status("Session finished", message("Start the Windows host again before reconnecting.", summary))
-            case .disconnected(let summary), .closed(let summary):
-                status("Disconnected", message("The viewer closed before the session finished.", summary))
-            case .failed(let reason, let summary):
-                status(failureTitle, message(reason, summary), error: true)
-            }
         }
-    }
-
-    @objc private func chooseFile() {
-        let panel = NSOpenPanel()
-        panel.title = "Choose Windows public certificate"
-        panel.message = "Select the .union-peer file exported on Windows. Never select a private key."
-        panel.resolvesAliases = false
-        panel.beginSheetModal(for: window) { [weak self] result in
-            guard result == .OK, let url = panel.url, url.isFileURL else { return }
-            self?.certificate = url.path
-        }
+        status(failed ? failureTitle : "Disconnected", message, error: failed)
+        updateAction()
     }
 
     private func resetSharing() {
@@ -299,58 +565,52 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
 
     @objc private func changeAccess() {
         resetSharing()
-        let control = access.selectedSegment == 1
-        explanation.stringValue = control
+        explanation.stringValue = access.selectedSegment == 1
             ? "Keyboard and mouse control Windows. Leaving the picture releases input, not sharing."
-            : "See the Windows display without sending keyboard or mouse input."
-        explanation.textColor = control ? .labelColor : .secondaryLabelColor
+            : "View only sends no keyboard, mouse or clipboard data."
         updateAction()
     }
 
-    @objc private func changeRemember() {
-        if remember.state == .off, build == .standard, let key = preset.preferenceKey {
-            UserDefaults.standard.removeObject(forKey: key)
-        }
-    }
-
-    func controlTextDidChange(_ notification: Notification) { updateAction() }
-
     private func updateAction() {
-        let known = lastPeer?.host == host.stringValue && lastPeer?.port == port.stringValue
         let stopping = viewer?.stopping == true
+        let invalidPreset = build == .desktop && selection.peer == nil
         if reconnect.pending { action.title = "Cancel Reconnect" }
         else if stopping { action.title = "Disconnecting…" }
         else if viewer != nil { action.title = "Disconnect" }
-        else { action.title = known ? "Reconnect…" : "Connect…" }
-        action.isEnabled = !stopping || reconnect.pending
+        else if selection.peer == nil { action.title = "Set Up Pairing…" }
+        else { action.title = selection.isReconnect ? "Reconnect…" : "Connect…" }
+        action.keyEquivalent = editing ? "\r" : ""
+        action.isEnabled = !invalidPreset && (!stopping || reconnect.pending)
         action.hasDestructiveAction = viewer != nil && !stopping
         reconnectButton.isHidden = reconnect != .available
         menuReconnect.isHidden = reconnectButton.isHidden
         menuAction.title = action.title
         menuAction.isEnabled = action.isEnabled
-        let controls: [NSControl] = [host, port, local, pin, choose, placement, access, remember]
-        let editing = viewer == nil && !reconnect.pending
-        for control in controls where control.isEnabled != editing { control.isEnabled = editing }
-        let canShare = editing && access.selectedSegment == 1
+        menuPairing.isEnabled = editing && !invalidPreset
+        change.isEnabled = menuPairing.isEnabled
+        let configured = editing && selection.peer != nil
+        placement.isEnabled = configured
+        access.isEnabled = configured
+        let canShare = configured && access.selectedSegment == 1
         toMac.isEnabled = canShare
         toWindows.isEnabled = canShare
+        menuReport.isEnabled = editing && report != nil
+        menuFinder.isEnabled = trialURL != nil
+        reportButton.isHidden = !menuReport.isEnabled
+        for item in window.toolbar?.items ?? [] {
+            if item.itemIdentifier == Self.diagnostics { item.isEnabled = menuReport.isEnabled }
+            if item.itemIdentifier == Self.finder { item.isEnabled = menuFinder.isEnabled }
+        }
     }
 
     @objc private func sessionAction() {
         guard window.attachedSheet == nil, !quitting else { return }
         if viewer != nil || reconnect.pending { disconnect(); return }
-        window.makeFirstResponder(nil)
-        do {
-            let peer = try Peer(host: host.stringValue, port: port.stringValue, local: local.stringValue,
-                                certificate: certificate, pin: pin.stringValue,
-                                placement: placement.selectedSegment == 0 ? .left : .right)
-            let mode: Access = access.selectedSegment == 1 ? .control : .view
-            let request = SessionRequest(mode, toMac: toMac.state == .on, toWindows: toWindows.state == .on)
-            confirm(peer, request)
-        } catch {
-            resetSharing()
-            status("Check pairing details", error.message, error: true)
-        }
+        guard var peer = selection.peer else { editPairing(); return }
+        peer.placement = position
+        let mode: Access = access.selectedSegment == 1 ? .control : .view
+        let request = SessionRequest(mode, toMac: toMac.state == .on, toWindows: toWindows.state == .on)
+        confirm(peer, request)
     }
 
     private func confirm(_ peer: Peer, _ request: SessionRequest) {
@@ -373,9 +633,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 guard let self else { return }
                 switch event {
                 case .admitted:
-                    lastPeer = peer
-                    if let key = preset.preferenceKey,
-                       let value = preset.preference(afterAdmission: peer, remember: remember.state == .on) {
+                    if let value = selection.admitted(peer), let key = preset.preferenceKey {
                         UserDefaults.standard.set(value, forKey: key)
                     }
                     reconnect.admitted(request.access, build: build)
@@ -389,23 +647,14 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTextFiel
                 case .ended(let outcome):
                     viewer = nil
                     let next = reconnect.ended(outcome)
-                    if preset.access(for: peer) != .control {
-                        access.selectedSegment = 0
-                        changeAccess()
-                    }
                     showResult(outcome)
                     if case .failed = outcome, !quitting, !NSApp.isActive {
                         NSApp.requestUserAttention(.informationalRequest)
                     }
-                    updateAction()
                     if quitting { NSApp.reply(toApplicationShouldTerminate: true) }
                     else if let next { offerReconnect(peer, token: next) }
                 }
             }
-            host.stringValue = peer.host
-            local.stringValue = peer.local
-            port.stringValue = peer.port
-            pin.stringValue = peer.pin
             status("Connecting…", "Waiting for Windows to authenticate and admit this session.")
             updateAction()
         } catch let error as ValidationError {

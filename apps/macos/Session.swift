@@ -123,6 +123,11 @@ struct Peer: Equatable {
         self.placement = placement
     }
 
+    func sameConnection(as other: Peer) -> Bool {
+        host == other.host && port == other.port && local == other.local &&
+            certificate == other.certificate && pin == other.pin
+    }
+
     var preferences: [String: String] {
         ["host": host, "port": port, "local": local, "certificate": certificate,
          "pin": pin, "placement": placement.rawValue]
@@ -160,7 +165,8 @@ enum LauncherBuild {
 }
 
 // A packaged peer never falls back to a remembered host, even if malformed.
-// Only viewer placement can override the desktop preset, never access or sharing.
+// A desktop can remember a new network route to the same pinned host. Scope
+// the edit to this exact packaged pair so a replacement bundle wins.
 struct LauncherPreset {
     let build: LauncherBuild
     private let packaged: Peer?
@@ -179,10 +185,19 @@ struct LauncherPreset {
         }
     }
 
+    func accepts(_ peer: Peer) -> Bool {
+        build != .desktop || peer.pin == packaged?.pin
+    }
+
     func restore(_ saved: Any?) -> Peer? {
         if build == .standard { return Peer.restore(saved) }
         guard var peer = packaged else { return nil }
-        if build == .desktop, let value = saved as? String, let placement = Placement(rawValue: value) {
+        guard build == .desktop else { return peer }
+        if let fields = saved as? [String: Any], Peer.restore(fields["preset"]) == peer,
+           let selection = Peer.restore(fields["selection"]), accepts(selection) {
+            return selection
+        }
+        if let value = saved as? String, let placement = Placement(rawValue: value) {
             peer.placement = placement
         }
         return peer
@@ -190,9 +205,14 @@ struct LauncherPreset {
 
     func preference(afterAdmission peer: Peer, remember: Bool) -> Any? {
         switch build {
-        case .standard: remember ? peer.preferences : nil
-        case .trial: nil
-        case .desktop: peer.placement.rawValue
+        case .standard: return remember ? peer.preferences : nil
+        case .trial: return nil
+        case .desktop:
+            guard remember, let packaged, accepts(peer) else { return nil }
+            if !peer.sameConnection(as: packaged) {
+                return ["preset": packaged.preferences, "selection": peer.preferences]
+            }
+            return peer.placement.rawValue
         }
     }
 
@@ -200,6 +220,47 @@ struct LauncherPreset {
         guard var peer = packaged else { return .view }
         if build == .desktop { peer.placement = selection.placement }
         return selection == peer ? .control : .view
+    }
+}
+
+// The selected peer may be a draft. Only admission makes it a reconnect
+// target and produces a value for the launcher's preferences domain.
+struct PairingSelection {
+    private let preset: LauncherPreset
+    private(set) var peer: Peer?
+    private(set) var remember: Bool
+    private var previous: Peer?
+
+    init(_ preset: LauncherPreset, saved: Any?) {
+        self.preset = preset
+        peer = preset.restore(saved)
+        remember = preset.build != .trial
+        if preset.build == .standard { previous = peer }
+    }
+
+    var access: Access { peer.map(preset.access(for:)) ?? .view }
+
+    var isReconnect: Bool {
+        guard let previous, let peer else { return false }
+        return peer.sameConnection(as: previous)
+    }
+
+    @discardableResult
+    mutating func change(to peer: Peer, remember: Bool) -> Bool {
+        guard preset.accepts(peer) else { return false }
+        self.peer = peer
+        self.remember = remember && preset.build != .trial
+        return true
+    }
+
+    mutating func admitted(_ peer: Peer) -> Any? {
+        self.peer = peer
+        previous = peer
+        return preset.preference(afterAdmission: peer, remember: remember)
+    }
+
+    mutating func forget() {
+        self = PairingSelection(preset, saved: nil)
     }
 }
 
@@ -221,6 +282,30 @@ func bundledViewer() throws -> URL {
 enum SessionEnd: Equatable {
     case completed(String?), disconnected(String?), closed(String?)
     case failed(String, partial: String? = nil)
+
+    var summary: String? {
+        switch self {
+        case .completed(let text), .disconnected(let text), .closed(let text), .failed(_, let text): text
+        }
+    }
+
+    func notice(for build: LauncherBuild) -> String {
+        switch self {
+        case .completed:
+            switch build {
+            case .trial: "Trial completed."
+            case .desktop: "Session finished."
+            case .standard: "Session finished. Start the Windows host again before reconnecting."
+            }
+        case .disconnected where build == .desktop:
+            "Clipboard off. If Windows is waiting, reconnect within 2 minutes."
+        case .disconnected, .closed:
+            build == .trial ? "Trial incomplete · Disconnected before the session finished."
+                            : "The viewer closed. Check Windows before reconnecting."
+        case .failed(let reason, _):
+            reason
+        }
+    }
 }
 
 // One user request, one clean child exit and one new confirmation. The token
@@ -267,22 +352,9 @@ struct TrialResult {
 
     init?(_ end: SessionEnd, build: LauncherBuild) {
         guard build.recordsResults else { return nil }
-        let status: String
-        let summary: String?
-        switch end {
-        case .completed(let report):
-            status = build == .desktop ? "Session finished." : "Trial completed."
-            summary = report
-        case .disconnected(let report), .closed(let report):
-            status = build == .desktop
-                ? "Clipboard off. If Windows is waiting, reconnect within 2 minutes."
-                : "Trial incomplete · Disconnected before the session finished."
-            summary = report
-        case .failed(let reason, let report):
-            status = build == .desktop ? reason : "Trial failed · \(reason)"
-            summary = report
-        }
-        text = status + "\n" + (summary ?? "No validated frame timings available.")
+        var status = end.notice(for: build)
+        if build == .trial, case .failed = end { status = "Trial failed · " + status }
+        text = status + "\n" + (end.summary ?? "No validated frame timings available.")
     }
 
     static func location(in support: URL? = nil) throws -> URL {

@@ -242,7 +242,8 @@ CLI viewer keeps its timed limit. Do not leave control running unattended.
 
 ### Windows installer for an existing pair (experimental)
 
-The ARM64 MSI installs **Union** in the Start menu and both programs in
+The ARM64 MSI installs **Union** in the Start menu and the WinUI 3 app,
+its private runtime, the desktop controller and the streaming host in
 Program Files. Approve installation only on a device that permits this build.
 The development MSI is unsigned. It does not install a service, open a
 firewall port, start sharing, change UAC or grant control of administrator
@@ -251,32 +252,36 @@ Windows or policy blocks it, stop. Do not change protections to continue.
 
 1. Close any old Windows host. Install `Union-Setup-arm64.msi`, then open
    **Union** normally, not as administrator. Use the Windows account that
-   paired with the Mac. Keep its existing `mac.union-peer` in
-   `%USERPROFILE%\Downloads`. No private key belongs in the setup folder.
-2. **Choose profile…** → `Union Desktop.json`. Check both addresses and
+   paired with the Mac. Put the existing `mac.union-peer` in
+   `%USERPROFILE%\Downloads` for import. No private key belongs in the setup folder.
+2. **Choose profile** → `Union Desktop.json`. Check both addresses and
    independently compare the entire Mac fingerprint before saving.
    The profile has only `bind` (private IPv4:port), `mac` (another private
    IPv4) and `pin` (64 hex digits). It grants no permissions.
+   The verified public certificate and connection are saved locally. Subsequent
+   launches do not need Downloads or the share. **Connection details** shows
+   the pin and report destination; **Forget this Mac** clears the cached peer
+   and video settings, not your original certificates or reports.
 3. With only the built-in panel active and no sensitive content visible,
    choose H.264 or HEVC (H.265 Main), 12/16/24 Mbps and 30/60 fps. The
    launcher defaults to H.264, 24 Mbps, 60 fps. These settings stay fixed
-   through reconnects. **Stop** the group to change them. Both codecs
-   require GPU conversion and hardware encoding and decoding.
-   Leave clipboard unchecked or explicitly opt into plain text. Choose
-   **Review & share…**. Review the desktop, clipboard and report destinations.
-   The checkbox stays locked at your Windows choice through reconnects.
-   A checkmark means Windows allows text, not that the Mac is sharing it.
-   The Mac opts in per connection. Declining or ending the group resets it.
-   Confirm only while supervising both devices. Wait for **Ready for your Mac**
+   through reconnects. **Stop sharing** to change them. Both codecs
+   require GPU conversion and hardware encoding and decoding. Leave
+   **Share clipboard** off or explicitly opt into plain text. Choose
+   **Review sharing**. Review the desktop, clipboard and report destinations.
+   The approved video settings are remembered; clipboard permission is
+   locked only for this group. The Mac opts in per connection. Declining
+   or ending the group resets it. Confirm only while supervising both devices.
+   Wait for **Waiting for Mac**
    before connecting in Union.app. A paired Mac can control the entire desktop.
-4. **Stop** or close the Windows window to end the group. Minimizing is not
+4. **Stop sharing** or close the Windows window to end the group. Minimizing is not
    stopping. Click the Union notification icon to restore the window. Each
    clean Mac disconnect permits another connection within two minutes, up to
    eight sessions per Windows approval. Each needs fresh approval on the Mac.
    A failed session or report save stops the group. Check any unconfirmed exit
    on Windows before retrying. If Windows shows UAC, respond on the Surface.
 5. `%LOCALAPPDATA%\Union` holds the profile, `Last Trial.txt` (last admitted
-   session) and `Last Listener.txt` (no admission). Choosing a profile also
+   session), `Previous Trial.txt` and `Last Listener.txt` (no admission). Choosing a profile also
    enables `Windows Trial.txt` and `Windows Listener.txt` in the selected
    folder for this app launch only, as shown at confirmation. Select the
    profile again after relaunch for shared logs. Idle waits cannot overwrite
@@ -284,10 +289,13 @@ Windows or policy blocks it, stop. Do not change protections to continue.
    apps**. Per-user files and existing pairing credentials are not removed.
 
 To package on a build machine, use the [ARM64 cross-build environment](docs/validation/windows-cross-build.md#rebuild-from-reviewed-source)
-with `--bins`. Put `union-desktop.exe` as `Union.exe` and `union-host.exe`
-in a payload directory. From the repo root:
+with `--bins`. Put `union-desktop.exe` and `union-host.exe` in a fresh
+`PAYLOAD_DIR`. On macOS with Xcode, a .NET 10 or newer SDK and NuGet access,
+run from the repo root:
 
 ```sh
+xcrun --sdk macosx swift apps/icon.swift target/branding
+dotnet publish apps/windows/Union.csproj --artifacts-path target/windows-dotnet -c Release -o PAYLOAD_DIR/UI
 cargo test --locked --manifest-path tools/union-msi/Cargo.toml --test package
 cargo run --locked --manifest-path tools/union-msi/Cargo.toml -- PAYLOAD_DIR Union-Setup-arm64.msi
 ```
@@ -295,13 +303,18 @@ cargo run --locked --manifest-path tools/union-msi/Cargo.toml -- PAYLOAD_DIR Uni
 Use a new output file. Increment the three-part package version for each
 released upgrade. Keep the profile separate from the MSI.
 
+On the Mac, **Change…** opens the pairing editor. A desktop build keeps its
+packaged Windows fingerprint pinned. Changes are remembered only after
+admission; resetting returns to the packaged peer. The toolbar includes session
+details and report location. On macOS 26 and later, AppKit supplies Liquid
+Glass for session controls, never over the remote picture.
+
 ### Supervised desktop sessions
 
-The staged **Desktop** launcher starts a foreground host without a five-minute
+The installed Windows app starts a foreground host without a five-minute
 cutoff. The initial connection and each fresh connection have up to two minutes
-for admission. Stay present and keep the Windows console open. Choose `DESKTOP`
-for control with no clipboard, or `SHARE` to allow opt-in plain text for this
-group of sessions. The Mac still starts with both clipboard directions off.
+for admission. Stay present and keep the Windows app open. The Mac starts
+each connection with both clipboard directions off.
 
 - **Reconnect…** in the Mac launcher or Session menu disconnects first,
   then asks for fresh approval with clipboard off. **Cancel Reconnect**
@@ -309,10 +322,10 @@ group of sessions. The Mac still starts with both clipboard directions off.
   **Disconnect**, select the directions, then connect manually.
 - **Disconnect** or Command–W never starts another viewer. On Windows the
   launcher starts a fresh listener only after a verified clean disconnect
-  and shared report save, for up to eight sessions per approval. Wait for
-  `WINDOWS_CONTROL_READY` before confirming. A failed session, failed
-  preflight or expired admission ends the group. Use Ctrl+C in the Windows
-  console to stop waiting. There is no service, automatic sign-in or autostart.
+  and successful report saves, for up to eight sessions per approval. Wait
+  for **Waiting for Mac** before confirming. A failed session, failed
+  preflight or expired admission ends the group. Choose **Stop sharing** on
+  Windows to stop waiting. There is no service, automatic sign-in or autostart.
 - Test past both the five- and twelve-minute marks, with movement and idle
   stretches. Reconnect once and verify the old session cannot send input,
   the selected display mode and window return, and clipboard is off.
@@ -370,6 +383,12 @@ The maxima for size and encode time can come from different frames.
 A validated picture can still expire in transit.
 
 ### Hardware codec comparison (offline, synthetic only)
+
+For an optional keyframe comparison run `union-host.exe --h264-gop-benchmark`
+on Windows ARM64. It requests the driver default then a 120-picture interval
+on identical synthetic sequences at 24 Mbps, 60 fps. Compare observed IDR
+indices, bytes and encode times after startup. An unsupported encoder request
+fails explicitly. This does not change the live stream.
 
 This benchmark does **not** change the live codec selection or require an
 installation. Stop sharing first. Use a release build on the ARM64 Windows

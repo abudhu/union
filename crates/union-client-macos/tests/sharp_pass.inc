@@ -21,6 +21,55 @@ static BOOL sharp_read(UnionSharpPass *pass, id<MTLDevice> device, CVPixelBuffer
     return YES;
 }
 
+// 64x48 clean aperture in the padded fixture below. At 4:3 reduction these
+// stems land +/-1/6 and +/-1/2 source pixels from the nearest output center.
+// Both grays leave headroom so clipping to black/white cannot hide ringing.
+static void sharp_fractional_stems(UnionSharpPass *pass, id<MTLDevice> device,
+                                   CVPixelBufferRef image, int left, int top) {
+    if (CVPixelBufferLockBaseAddress(image, 0)) { check(NO, "writable stem fixture"); return; }
+    uint8_t *luma = CVPixelBufferGetBaseAddressOfPlane(image, 0);
+    uint8_t *uv = CVPixelBufferGetBaseAddressOfPlane(image, 1);
+    size_t pitch = CVPixelBufferGetBytesPerRowOfPlane(image, 0);
+    size_t uvPitch = CVPixelBufferGetBytesPerRowOfPlane(image, 1);
+    for (int y = 0; y < 48; ++y) {
+        for (int x = 0; x < 64; ++x) {
+            BOOL vertical = x < 40;
+            int pos = vertical ? x : y;
+            BOOL stem = pos == 8 || pos == 17 || pos == 26 || pos == 35;
+            BOOL dark = vertical ? stem : !stem;
+            uint8_t value = dark ? 46 : 206;
+            // A weaker step below the vertical stems needs a tighter bound.
+            if (vertical && y >= 40) value = x < 18 ? 150 : 126;
+            luma[(top + y) * pitch + left + x] = value;
+        }
+        if (!(y & 1)) memset(uv + (top + y) / 2 * uvPitch + left, 128, 64);
+    }
+    if (CVPixelBufferUnlockBaseAddress(image, 0)) { check(NO, "publish stem fixture"); return; }
+    SharpPixel pixels[36][48];
+    if (!sharp_read(pass, device, image, 48, 36, pixels)) return;
+    // Limited-range 46 and 206 map to 35 and 221. Measure contrast against
+    // those plateaus, never an adjacent halo that would reward overshoot.
+    int near = 255, half = 255, halo = 0;
+    const int centers[] = {6, 13, 19, 26};
+    for (int i = 0; i < 4; ++i) {
+        int c = centers[i];
+        int contrast = MIN(221 - pixels[4][c].r, pixels[c][42].r - 35);
+        if (i == 0 || i == 3) near = MIN(near, contrast);
+        else half = MIN(half, contrast);
+    }
+    for (int y = 0; y < 36; ++y) {
+        for (int x = 0; x < 48; ++x) {
+            int value = pixels[y][x].r;
+            halo = MAX(halo, MAX(35 - value, value - 221));
+        }
+    }
+    printf("Metal 4:3 stem contrast (1/6, 1/2): %d, %d of 186; peak halo: %d/255\n", near, half, halo);
+    check(near >= 148 && half >= 109, "fractional dark and light stems retain contrast across both axes");
+    check(halo <= 4, "bounded overshoot on both sides of stems and the background step");
+    check(sharp_color(pixels[33][12], 156, 156, 156, 2) && sharp_color(pixels[33][14], 128, 128, 128, 2),
+          "low-contrast edge stays within two levels of its own plateaus");
+}
+
 static void test_sharp_pass(void) {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     UnionSharpPass *pass = device ? [[UnionSharpPass alloc] initWithDevice:device] : nil;
@@ -96,5 +145,15 @@ static void test_sharp_pass(void) {
             }
         }
         check(smooth, "nonintegral 3.2:1 reduction rejects horizontal and vertical one-pixel moire");
+        SharpPixel medium[30][40];
+        if (!sharp_read(pass, device, image, 40, 30, medium)) return;
+        smooth = YES;
+        for (int y = 17; y <= 22; ++y) {
+            for (int x = 2; x < 38; ++x) {
+                if (x < 18 || x >= 22) smooth &= sharp_color(medium[y][x], 128, 128, 128, 6);
+            }
+        }
+        check(smooth, "8:5 reduction attenuates alternating stripes, not just isolated strokes");
+        sharp_fractional_stems(pass, device, image, left, top);
     } @finally { CVPixelBufferRelease(image); }
 }

@@ -48,10 +48,14 @@ struct Checks {
         precondition(standard.restore(trial) == packaged && standard.access(for: packaged) == .view)
         precondition(standard.preference(afterAdmission: peer, remember: false) == nil)
         let desktop = LauncherPreset(info: ["UnionInteractiveTestPeer": trial, "UnionInteractiveDesktop": true])
-        let position = desktop.preference(afterAdmission: peer, remember: true)
-        precondition(position as? String == "left-half")
         var placed = packaged
         placed.placement = .left
+        let position = desktop.preference(afterAdmission: placed, remember: true)
+        var privateSelection = PairingSelection(desktop, saved: nil)
+        precondition(privateSelection.change(to: placed, remember: false))
+        let optOut = privateSelection.admitted(placed)
+        precondition(optOut == nil && desktop.restore(optOut) == packaged)
+        checkSelection(peer, packaged: packaged, desktop: desktop, trial: preset)
         precondition(desktop.restore(position) == placed && desktop.access(for: placed) == .control)
         precondition(desktop.restore(peer.preferences) == packaged && desktop.access(for: peer) == .view)
         precondition(desktop.restore("invalid") == packaged)
@@ -310,6 +314,45 @@ struct Checks {
         withExtendedLifetime(run) { dispatchMain() }
     }
 
+    static func checkSelection(_ peer: Peer, packaged: Peer, desktop: LauncherPreset, trial: LauncherPreset) {
+        let standard = LauncherPreset(info: [:])
+        var selected = PairingSelection(standard, saved: peer.preferences)
+        precondition(selected.peer == peer && selected.isReconnect && selected.access == .view)
+        var changed = peer.preferences
+        changed["pin"] = String(repeating: "c", count: 64)
+        let other = Peer.restore(changed)!
+        selected.change(to: other, remember: false)
+        precondition(!selected.isReconnect && selected.admitted(other) == nil)
+        precondition(selected.isReconnect && selected.access == .view)
+        selected.forget()
+        precondition(selected.peer == nil && !selected.isReconnect)
+        selected.change(to: other, remember: true)
+        precondition(!selected.isReconnect)
+        let saved = selected.admitted(other)
+        precondition(saved as? [String: String] == other.preferences)
+        precondition(PairingSelection(standard, saved: saved).access == .view)
+
+        var workday = PairingSelection(desktop, saved: nil)
+        precondition(workday.peer == packaged && workday.access == .control && !workday.isReconnect)
+        precondition(!workday.change(to: other, remember: true) && workday.peer == packaged)
+        workday.change(to: peer, remember: true)
+        let custom = workday.admitted(peer)
+        let record = custom as! [String: [String: String]]
+        precondition(record == ["preset": packaged.preferences, "selection": peer.preferences])
+        let restored = PairingSelection(desktop, saved: custom)
+        precondition(restored.peer == peer && restored.access == .view)
+        precondition(desktop.preference(afterAdmission: other, remember: true) == nil)
+        precondition(desktop.restore(["preset": packaged.preferences, "selection": changed]) == packaged)
+        changed["pin"] = peer.pin
+        changed["local"] = "127.0.0.1"
+        precondition(desktop.restore(["preset": packaged.preferences, "selection": changed]) == packaged)
+        let updated = LauncherPreset(info: ["UnionInteractiveTestPeer": other.preferences, "UnionInteractiveDesktop": true])
+        precondition(updated.restore(custom) == other)
+        precondition(trial.restore(custom) == packaged && trial.preference(afterAdmission: peer, remember: true) == nil)
+        workday.forget()
+        precondition(workday.peer == packaged && !workday.isReconnect && workday.access == .control)
+    }
+
     static func checkReconnect(_ peer: Peer, clean: SessionEnd, other: [SessionEnd]) {
         var state = Reconnect.idle
         for (build, access) in [(LauncherBuild.standard, Access.control), (.trial, .control), (.desktop, .view)] {
@@ -333,6 +376,10 @@ struct Checks {
         state.stop(reconnect: false) // Quit or cancel during teardown.
         precondition(state.ended(clean) == nil)
         requestStop()
+        precondition(clean.notice(for: .desktop).contains("2 minutes"))
+        precondition(!SessionEnd.closed(nil).notice(for: .desktop).contains("2 minutes"))
+        precondition(!SessionEnd.completed("many timings").notice(for: .trial).contains("many timings"))
+        precondition(SessionEnd.failed("Network error", partial: "many timings").notice(for: .desktop) == "Network error")
         let canceled = state.ended(clean)!
         state.stop(reconnect: false) // Cancel during the delay.
         requestStop()

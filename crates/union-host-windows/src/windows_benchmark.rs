@@ -226,7 +226,7 @@ impl Upload {
 impl Pipeline {
     fn new(active: &mut ActiveEncoder, format: Format, trial: Trial) -> Result<Self> {
         let upload = match trial {
-            Trial::Dxgi(_) => Some(Upload::new(active, &format)?),
+            Trial::Dxgi(_) | Trial::Gop(_) => Some(Upload::new(active, &format)?),
             Trial::MemoryCheck(_) => None,
         };
         let (events, input, output) = stream_ids(&active.transform)?;
@@ -383,6 +383,50 @@ fn phase(now: Instant) -> Deadline {
     Deadline::new(now, now + PHASE_BUDGET, PHASE_BUDGET)
 }
 
+// Only the experimental arm touches this property. Set after CameraRecord
+// and before type commitment, then check it survived negotiation.
+fn request_gop(transform: &IMFTransform, size: u32) -> Result<ICodecAPI> {
+    use windows::Win32::System::Variant::VARIANT;
+
+    let control: ICodecAPI = api("QueryInterface(ICodecAPI GOP)", transform.cast())?;
+    let table = control.vtable();
+    let raw = control.as_raw();
+    let key = &CODECAPI_AVEncMPVGOPSize;
+    // The SDK specifies VT_UI4. SetValue borrows it for this call only.
+    let value = VARIANT::from(size);
+    exact("GOP IsSupported", unsafe { (table.IsSupported)(raw, key) })?;
+    exact("GOP IsModifiable", unsafe {
+        (table.IsModifiable)(raw, key)
+    })?;
+    exact("GOP SetValue", unsafe {
+        (table.SetValue)(raw, key, &value)
+    })?;
+    Ok(control)
+}
+
+fn verify_gop(control: ICodecAPI, size: u32) -> Result<()> {
+    use std::mem::ManuallyDrop;
+    use windows::Win32::System::Variant::{VARIANT, VT_UI4};
+
+    // Only S_OK transfers an initialized value. Clear exactly once even
+    // on a type mismatch, without coercing any other VARIANT into a u32.
+    let mut value = ManuallyDrop::new(VARIANT::default());
+    exact("GOP GetValue", unsafe {
+        (control.vtable().GetValue)(control.as_raw(), &CODECAPI_AVEncMPVGOPSize, &mut *value)
+    })?;
+    let observed =
+        (value.vt() == VT_UI4).then(|| unsafe { value.Anonymous.Anonymous.Anonymous.ulVal });
+    exact("GOP VariantClear", unsafe {
+        super::super::VariantClear(&mut *value)
+    })?;
+    if observed != Some(size) {
+        return Err(unsupported(&format!(
+            "GOP readback: requested {size}, got {observed:?}"
+        )));
+    }
+    Ok(())
+}
+
 fn encode(
     active: &mut ActiveEncoder,
     format: Format,
@@ -405,9 +449,16 @@ fn encode(
         clsid,
         |active| set_camera_record(&active.transform),
         |active| {
+            let gop = match trial {
+                Trial::Gop(Some(size)) => Some((request_gop(&active.transform, size)?, size)),
+                _ => None,
+            };
             pipeline
                 .format
                 .negotiate(active, pipeline.input, pipeline.output)?;
+            if let Some((control, size)) = gop {
+                verify_gop(control, size)?;
+            }
             let output = pipeline
                 .format
                 .verify_output(&active.transform, pipeline.output)?;
@@ -429,12 +480,14 @@ fn encode(
     let mut bgra = vec![0; WIDTH * HEIGHT * 4];
     let count = match trial {
         Trial::Dxgi(_) => FRAMES,
+        Trial::Gop(_) => 2 * FRAMES,
         Trial::MemoryCheck(_) => 1,
     };
     let mut frames = Vec::with_capacity(count);
     let mut remaining = MAX_CASE - header.as_ref().map_or(0, Vec::len);
     for index in 0..count {
-        render(index, &mut bgra);
+        // Repeat pixels, not timestamps, across the two GOP trial passes.
+        render(index % FRAMES, &mut bgra);
         let (frame, current) = pipeline
             .frame(active, evidence, index, &bgra, remaining)
             .map_err(|error| Error::new(error.code(), format!("frame {index}: {error}")))?;

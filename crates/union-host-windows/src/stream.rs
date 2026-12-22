@@ -283,7 +283,7 @@ enum Format {
         header: Option<H264Config>,
         established: Option<H264Config>,
     },
-    Hevc(hevc::State),
+    Hevc(Box<hevc::State>),
 }
 
 pub struct GenerationConfig {
@@ -304,12 +304,7 @@ impl GenerationConfig {
     }
 
     pub fn new_hevc(generation: u64, width: u16, height: u16) -> Result<Self> {
-        Self::with_format(
-            generation,
-            width,
-            height,
-            Format::Hevc(hevc::State::default()),
-        )
+        Self::with_format(generation, width, height, Format::Hevc(Box::default()))
     }
 
     fn with_format(generation: u64, width: u16, height: u16, format: Format) -> Result<Self> {

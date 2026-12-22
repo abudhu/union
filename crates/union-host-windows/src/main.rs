@@ -99,7 +99,7 @@ fn run_cli_with_checks(
     if arguments
         .as_slice()
         .iter()
-        .any(|arg| arg == codec_benchmark::FLAG)
+        .any(|arg| arg == codec_benchmark::FLAG || arg == codec_benchmark::GOP_FLAG)
     {
         if *desktop_pipe::MANAGED
             || arguments

@@ -28,17 +28,50 @@ Teams runs on the Surface with the camera and microphone connected directly to i
 - **Stage 1 addresses continuity, not remote approval.** When the ordinary Windows desktop is unavailable, stop capture and input, make the pause visible and keep the viewer connected where safe. Resolve the prompt locally on the Surface. Resume video only after verifying the original desktop and obtaining a fresh picture. Require deliberate re-entry and a fresh grant for control. If safety or cleanup cannot be established, end the session. This fallback still requires physical access.
 - **Windows installation.** The [ARM64 development MSI](../README.md#windows-installer-for-an-existing-pair-experimental) passed VM install, idle launch and removal, then a short installed Surface session. The package is unsigned; upgrades remain unverified. Installing as administrator does **not** grant the everyday streaming host control of elevated applications or secure-desktop prompts.
 - **Test workflow:** after each verified trial build, stage the matched artifacts automatically and provide launch steps. Do not overwrite an outstanding attempt or start either endpoint. Live capture, input, clipboard use and device changes remain separate decisions.
-- **Trial logs:** save Windows diagnostics in the same versioned folder as `commands.txt` on success or failure. For “read the latest logs”, compare that build's `Windows Trial.txt` with `~/Library/Application Support/Union/Last Trial.txt` on the Mac. Check times and frame counts before pairing them. Report missing or stale results rather than substituting an older trial.
+- **Trial logs:** choosing `Union Desktop.json` enables shared diagnostics in its folder for that launcher run. Relaunching with a saved Mac alone keeps reports local. For “read the latest logs”, compare that folder's `Windows Trial.txt` with `~/Library/Application Support/Union/Last Trial.txt` on the Mac. Check times and frame counts before pairing them. `Windows Listener.txt` covers attempts without admission. Report missing or stale results rather than substituting an older trial.
+
+### Privileged host decision · 2026-12-22
+
+Separate three capabilities. A successful install, a visible elevated window, and
+control of that window are different results. [Windows restricts input across
+integrity levels](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput);
+a returned count isn't proof the target processed an event.
+
+1. **Ordinary interactive host (current).** Keep the WinUI launcher, pairing,
+   transport, codec, clipboard and diagnostics unelevated. Pause on desktop
+   switches. Never infer elevation solely from missed cursor movement. With
+   the lid open, verify that both declining and accepting a local prompt
+   return video; separately check typing in an ordinary editor.
+2. **Administrator applications on the ordinary desktop (design, not shipped).**
+   Evaluate a separately installed, signed, local-only component for an
+   explicitly authorized session, not elevation of the network host. No arbitrary
+   commands, paths, credentials, clipboard or remote listener in that component.
+   Bind any authorization to the approved user, interactive session, peer,
+   desktop and current lease. Fail closed on lock, desktop change, stale picture,
+   disconnect, process loss or incomplete release. Require a new local decision
+   after any such loss. [Services live in session 0](https://learn.microsoft.com/en-us/windows/win32/services/interactive-services);
+   a service interacting directly with the desktop is not the design.
+   Before shipping, test in the disposable VM with two owned receiver windows
+   (ordinary and elevated): deliberate switch both ways from the Mac, button and
+   keyboard receipts in the intended window only, disconnect mid-drag, no replay
+   after reconnect. Compare the receiver's observations, not just host counters.
+3. **Windows consent desktop (separate unsolved requirement).** [UAC consent and
+   credential prompts are distinct](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/user-account-control/how-it-works).
+   Do not change policy, synthesize approval or transmit credentials. Remain
+   paused unless an officially supported, organization-authorized interactive
+   path can preserve Windows' consent boundary. An administrator-app pass is
+   not a remote-consent pass. Until then resolve prompts on the Surface.
 
 ## Evidence and next decision
 
 **Closed-lid blocker — elevation.** Investigate before relying on the extended session for daily work. A red border or a successful reconnect does not count as recovery. With the lid shut, the operator must be able to return to ordinary work from the Mac when an elevated window has focus, without replaying stale input. Separately verify interaction with an already elevated app and the ability to review and personally approve or decline the real UAC prompt. The earlier lid endurance pass did not test these cases. Keep UAC and the secure desktop enabled.
 
-- **Installed Surface host · `661129a0`:** The first 47.4-second session ended with a clean Mac disconnect (1,105 frames). The supervised reconnect check then produced two Mac sessions with fresh grants. In the last session both sides reported 275 frames and one text transfer each way. Windows Stop ended the next idle listener without capture or input, preserving the session report. The idle stop is still reported as a failure; distinguish it from an interrupted active session. Extended use and Stop during active control remain unverified.
+- **Desktop 0.3.0 · `8902e3a8`:** ARM64 Windows VM install and removal both exited 0. The installed Start shortcut opened WinUI with the cached synthetic Mac after the Downloads certificate was removed. Controller loss during review, relaunch and Forget were exercised without starting sharing. The Mac launcher and offscreen Metal scaling were checked separately. Verify the Surface upgrade, active Stop, idle Stop, shared reports, reconnect and extended use with the new pair. The VM run establishes none of those live results.
+- **Installed Surface host · `661129a0`:** The first 47.4-second session ended with a clean Mac disconnect (1,105 frames). The supervised reconnect check then produced two Mac sessions with fresh grants. In the last session both sides reported 275 frames and one text transfer each way. Windows Stop ended the next idle listener without capture or input, preserving the session report. This older build reported idle Stop as a failure.
 
 - **Desktop return vs. elevated apps:** `9930ffaa` completed five minutes with one desktop pause and return, no video restart and working text clipboard. While elevated PowerShell had focus, the operator could not click even ordinary windows remotely. Selecting ordinary PowerShell on the Surface restored control; refocusing the elevated window reproduced the loss. In a VM comparison, Windows refused to bring the test window forward even from an ordinary app. After a manual switch, the receiver got all 11 events while the elevated program remained open. Mac-only recovery remains unresolved.
 - **Performance:** local stage p95 bounds and [camera analysis](../README.md#mac-app-and-display-controls-experimental) are available. No physical latency result yet.
-- **Codec comparison:** All 1,080 synthetic Surface H.264 and HEVC Main pictures passed the live producer's normalization and Mac hardware decoding. At 16 Mbps HEVC used 30% fewer bytes than H.264 at the same target. At 24 Mbps its slowest post-startup IDR took 66.7 ms to encode; a predicted picture also took 62.6 ms. Keep H.264 at 24 Mbps as the Windows app default pending a [supervised live comparison](../README.md#comparing-live-video). P010 input failed; Main10 is not a live option.
+- **Codec decision:** All 1,080 synthetic Surface pictures passed the live producer and hardware decoder. In live comparisons the operator could not distinguish text, scrolling or responsiveness. H.264 24, HEVC 16 and HEVC 24 closed normally; slowest recurring keyframes took 25.6, 73.1 and 68.7 ms respectively. Workloads differed. Keep H.264 at 24 Mbps and 60 fps as default. Six recurring IDRs consumed 22.7% of H.264 bytes but only 6/416 pictures. Even eliminating three at the peak cost would save at most 0.185 ms of observed encode work per picture before replacement costs. Keep the current schedule and recovery limits. Only reconsider after measuring actual longer-GOP output and latency on the Surface. P010 input failed; Main10 is not a live option.
 
 - **Working in supervised runs:** native Surface capture and Qualcomm hardware H.264 encoding, paired LAN video and input, Mac hardware decoding, Metal Sharper Fit and a local cursor. This is not evidence of all-day reliability or sustained 60 FPS.
 - **Closed-lid baseline · `c659f6a0`:** after the five-minute baseline, the 12-minute session and fresh one-minute connection both completed. The Mac acquired a new input grant on reconnect. Neither session reported video restarts, focus losses, host picture expirations or unresolved input. The long run had an unexplained 11.18 s gap between Mac enqueues; the operator reported no disruption. Record whether it recurs during active use before attributing a cause.

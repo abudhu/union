@@ -45,6 +45,7 @@ if [ "$1" = check ]; then
     stage=$(mktemp -d "${TMPDIR:-/tmp}/union-check.XXXXXXXX")
     trap 'rm -rf "$stage"' EXIT
     compile -typecheck "$src/Union.swift"
+    xcrun --sdk macosx swiftc -typecheck "$src/../icon.swift"
     compile "$src/Checks.swift" -o "$stage/checks"
     "$stage/checks"
     exit 0
@@ -66,7 +67,9 @@ trap 'rm -rf "$stage"' EXIT
 app=$stage/Union.app
 bin=$app/Contents/MacOS
 viewer=$bin/union-client-macos
-mkdir -p "$bin"
+mkdir -p "$bin" "$app/Contents/Resources"
+xcrun --sdk macosx swift "$src/../icon.swift" "$stage"
+iconutil -c icns -o "$app/Contents/Resources/Union.icns" "$stage/Union.iconset"
 install -m 755 "$client" "$viewer"
 digest=$(shasum -a 256 < "$viewer")
 [ "${digest%% *}" = "$expected" ] || fail 'Client digest does not match the validation receipt.'
