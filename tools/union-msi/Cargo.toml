@@ -1,0 +1,18 @@
+[package]
+name = "union-msi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+publish = false
+
+[workspace]
+
+[dependencies]
+embala-msi = "=0.17.1"
+msi = "0.11"
+object = { version = "0.39", default-features = false, features = ["pe", "read_core", "std"] }
+tempfile = "3"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+cab = "0.6"
