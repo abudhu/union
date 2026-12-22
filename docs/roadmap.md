@@ -87,6 +87,18 @@ stream or requiring a second sign-in is not. Any proposed component must
 support the existing Windows 11 ARM64 console session, direct LAN operation
 and personal consent under unchanged policy. No such integration is verified.
 
+**Embedded SDK assessment:** [RealVNC's SDK overview](https://www.realvnc.com/en/developer/docs/latest/overview.html)
+explicitly distinguishes a user desktop that stops at elevation from a
+console that includes Windows UAC screens. This is SDK documentation, not
+a claim about the standalone viewer. Its [platform matrix](https://www.realvnc.com/en/developer/docs/latest/overview.html#supported-platforms)
+lists Windows x64 for the server and macOS on Arm through Ventura, not
+native Windows 11 ARM64 or the current Mac OS version. Its documented
+[direct connection](https://www.realvnc.com/en/developer/docs/latest/overview.html#direct-tcp)
+uses TCP, not Union's paired QUIC session. Don't adopt it on this evidence.
+Before a trial, require confirmation that the supported SDK works on both
+target platforms, permits personal Yes and No inside Union, and does not
+require another remote session or extend access to lock or sign-in screens.
+
 Test on the ARM64 VM first. The operator must read and answer the genuine
 prompt in Union, not through the hypervisor console. Verify both outcomes,
 switching between ordinary and elevated apps, and disconnecting while paused
