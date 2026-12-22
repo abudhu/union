@@ -245,7 +245,7 @@ fn view(
             connection = async {
                 match options.mode {
                     ConnectMode::View => ClientConnection::connect_view_only(options.host, options.local, &identity, &host).await,
-                    ConnectMode::Control => ClientConnection::connect_interactive(options.host, options.local, &identity, &host).await,
+                    ConnectMode::Control => ClientConnection::connect_interactive_with_images(options.host, options.local, &identity, &host, options.images.enabled()).await,
                 }
             } => connection.map_err(|error| admission_failure(error, launched))?,
         };
@@ -260,7 +260,7 @@ fn view(
             writeln!(out, "{{\"event\":\"admitted\"}}").and_then(|()| out.flush())
                 .map_err(|e| format!("launcher channel: {e}"))?;
         }
-        Ok(window_probe::run_live(control, deadline, options.placement, options.mode, options.clipboard, desktop).await)
+        Ok(window_probe::run_live(control, deadline, options.placement, options.mode, (options.clipboard, options.images), desktop).await)
     });
     // A blocked decoder cannot be interrupted. On an unsuccessful join, do
     // not let dropping the runtime wait forever; the CLI exits as failed.

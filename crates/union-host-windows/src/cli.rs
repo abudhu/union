@@ -19,7 +19,7 @@ union-host --pair-export <NEW_PUBLIC_CERT>
 union-host --check-host-lock
 union-host --check-host-desktop
 union-host --serve-view <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--seconds 60] --json
-union-host --serve-control <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--gpu-input [--codec h264|hevc] [--fps 30|60] [--mbps 8|12|16|24|40]] [--local-cursor] [--clipboard to-mac|to-windows|both] [--seconds N|--until-disconnect] --json
+union-host --serve-control <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--gpu-input [--codec h264|hevc] [--fps 30|60] [--mbps 8|12|16|24|40]] [--local-cursor] [--clipboard to-mac|to-windows|both] [--image-clipboard to-mac|to-windows|both] [--seconds N|--until-disconnect] --json
 
 No mode: no capture and exit 2. --probe explicitly consents to capture the
 selected monitor (default: primary). Monitor indices are zero-based in the
@@ -35,6 +35,8 @@ The capture ceiling defaults to 30 fps. --fps 60 requires --gpu-input.
 --clipboard permits new plain-text copies (up to 32 KiB UTF-8) in the named
 directions for this control session only. Off by default. The paired Mac must
 also opt in and may request only permitted directions.
+--image-clipboard independently permits new image copies in those directions.
+It requires separate opt-in from the Mac. Not available in view-only mode.
 --until-disconnect permits a single desktop session until the paired Mac
 disconnects or you press Ctrl+C. It is not a timed trial or a background service.
 --codec-benchmark writes nine independent synthetic hardware trials to a new
@@ -181,6 +183,7 @@ pub struct ViewArgs {
     pub bitrate: Bitrate,
     pub local_cursor: bool,
     pub clipboard: Directions,
+    pub images: Directions,
     pub seconds: Option<u64>,
 }
 
@@ -368,7 +371,15 @@ fn cert_path(value: &str) -> Result<PathBuf, String> {
 
 impl ViewArgs {
     pub(crate) fn clipboard_argument(&self) -> Option<&'static str> {
-        match (self.clipboard.send, self.clipboard.receive) {
+        Self::clipboard_mode(self.clipboard)
+    }
+
+    pub(crate) fn image_clipboard_argument(&self) -> Option<&'static str> {
+        Self::clipboard_mode(self.images)
+    }
+
+    fn clipboard_mode(directions: Directions) -> Option<&'static str> {
+        match (directions.send, directions.receive) {
             (false, false) => None,
             (true, false) => Some("to-mac"),
             (false, true) => Some("to-windows"),
@@ -481,6 +492,21 @@ impl ViewArgs {
             }
             _ => (Directions::default(), tail),
         };
+        let (images, tail) = match tail {
+            [flag, value, rest @ ..]
+                if flag == "--image-clipboard" && access == Access::Control =>
+            {
+                (
+                    Directions::parse(value, true)
+                        .ok_or("--image-clipboard requires to-mac, to-windows or both")?,
+                    rest,
+                )
+            }
+            [flag, ..] if flag == "--image-clipboard" => {
+                return Err("--image-clipboard requires control mode".into());
+            }
+            _ => (Directions::default(), tail),
+        };
         let seconds = match tail {
             [json] if json == "--json" => Some(FULL_VIEW_SECONDS),
             [flag, json]
@@ -517,6 +543,7 @@ impl ViewArgs {
             bitrate,
             local_cursor,
             clipboard,
+            images,
             seconds,
             client_cert: cert_path(client_cert)?,
             client_pin: client_pin
@@ -773,6 +800,53 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn image_clipboard_is_independent_directional_and_control_only() {
+        let run = |mode, tail: &[&str]| {
+            let mut args = vec![
+                mode,
+                "192.168.1.10:4433",
+                "192.168.1.11",
+                "mac.der",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "--monitor-index",
+                "0",
+            ];
+            args.extend_from_slice(tail);
+            args.push("--json");
+            parse(&args)
+        };
+        for (value, send, receive) in [
+            ("to-mac", true, false),
+            ("to-windows", false, true),
+            ("both", true, true),
+        ] {
+            let Ok(ParseResult::Run(Args {
+                invocation: Invocation::ServeView(view),
+                ..
+            })) = run("--serve-control", &["--image-clipboard", value])
+            else {
+                panic!("missing image consent")
+            };
+            assert_eq!(view.images, Directions { send, receive });
+            assert_eq!(view.image_clipboard_argument(), Some(value));
+            assert!(!view.clipboard.enabled());
+        }
+        assert!(
+            matches!(run("--serve-control", &["--clipboard", "to-mac", "--image-clipboard", "to-windows"]),
+            Ok(ParseResult::Run(Args { invocation: Invocation::ServeView(view), .. })) if view.clipboard.send && view.images.receive)
+        );
+        assert!(run("--serve-view", &["--image-clipboard", "both"]).is_err());
+        assert!(run("--serve-control", &["--image-clipboard", "png"]).is_err());
+        assert!(
+            run(
+                "--serve-control",
+                &["--image-clipboard", "both", "--image-clipboard", "to-mac"]
+            )
+            .is_err()
+        );
     }
 
     #[test]

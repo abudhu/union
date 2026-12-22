@@ -20,8 +20,11 @@ use union_core::{
 
 use crate::{
     Role,
-    session::{ClipboardLink, IO_LIMIT, TextOwner},
-    tls::{INTERACTIVE_ALPN, STREAM_WINDOW, inbound_uni_limit},
+    image::ImageLink,
+    session::{ClipboardBidi, ClipboardLink, IO_LIMIT, Route, TextOwner},
+    tls::{
+        STREAM_WINDOW, enable_image_credit, has_image_alpn, inbound_uni_limit, is_interactive_alpn,
+    },
     video::VideoFailure,
 };
 
@@ -174,6 +177,8 @@ struct State {
     lanes: Lanes,
     incoming: Incoming,
     clipboard: Option<TextOwner>,
+    images: Option<TextOwner>,
+    clipboard_bidi: Option<ClipboardBidi>,
 }
 
 #[derive(Clone, Copy)]
@@ -440,10 +445,14 @@ impl DataStreams {
     pub(crate) fn new(link: &Connection, role: Role, binding: SessionInfo, alpn: &[u8]) -> Self {
         let (changed, _) = watch::channel(());
         let close_waker = Waker::from(Arc::new(CloseWake(changed.clone())));
+        let clipboard_bidi = (is_interactive_alpn(alpn) && has_image_alpn(link)).then(|| {
+            enable_image_credit(link, role);
+            ClipboardBidi::default()
+        });
         Self(Arc::new(Shared {
             role,
             binding,
-            interactive: alpn == INTERACTIVE_ALPN,
+            interactive: is_interactive_alpn(alpn),
             state: Mutex::new(State {
                 link: Some(link.clone()),
                 close_wait: None,
@@ -451,6 +460,8 @@ impl DataStreams {
                 lanes: Lanes::default(),
                 incoming: Incoming::default(),
                 clipboard: None,
+                images: None,
+                clipboard_bidi,
             }),
             changed,
             close_waker,
@@ -479,32 +490,59 @@ impl DataStreams {
     }
 
     pub(crate) fn clipboard(&self, directions: Directions) -> Option<ClipboardLink> {
+        self.claim_clipboard(directions, Route::Text)
+    }
+
+    pub(crate) fn clipboard_images(&self, directions: Directions) -> Option<ImageLink> {
+        self.claim_clipboard(directions, Route::Image)
+            .map(ImageLink)
+    }
+
+    fn claim_clipboard(&self, directions: Directions, route: Route) -> Option<ClipboardLink> {
         if !self.0.interactive || !directions.enabled() {
             return None;
         }
         let mut state = self.state();
-        if state.clipboard.is_some() {
+        let slot = match route {
+            Route::Text => &state.clipboard,
+            Route::Image => &state.images,
+        };
+        if slot.is_some() {
             return None;
         }
         let info = SessionInfo {
             generation: state.current().ok()?,
             ..self.0.binding
         };
-        let (owner, link) = TextOwner::claim(state.live().ok()?, self.0.role, info, directions)?;
-        state.clipboard = Some(owner);
+        let (owner, link) = TextOwner::claim(
+            state.live().ok()?,
+            self.0.role,
+            info,
+            directions,
+            state.clipboard_bidi.clone(),
+            route,
+        )?;
+        match route {
+            Route::Text => state.clipboard = Some(owner),
+            Route::Image => state.images = Some(owner),
+        }
         Some(link)
     }
 
     /// End application access before the terminal receipt, retaining the
     /// stream until peer close. Dropping it now would send a premature RESET.
     pub(crate) fn fence_clipboard(&self) {
-        if let Some(owner) = &self.state().clipboard {
+        let state = self.state();
+        for owner in [&state.clipboard, &state.images].into_iter().flatten() {
             owner.generation(None);
         }
     }
 
     pub(crate) fn stop_clipboard(&self) {
-        self.state().clipboard = None;
+        let mut state = self.state();
+        state.clipboard = None;
+        state.images = None;
+        state.clipboard_bidi = None;
     }
 
     pub(crate) fn fence_generation(&self, next: u64) {
@@ -521,7 +559,7 @@ impl DataStreams {
             if state.link.is_none() {
                 return;
             }
-            if let Some(clipboard) = &state.clipboard {
+            for clipboard in [&state.clipboard, &state.images].into_iter().flatten() {
                 clipboard.generation(match generation {
                     Generation::Current(value) => Some(value),
                     Generation::Advancing(_) => None,
@@ -554,6 +592,8 @@ impl DataStreams {
         {
             let mut state = self.state();
             state.clipboard = None;
+            state.images = None;
+            state.clipboard_bidi = None;
             let link = state.link.take();
             fence_control();
             state.lanes = Lanes::default();
@@ -570,6 +610,8 @@ impl DataStreams {
         state.link.is_none()
             && state.close_wait.is_none()
             && state.clipboard.is_none()
+            && state.images.is_none()
+            && state.clipboard_bidi.is_none()
             && state.lanes.send.iter().all(Option::is_none)
             && state.lanes.receive.iter().all(Option::is_none)
             && state.incoming.next.is_none()

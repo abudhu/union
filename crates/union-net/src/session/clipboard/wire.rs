@@ -11,11 +11,12 @@ use quinn::{RecvStream, SendStream};
 use tokio::time::Instant;
 use union_core::{
     clipboard::Directions,
+    clipboard_image::MAX_BYTES as MAX_IMAGE_BYTES,
     session::{INITIAL_GENERATION, LAST_VIEW_GENERATION},
     wire::{MAX_CLIPBOARD_TEXT_BYTES, SessionId},
 };
 
-use super::{IO_LIMIT, QUEUE_LIMIT, TextError, TextFrame};
+use super::{IO_LIMIT, ImageFrame, QUEUE_LIMIT, Route, TextError, TextFrame};
 
 const HEADER: usize = 56;
 const HELLO: u8 = 1;
@@ -26,6 +27,9 @@ const OFFER: u8 = 5;
 const REJECT: u8 = 6;
 const ACCEPT: u8 = 7;
 const BASELINE: u8 = 8;
+const IMAGE_DATA: u8 = 9;
+const WITHDRAW: u8 = 10;
+const IMAGE_READ_BUDGET: usize = 64 * 1024;
 const RESET: u32 = 0x111;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,6 +44,7 @@ pub(super) enum Message {
     State(bool),
     Baseline,
     Frame(TextFrame),
+    Image(ImageFrame),
     Aborted,
 }
 
@@ -62,7 +67,12 @@ impl Packet {
         }
     }
 
-    fn encode(session: SessionId, scope: Scope, message: Message) -> Result<Self, TextError> {
+    fn encode(
+        session: SessionId,
+        scope: Scope,
+        message: Message,
+        route: Route,
+    ) -> Result<Self, TextError> {
         let (tag, id, payload) = match message {
             Message::Hello(mask) => (HELLO, mask, Vec::new()),
             Message::State(active) => (if active { ACTIVE } else { PAUSED }, 0, Vec::new()),
@@ -77,13 +87,30 @@ impl Packet {
             Message::Frame(TextFrame::Ack { id, accepted }) => {
                 (if accepted { ACCEPT } else { REJECT }, id, Vec::new())
             }
+            Message::Image(frame) => match frame {
+                ImageFrame::Offer(id) => (OFFER, id, Vec::new()),
+                ImageFrame::Request(id) => (REQUEST, id, Vec::new()),
+                ImageFrame::Withdraw(id) => (WITHDRAW, id, Vec::new()),
+                ImageFrame::Data { id, png } if !png.is_empty() && png.len() <= MAX_IMAGE_BYTES => {
+                    (IMAGE_DATA, id, png)
+                }
+                ImageFrame::Data { .. } => return Err(TextError),
+                ImageFrame::Ack { id, accepted } => {
+                    (if accepted { ACCEPT } else { REJECT }, id, Vec::new())
+                }
+            },
             Message::Aborted => unreachable!("only partial writes can be aborted"),
         };
-        if matches!(tag, REQUEST | OFFER | REJECT | ACCEPT) && id == 0 {
+        if matches!(
+            tag,
+            REQUEST | OFFER | REJECT | ACCEPT | IMAGE_DATA | WITHDRAW
+        ) && id == 0
+        {
             return Err(TextError);
         }
         let mut header = [0; HEADER];
-        header[..4].copy_from_slice(&[b'D', b'U', 1, tag]);
+        header[..3].copy_from_slice(route.magic());
+        header[3] = tag;
         header[4..20].copy_from_slice(&session);
         header[20..28].copy_from_slice(&scope.generation.to_be_bytes());
         header[28..36].copy_from_slice(&scope.source.to_be_bytes());
@@ -120,15 +147,21 @@ impl Packet {
         consent: Option<Directions>,
         inbound: Option<Scope>,
         baselined: bool,
+        route: Route,
+        credit: &mut Option<u64>,
     ) -> Result<(), TextError> {
         let scope = self.scope();
         let tag = self.header[3];
         let len = self.length();
-        if &self.header[..3] != b"DU\x01"
+        let length_ok = match (route, tag) {
+            (Route::Text, OFFER) => len <= MAX_CLIPBOARD_TEXT_BYTES as usize,
+            (Route::Image, IMAGE_DATA) => (1..=MAX_IMAGE_BYTES).contains(&len),
+            _ => len == 0,
+        };
+        if &self.header[..3] != route.magic()
             || self.header[4..20] != session
             || !(INITIAL_GENERATION..=LAST_VIEW_GENERATION).contains(&scope.generation)
-            || len > MAX_CLIPBOARD_TEXT_BYTES as usize
-            || (tag != OFFER && len != 0)
+            || !length_ok
         {
             return Err(TextError);
         }
@@ -136,15 +169,14 @@ impl Packet {
             (HELLO, None) => scope.source == 0 && scope.target == 0 && (1..=3).contains(&self.id()),
             (PAUSED | ACTIVE, Some(_)) => scope.source != 0 && self.id() == 0,
             (BASELINE, Some(_)) => scope.source != 0 && scope.target != 0 && self.id() == 0,
-            (REQUEST | OFFER | REJECT | ACCEPT, Some(directions)) => {
-                scope.source != 0
-                    && scope.target != 0
-                    && self.id() != 0
-                    && match tag {
-                        REQUEST | ACCEPT => directions.send,
-                        OFFER => directions.receive,
-                        _ => true, // negative receipt also ends a request
-                    }
+            (_, Some(directions)) if scope.source != 0 && scope.target != 0 && self.id() != 0 => {
+                match (route, tag) {
+                    (_, REQUEST) | (Route::Text, ACCEPT) => directions.send,
+                    (_, OFFER) | (Route::Image, IMAGE_DATA | WITHDRAW) => directions.receive,
+                    (Route::Text, REJECT) => true, // negative receipt also ends a request
+                    (Route::Image, ACCEPT | REJECT) => directions.send,
+                    _ => false,
+                }
             }
             _ => false,
         };
@@ -154,12 +186,20 @@ impl Packet {
         // Baseline is itself episode-bound. A stale or premature application
         // record is consumed without allocating or exposing its payload.
         if tag < REQUEST || (Some(scope) == inbound && (tag == BASELINE || baselined)) {
+            if tag == IMAGE_DATA {
+                // No allocation for a stale body, a duplicate body, or one
+                // that is not covered by the receiver's current request.
+                if *credit != Some(self.id()) {
+                    return Ok(());
+                }
+                *credit = None;
+            }
             self.payload = Some(vec![0; len]);
         }
         Ok(())
     }
 
-    fn decode(self, commit: u8) -> Result<(Scope, Message), TextError> {
+    fn decode(self, commit: u8, route: Route) -> Result<(Scope, Message), TextError> {
         let scope = self.scope();
         let id = self.id();
         if commit > 1 {
@@ -172,6 +212,17 @@ impl Packet {
             HELLO => Message::Hello(id),
             PAUSED | ACTIVE => Message::State(self.header[3] == ACTIVE),
             BASELINE => Message::Baseline,
+            tag if route == Route::Image => Message::Image(match tag {
+                OFFER => ImageFrame::Offer(id),
+                REQUEST => ImageFrame::Request(id),
+                WITHDRAW => ImageFrame::Withdraw(id),
+                IMAGE_DATA => ImageFrame::Data { id, png: payload },
+                ACCEPT | REJECT => ImageFrame::Ack {
+                    id,
+                    accepted: tag == ACCEPT,
+                },
+                _ => return Err(TextError),
+            }),
             REQUEST => Message::Frame(TextFrame::Request { id }),
             OFFER => {
                 let text = String::from_utf8(payload).map_err(|_| TextError)?;
@@ -194,6 +245,8 @@ pub(super) struct Wire {
     send: SendStream,
     receive: RecvStream,
     session: SessionId,
+    route: Route,
+    credit: Option<u64>,
     out: VecDeque<Packet>,
     input: Packet,
 }
@@ -206,19 +259,27 @@ impl Drop for Wire {
 }
 
 impl Wire {
-    pub fn new(streams: (SendStream, RecvStream), session: SessionId) -> Result<Self, TextError> {
+    pub fn new(
+        streams: (SendStream, RecvStream),
+        session: SessionId,
+        route: Route,
+    ) -> Result<Self, TextError> {
         let (send, receive) = streams;
-        send.set_priority(0).map_err(|_| TextError)?; // below video and control
+        send.set_priority(if route == Route::Image { -1 } else { 0 })
+            .map_err(|_| TextError)?;
         Ok(Self {
             send,
             receive,
             session,
+            route,
+            credit: None,
             out: VecDeque::new(),
             input: Packet::empty(),
         })
     }
 
     pub fn revoke(&mut self) {
+        self.credit = None;
         if self.input.used >= HEADER && self.input.header[3] >= REQUEST {
             self.input.payload = None;
         }
@@ -231,12 +292,34 @@ impl Wire {
         });
     }
 
+    pub fn cancel_image_send(&mut self) {
+        self.out.retain_mut(|packet| {
+            if packet.header[3] != IMAGE_DATA {
+                return true;
+            }
+            packet.payload = None;
+            packet.used != 0
+        });
+    }
+
+    pub fn cancel_image_receive(&mut self) {
+        self.credit = None;
+        if self.input.used >= HEADER && self.input.header[3] == IMAGE_DATA {
+            self.input.payload = None;
+        }
+    }
+
+    pub fn expect_image(&mut self, id: u64) {
+        self.cancel_image_receive();
+        self.credit = Some(id);
+    }
+
     pub fn queue(&mut self, scope: Scope, message: Message) -> Result<(), TextError> {
         if self.out.len() >= QUEUE_LIMIT {
             return Err(TextError);
         }
         self.out
-            .push_back(Packet::encode(self.session, scope, message)?);
+            .push_back(Packet::encode(self.session, scope, message, self.route)?);
         Ok(())
     }
 
@@ -280,7 +363,15 @@ impl Wire {
         let packet = &mut self.input;
         let mut discard = [0; 1024];
         let mut commit = [0];
+        let mut budget = if self.route == Route::Image {
+            IMAGE_READ_BUDGET
+        } else {
+            usize::MAX
+        };
         loop {
+            if budget == 0 {
+                return Ok(None);
+            }
             if packet.deadline.is_some_and(|end| Instant::now() >= end) {
                 return Err(TextError);
             }
@@ -299,19 +390,30 @@ impl Wire {
             } else {
                 &mut commit[..]
             };
-            match self.receive.poll_read(&mut cx, buffer) {
+            let limit = buffer.len().min(budget);
+            match self.receive.poll_read(&mut cx, &mut buffer[..limit]) {
                 Poll::Pending => return Ok(None),
                 Poll::Ready(Err(_) | Ok(0)) => return Err(TextError),
-                Poll::Ready(Ok(n)) => packet.used += n,
+                Poll::Ready(Ok(n)) => {
+                    packet.used += n;
+                    budget -= n;
+                }
             }
             packet
                 .deadline
                 .get_or_insert_with(|| Instant::now() + IO_LIMIT);
             if packet.used == HEADER {
-                packet.admit(self.session, consent, inbound, baselined)?;
+                packet.admit(
+                    self.session,
+                    consent,
+                    inbound,
+                    baselined,
+                    self.route,
+                    &mut self.credit,
+                )?;
             } else if packet.used > end {
                 let packet = std::mem::replace(packet, Packet::empty());
-                return packet.decode(commit[0]).map(Some);
+                return packet.decode(commit[0], self.route).map(Some);
             }
         }
     }
@@ -320,6 +422,61 @@ impl Wire {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_credit_allows_one_current_body_not_wrong_version_oversize_or_stale() {
+        let scope = Scope {
+            generation: 1,
+            source: 2,
+            target: 1,
+        };
+        let directions = Directions {
+            send: false,
+            receive: true,
+        };
+        let mut credit = Some(7);
+        let make = |id, size| {
+            Packet::encode(
+                [1; 16],
+                scope,
+                Message::Image(ImageFrame::Data {
+                    id,
+                    png: vec![1; size],
+                }),
+                Route::Image,
+            )
+        };
+        let admit = |packet: &mut Packet, scope, credit: &mut Option<u64>| {
+            packet.admit([1; 16], Some(directions), scope, true, Route::Image, credit)
+        };
+        assert!(make(7, 0).is_err());
+        assert!(make(7, MAX_IMAGE_BYTES + 1).is_err());
+        assert!(make(0, 1).is_err());
+        for (id, current) in [(8, Some(scope)), (7, None)] {
+            let mut p = make(id, 1).unwrap();
+            p.payload = None;
+            admit(&mut p, current, &mut credit).unwrap();
+            assert!(p.payload.is_none() && credit == Some(7));
+        }
+        let mut p = make(7, 1).unwrap();
+        p.payload = None;
+        p.header[2] = 2;
+        assert!(admit(&mut p, Some(scope), &mut credit).is_err());
+        p.header[2] = 1;
+        p.header[52..].copy_from_slice(&((MAX_IMAGE_BYTES + 1) as u32).to_be_bytes());
+        assert!(admit(&mut p, Some(scope), &mut credit).is_err());
+        p.header[52..].copy_from_slice(&1u32.to_be_bytes());
+        admit(&mut p, Some(scope), &mut credit).unwrap();
+        assert!(p.payload.is_some() && credit.is_none());
+        assert!(matches!(
+            p.decode(0, Route::Image).unwrap().1,
+            Message::Aborted
+        ));
+        let mut duplicate = make(7, 1).unwrap();
+        duplicate.payload = None;
+        admit(&mut duplicate, Some(scope), &mut credit).unwrap();
+        assert!(duplicate.payload.is_none());
+    }
 
     #[test]
     fn invalid_utf8_nul_and_unknown_commit_never_become_text() {
@@ -333,6 +490,7 @@ mod tests {
                 [1; 16],
                 scope,
                 Message::Frame(TextFrame::Offer { id: 1, text }),
+                Route::Text,
             )
         };
         assert!(make("a\0b".into()).is_err());
@@ -340,8 +498,8 @@ mod tests {
         for byte in [0, 0xff] {
             let mut packet = make("a".into()).unwrap();
             packet.payload = Some(vec![byte]);
-            assert!(packet.decode(1).is_err());
+            assert!(packet.decode(1, Route::Text).is_err());
         }
-        assert!(make("a".into()).unwrap().decode(2).is_err());
+        assert!(make("a".into()).unwrap().decode(2, Route::Text).is_err());
     }
 }

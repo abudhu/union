@@ -62,7 +62,7 @@ struct Checks {
         trial["pin"] = ""
         precondition(LauncherPreset(info: ["UnionInteractiveTestPeer": trial]).restore(peer.preferences) == nil)
         precondition(Set(peer.preferences.keys) == ["host", "port", "local", "certificate", "pin", "placement"])
-        let view = SessionRequest(.view, toMac: true, toWindows: true)
+        let view = SessionRequest(.view, toMac: true, toWindows: true, imagesToMac: true, imagesToWindows: true)
         precondition(peer.arguments(for: view) == ["--connect-view", "172.16.0.9", "192.168.1.2:54321",
                                                   path, fingerprint.lowercased(), "--placement", "left-half", "--json"])
         for (request, option, direction) in [
@@ -80,11 +80,20 @@ struct Checks {
             precondition(connected.contains("unconfirmed") && connected.contains("still sent"))
             precondition(consent.contains("2 minutes") && connected.contains("2 minutes"))
         }
+        let images = SessionRequest(.control, imagesToMac: true)
+        precondition(Array(peer.arguments(for: images).suffix(3)) == ["--image-clipboard", "to-mac", "--json"])
+        precondition(!peer.arguments(for: images).contains("--clipboard"))
+        precondition(images.confirmation(for: .desktop).contains("Windows → Mac") && images.confirmation(for: .desktop).contains("screenshots"))
+        precondition(images.admitted(for: .desktop).contains("Images requested"))
+        let mixed = SessionRequest(.control, toWindows: true, imagesToMac: true, imagesToWindows: true)
+        precondition(Array(peer.arguments(for: mixed).suffix(5)) == ["--clipboard", "to-windows", "--image-clipboard", "both", "--json"])
         trial = packaged.preferences
         trial["clipboard"] = "both"
+        trial["images"] = "both"
         let restored = LauncherPreset(info: ["UnionInteractiveTestPeer": trial])
         let reconnect = SessionRequest(restored.access(for: restored.restore(nil)!))
         precondition(!packaged.arguments(for: reconnect).contains("--clipboard"))
+        precondition(!packaged.arguments(for: reconnect).contains("--image-clipboard"))
         precondition(reconnect.admitted(for: .trial).contains("Clipboard off"))
         precondition(!reconnect.confirmation(for: .trial).contains("2 minutes"))
         for (key, value) in [("host", "172.32.0.1"), ("host", "172.16.0.9"), ("local", "127.0.0.1"),

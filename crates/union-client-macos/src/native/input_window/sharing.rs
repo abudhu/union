@@ -1,14 +1,16 @@
 //! The paired window is the only pasteboard driver. No timer, task or callback
 //! retains the control client, window, input lease or a previous text sample.
-use crate::clipboard::Pasteboard;
+use crate::{clipboard::Pasteboard, image_pasteboard::ImagePasteboard};
 use std::time::Duration;
 use tokio::time::Instant;
 use union_core::{
     clipboard::Directions,
+    clipboard_image::Pixels,
     wire::{MAX_CLIPBOARD_TEXT_BYTES, PasteStamp},
 };
 use union_net::{
     ClipboardLink,
+    image::{ImageLink, ImageSync, NativeImage},
     text::{NativeText, TextStats, TextSync},
 };
 
@@ -60,6 +62,57 @@ impl NativeText for Board<'_> {
     }
 }
 
+struct ImageBoard<'a> {
+    owner: &'a mut Option<ImagePasteboard>,
+    connected: &'a dyn Fn() -> bool,
+}
+
+impl NativeImage for ImageBoard<'_> {
+    fn active(&self) -> bool {
+        (self.connected)()
+    }
+
+    fn begin(&mut self, _directions: Directions) -> Option<u64> {
+        if !self.active() {
+            return None;
+        }
+        let (board, baseline) = ImagePasteboard::connect()?;
+        *self.owner = Some(board);
+        self.active().then_some(baseline)
+    }
+
+    fn stop(&mut self) {
+        *self.owner = None;
+    }
+
+    fn counter(&self) -> Option<u64> {
+        self.active()
+            .then(|| self.owner.as_ref()?.counter())
+            .flatten()
+    }
+
+    fn snapshot(&mut self) -> Option<(u64, Option<Vec<u8>>)> {
+        if !self.active() {
+            return None;
+        }
+        let sample = self.owner.as_mut()?.snapshot()?;
+        self.active().then_some(sample)
+    }
+
+    fn write(
+        &mut self,
+        expected: u64,
+        png: &[u8],
+        _pixels: Pixels,
+        allowed: &dyn Fn() -> bool,
+    ) -> Option<u64> {
+        let connected = self.connected;
+        self.owner
+            .as_mut()?
+            .write(expected, png, &|| connected() && allowed() && connected())
+    }
+}
+
 // Video can pump at 1 ms intervals. Poll the independent text lane at most once
 // per 16 ms, except authority transitions, focus edges and a physical paste.
 const PERIOD: Duration = Duration::from_millis(16);
@@ -107,6 +160,9 @@ impl Turns {
 pub(super) struct Sharing {
     sync: Option<TextSync>,
     board: Option<Pasteboard>,
+    images: Option<ImageSync>,
+    image_board: Option<ImagePasteboard>,
+    report_text: bool,
     turns: Turns,
     send: bool,
     final_stats: TextStats,
@@ -121,13 +177,28 @@ impl Sharing {
             },
             sync: link.map(TextSync::new),
             board: None,
+            images: None,
+            image_board: None,
+            report_text: true,
             turns: Turns::default(),
             send,
         }
     }
 
-    pub(super) fn stats(&self) -> TextStats {
-        self.sync.as_ref().map_or(self.final_stats, TextSync::stats)
+    pub(super) fn without_text() -> Self {
+        Self {
+            report_text: false,
+            ..Self::new(None, false)
+        }
+    }
+
+    pub(super) fn enable_images(&mut self, link: ImageLink) {
+        self.images = Some(ImageSync::new(link));
+    }
+
+    pub(super) fn stats(&self) -> Option<TextStats> {
+        self.report_text
+            .then(|| self.sync.as_ref().map_or(self.final_stats, TextSync::stats))
     }
 
     // Decide once for this edge. Loss of a shared revision must never turn
@@ -140,6 +211,12 @@ impl Sharing {
     }
 
     pub(super) fn finish(&mut self) {
+        self.images = None;
+        self.image_board = None;
+        self.finish_text();
+    }
+
+    fn finish_text(&mut self) {
         // The terminal control update retires the link. Don't turn a normal
         // video drain into a failed text report by polling a closed stream.
         if let Some(sync) = self.sync.take() {
@@ -162,31 +239,49 @@ impl Sharing {
         paste: bool,
         connected: &dyn Fn() -> bool,
     ) -> bool {
-        let Some(sync) = &mut self.sync else {
+        if self.sync.is_none() && self.images.is_none() {
             return false;
-        };
+        }
         if !self.turns.due(Instant::now(), active, focus, pause, paste) {
             return false;
         }
-        let had_owner = self.board.is_some();
+        let had_owner = self.board.is_some() || self.image_board.is_some();
         // Pause cancels a promised read without waiting for the provider.
         // Don't rebaseline or touch the board again until it has returned.
-        let active = self
-            .turns
-            .active
-            .filter(|_| had_owner || Pasteboard::idle());
-        sync.tick(
-            active,
-            self.turns.focus,
-            &mut Board {
-                owner: &mut self.board,
-                connected,
-            },
-        );
-        if sync.stats().failed {
-            self.finish();
+        if let Some(sync) = &mut self.sync {
+            let active = self
+                .turns
+                .active
+                .filter(|_| self.board.is_some() || Pasteboard::idle());
+            sync.tick(
+                active,
+                self.turns.focus,
+                &mut Board {
+                    owner: &mut self.board,
+                    connected,
+                },
+            );
+            if sync.stats().failed {
+                self.finish_text();
+            }
         }
-        had_owner || self.board.is_some()
+        if let Some(sync) = &mut self.images {
+            let active = self
+                .turns
+                .active
+                .filter(|_| self.image_board.is_some() || ImagePasteboard::idle());
+            sync.tick(
+                active,
+                &mut ImageBoard {
+                    owner: &mut self.image_board,
+                    connected,
+                },
+            );
+            if sync.failed() {
+                self.images = None;
+            }
+        }
+        had_owner || self.board.is_some() || self.image_board.is_some()
     }
 }
 

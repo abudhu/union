@@ -26,6 +26,45 @@ fn unicode_clipboard_roundtrip() {
     run(&UNIQUE, true);
 }
 
+#[test]
+#[ignore = "requires a local pasteboard server; uses only a new private pasteboard"]
+fn image_clipboard_unique_pasteboard() {
+    let output = Path::new(env!("CARGO_TARGET_TMPDIR")).join("image-clipboard-unique");
+    std::fs::create_dir_all(&output).unwrap();
+    let binary = output.join("roundtrip");
+    compile(
+        Command::new("xcrun")
+            .args([
+                "clang",
+                "-fobjc-arc",
+                "-fobjc-arc-exceptions",
+                "-fblocks",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-mmacosx-version-min=14.4",
+                "tests/clipboard/image.m",
+                "-framework",
+                "AppKit",
+                "-framework",
+                "CoreGraphics",
+                "-framework",
+                "ImageIO",
+                "-framework",
+                "Foundation",
+                "-o",
+            ])
+            .arg(&binary),
+    );
+    let result = Command::new(binary).output().unwrap();
+    assert!(
+        result.status.success(),
+        "private image clipboard check: {}\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr)
+    );
+}
+
 fn compile(command: &mut Command) {
     let result = command.output().unwrap();
     assert!(
@@ -72,6 +111,8 @@ fn build(disposable: bool) -> PathBuf {
         "tests/clipboard/roundtrip.rs",
         "-lframework=AppKit",
         "-lframework=Foundation",
+        "-lframework=CoreGraphics",
+        "-lframework=ImageIO",
         "-C",
     ]);
     rustc.arg(format!("link-arg={}", object.display()));

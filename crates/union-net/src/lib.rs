@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod identity;
+pub mod image;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native_store;
 mod session;

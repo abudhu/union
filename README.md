@@ -50,9 +50,9 @@ observe the system clipboard.
 - **Control–Option–Escape** in the active viewer pauses input and sharing.
   Move out and back in, wait for green and make a fresh copy. Leaving the
   picture by itself releases input, not clipboard permission.
-- Only plain text is supported, up to 32 KiB of UTF-8 including line
-  breaks. No file or image transfer, formatted text, embedded NUL or
-  truncation. If two copies race, make a fresh copy in the intended direction.
+- This option shares plain text only, up to 32 KiB of UTF-8 including line
+  breaks. No file transfer, formatted text, embedded NUL or truncation.
+  If two copies race, make a fresh copy in the intended direction.
 
 For a supervised check, start with different disposable text on each side.
 Confirm it stays local on connection. Copy multiline Unicode twice from
@@ -63,6 +63,31 @@ session end. Check `live_view.clipboard` on Windows and the Mac Clipboard
 summary: sent counts acknowledged offers, received counts native writes,
 not application pastes. A successful video trial alone does not prove text
 sharing. Test reconnect and each one-way setting in new approved sessions.
+
+## Image clipboard (experimental)
+
+Enable **Share images** in the Windows review and select the desired **Images**
+checkboxes in Union.app before starting Interactive. For CLI sessions add
+`--image-clipboard to-mac`, `to-windows` or `both` to the control commands;
+on Windows place it after `--clipboard` if using both, before the duration
+option. Only matching directions opted into on both devices work. Plain-text
+sharing is a separate choice. An older peer can still share text but not images.
+
+Copy after both ends have joined, wait for the receiving clipboard to update,
+then paste in an image-capable app. New supported images copied from any app,
+including screenshots, can replace the receiving clipboard even when the
+pointer is outside the viewer. Use nonsensitive images. **Control–Option–Escape**
+pauses sharing; after a fresh input grant, copy again. Preexisting images and
+copies made during a pause are not sent on resume. Disconnect drops transfers,
+not the last clipboard contents. Union does not store or log the images.
+Other apps can still observe the receiving system clipboard.
+
+Supported sources: PNG or single-image TIFF on Mac; registered PNG or common
+24/32-bit DIB on Windows. Union sends a single metadata-free PNG, limited to
+512 KiB encoded, 4,096 pixels on either side and 4,194,304 total pixels.
+Unsupported or oversized images are skipped, not resized. This is not file
+transfer, and receiving an image is not proof that an application pasted it.
+If copies race, make a fresh copy in the intended direction.
 
 ## Paired control (experimental)
 
@@ -267,7 +292,7 @@ Windows or policy blocks it, stop. Do not change protections to continue.
    launcher defaults to H.264, 24 Mbps, 60 fps. These settings stay fixed
    through reconnects. **Stop sharing** to change them. Both codecs
    require GPU conversion and hardware encoding and decoding. Leave
-   **Share clipboard** off or explicitly opt into plain text. Choose
+   **Share plain text** and **Share images** off unless opting into each separately. Choose
    **Review sharing**. Review the desktop, clipboard and report destinations.
    The approved video settings are remembered; clipboard permission is
    locked only for this group. The Mac opts in per connection. Declining

@@ -129,7 +129,7 @@ fn supervise_session(
     } else {
         Admission::new()
     };
-    if args.access == Access::Control && args.clipboard.enabled() {
+    if args.access == Access::Control && (args.clipboard.enabled() || args.images.enabled()) {
         live.enable_clipboard();
     }
     let accept = Instant::now() + Duration::from_secs(admission_seconds(args.access));
@@ -167,6 +167,8 @@ fn supervise_session(
         let mut lane_opened = false;
         #[cfg(target_arch = "aarch64")]
         let mut clipboard_owner = None;
+        #[cfg(target_arch = "aarch64")]
+        let mut image_owner = None;
         let native = live.start_media_after_handoff(
             || {
                 let lane = native_runtime.block_on(bounded(
@@ -183,11 +185,17 @@ fn supervise_session(
                  control,
                  #[cfg(target_arch = "aarch64")]
                  clipboard,
+                 #[cfg(target_arch = "aarch64")]
+                 images,
              },
              startup| {
                 #[cfg(target_arch = "aarch64")]
                 if let Some(link) = clipboard {
                     clipboard_owner = crate::live_clipboard::spawn(scope, authority, link).ok();
+                }
+                #[cfg(target_arch = "aarch64")]
+                if let Some(link) = images {
+                    image_owner = crate::live_clipboard::spawn_images(scope, authority, link).ok();
                 }
                 let frequency =
                     qpc_frequency().map_err(|error| evidence("QPC frequency", error))?;
@@ -249,6 +257,10 @@ fn supervise_session(
             drop(finished);
         }
         let network = network.join();
+        #[cfg(target_arch = "aarch64")]
+        if let Some(owner) = image_owner {
+            let _ = owner.join();
+        }
         // Control revokes admission before it exits. Never wait for a
         // clipboard owner (including delayed rendering) on that runtime.
         #[cfg(target_arch = "aarch64")]
@@ -335,6 +347,8 @@ struct AdmittedLane {
     control: HostControl,
     #[cfg(target_arch = "aarch64")]
     clipboard: Option<union_net::ClipboardLink>,
+    #[cfg(target_arch = "aarch64")]
+    images: Option<union_net::image::ImageLink>,
 }
 
 #[derive(Default)]
@@ -517,12 +531,17 @@ async fn session(
     if Instant::now() >= accept || ready.is_closed() {
         return Err("live admission abandoned before bind".into());
     }
-    let bind = match args.access {
-        Access::View => SessionListener::bind_view_only,
-        Access::Control => SessionListener::bind_interactive,
-    };
-    let listener = bind(args.bind, args.client_ip, &host, &client)
-        .map_err(|error| evidence("bind private viewer listener", error))?;
+    let listener = match args.access {
+        Access::View => SessionListener::bind_view_only(args.bind, args.client_ip, &host, &client),
+        Access::Control => SessionListener::bind_interactive_with_images(
+            args.bind,
+            args.client_ip,
+            &host,
+            &client,
+            args.images.enabled(),
+        ),
+    }
+    .map_err(|error| evidence("bind private viewer listener", error))?;
     if *crate::desktop_pipe::MANAGED {
         crate::desktop_pipe::notify(crate::desktop_pipe::READY)
             .map_err(|error| evidence("desktop launcher unavailable", error))?;
@@ -563,6 +582,8 @@ async fn session(
         } else {
             None
         };
+        #[cfg(target_arch = "aarch64")]
+        let images = host.clipboard_images(args.images);
         let done = async { finished.await.ok() };
         let revoke = || live.revoke();
         let mut control = std::pin::pin!(async {
@@ -616,6 +637,8 @@ async fn session(
                 control: commands,
                 #[cfg(target_arch = "aarch64")]
                 clipboard,
+                #[cfg(target_arch = "aarch64")]
+                images,
             })
             .map_err(|_| "native owner stopped before lane handoff".to_owned())?;
         if args.seconds.is_none() {

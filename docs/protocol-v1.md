@@ -221,6 +221,41 @@ application consumed the clipboard. No clipboard activity renews an input
 lease. Session teardown retires the text stream without clearing clipboard
 contents. DU/1 uses no B2 `ClipboardOffer`, bulk or file-transfer records.
 
+### Optional interactive image stream (DI/1)
+
+Image consent advertises the additional TLS ALPN `union-control/2+image/1`
+with `union-control/2` as the only fallback. Pinned TLS, Open/Welcome, video,
+input capabilities and their authority are unchanged. Without bilateral ALPN
+selection, DI/1 has no stream or credit. Matching directions are negotiated
+again using the DI/1 Hello, independently of text. An empty intersection has
+no clipboard authority.
+
+After authenticated Open/Welcome, client-initiated bidi index 1 is reserved
+for DI/1 and DU/1 uses index 2 if separately opted into. Routing uses QUIC
+stream indices, not a blocking preamble read. Without DI/1 negotiation DU/1
+retains index 1 and the original flow limits. No host-initiated bidi or video
+uni stream is consumed. DI/1 uses priority −1 and an additional 640 KiB in
+the interactive host-to-client connection window, leaving existing video,
+control and text headroom even when the image stream is unread.
+
+DI/1 uses the same 56-byte field layout and commit byte as DU/1, with magic
+`DI` and version 1. It uses tag 1 for Hello, 2/3 for pause/active, and 8 for
+baseline. A metadata-only tag 5 offers a fresh ID; tag 4 grants one body for
+that ID at the receiver's current native counter. Tag 9 carries 1–524,288
+bytes of PNG bound to that credit. Duplicate, stale and unsolicited bodies
+have no allocation or clipboard authority. Tags 6/7 reject or acknowledge
+the ID; tag 10 withdraws it. Only one requested body is outstanding each
+way. Generation, peer and native activity cuts discard queued bodies and
+require fresh baselines. Neither lane reuses file or audio records.
+
+Receivers require 8-bit, noninterlaced RGBA PNG with only IHDR, IDAT and IEND;
+no ancillary chunks, animation, or trailing bytes. The zlib stream must
+end with a valid checksum and expand to exactly the declared raster.
+Dimensions are at most 4,096 on each side and 4,194,304 pixels total.
+Acknowledgement requires a
+successful native replacement, not a paste. Union cannot recall data already
+committed before it observed a copy, pause or close on the other device.
+
 ### Video and bulk streams
 
 Video (host to client, once per generation) and bulk (one active lane per

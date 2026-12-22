@@ -37,8 +37,8 @@ use crate::{
     TlsConfigError,
     streams::{DataStreams, PresentationAuthority},
     tls::{
-        INTERACTIVE_ALPN, UNION_ALPN, client_config_with_alpn, provider, session_transport,
-        tap_transport, view_transport,
+        UNION_ALPN, client_config_with_alpn, provider, session_transport, tap_transport,
+        view_transport,
     },
 };
 
@@ -59,6 +59,7 @@ enum ControlIdle {
     InputLab,
     ViewOnly,
     Interactive,
+    InteractiveImages,
     ShiftTap,
 }
 
@@ -67,13 +68,15 @@ impl ControlIdle {
         match self {
             Self::Standard | Self::ShiftTap => CONTROL_IDLE,
             Self::ViewOnly | Self::InputLab => VIEW_ONLY_CONTROL_IDLE,
-            Self::Interactive => INTERACTIVE_CONTROL_IDLE,
+            Self::Interactive | Self::InteractiveImages => INTERACTIVE_CONTROL_IDLE,
         }
     }
 
     fn alpn(self) -> &'static [u8] {
         match self {
-            Self::Interactive => INTERACTIVE_ALPN,
+            Self::Interactive | Self::InteractiveImages => {
+                crate::tls::interactive_alpn(matches!(self, Self::InteractiveImages))
+            }
             _ => UNION_ALPN,
         }
     }
@@ -81,13 +84,17 @@ impl ControlIdle {
     fn view_capabilities(self) -> Option<u32> {
         match self {
             Self::ViewOnly => Some(CAP_VIDEO),
-            Self::Interactive => Some(CAP_VIDEO | CAP_INPUT),
+            Self::Interactive | Self::InteractiveImages => Some(CAP_VIDEO | CAP_INPUT),
             _ => None,
         }
     }
 
     fn continuous_input(self) -> bool {
-        matches!(self, Self::InputLab | Self::Interactive)
+        matches!(self, Self::InputLab) || self.interactive()
+    }
+
+    fn interactive(self) -> bool {
+        matches!(self, Self::Interactive | Self::InteractiveImages)
     }
 
     fn allows_host_local_stop(self, capabilities: u32) -> bool {
@@ -116,7 +123,7 @@ const FAILED_CLOSE: u32 = 0x100;
 const CONTROL_PRIORITY: i32 = 2;
 
 mod clipboard;
-pub(crate) use clipboard::TextOwner;
+pub(crate) use clipboard::{ClipboardBidi, Route, TextOwner};
 pub use clipboard::{ClipboardLink, PasteCheck, TextError, TextFrame};
 mod interactive;
 pub use interactive::InteractiveInput;
@@ -892,7 +899,9 @@ impl SessionListener {
 fn paired_accept_timeout<F: Future>(mode: ControlIdle, accept: F) -> tokio::time::Timeout<F> {
     let limit = match mode {
         ControlIdle::ShiftTap => Duration::from_secs(120),
-        ControlIdle::Interactive => Duration::from_secs(CONTROL_ADMISSION_SECONDS),
+        ControlIdle::Interactive | ControlIdle::InteractiveImages => {
+            Duration::from_secs(CONTROL_ADMISSION_SECONDS)
+        }
         _ => CONTROL_IDLE,
     };
     timeout(limit, accept)
@@ -1095,7 +1104,9 @@ impl Drop for HostConnection<'_> {
     fn drop(&mut self) {
         let incomplete = match self.owner.listener.control_idle {
             ControlIdle::ShiftTap => Some(SessionFailure::ShiftTapIncomplete),
-            ControlIdle::Interactive => Some(SessionFailure::ViewIncomplete),
+            ControlIdle::Interactive | ControlIdle::InteractiveImages => {
+                Some(SessionFailure::ViewIncomplete)
+            }
             _ => None,
         };
         self.retire(incomplete.as_ref());
@@ -1584,9 +1595,7 @@ impl HostConnection<'_> {
                 }
             };
             let ack = if let Control::DesktopPulse { session } = control {
-                if !live_view
-                    || !matches!(self.owner.listener.control_idle, ControlIdle::Interactive)
-                {
+                if !live_view || !self.owner.listener.control_idle.interactive() {
                     return Err(SessionError::CapabilityDenied.into());
                 }
                 let result = self.owner.listener.state().authority.desktop_pulse(
@@ -2865,9 +2874,10 @@ impl ClientConnection {
         let mut tls = client_config_with_alpn(identity, pin, control_idle.alpn())?;
         tls.transport_config(match control_idle {
             ControlIdle::Standard => session_transport(Role::Client),
-            ControlIdle::ViewOnly | ControlIdle::InputLab | ControlIdle::Interactive => {
-                view_transport(Role::Client, control_idle.alpn())
-            }
+            ControlIdle::ViewOnly
+            | ControlIdle::InputLab
+            | ControlIdle::Interactive
+            | ControlIdle::InteractiveImages => view_transport(Role::Client, control_idle.alpn()),
             ControlIdle::ShiftTap => tap_transport(Role::Client),
         });
         let endpoint = Endpoint::client(bind.into())?;
@@ -3036,7 +3046,7 @@ impl ClientConnection {
             && !self
                 .control
                 .as_ref()
-                .is_some_and(|c| matches!(c.read.idle, ControlIdle::Interactive))
+                .is_some_and(|c| c.read.idle.interactive())
         {
             return Err(SessionError::CapabilityDenied.into());
         }
@@ -3773,7 +3783,7 @@ fn receive_client_control(
         session,
         request_id,
     } = message
-        && matches!(idle, ControlIdle::Interactive)
+        && idle.interactive()
     {
         return Ok(core.receive_acquire_refusal(header, session, request_id)?);
     }
@@ -3782,7 +3792,7 @@ fn receive_client_control(
             || (matches!(
                 receipt,
                 InputReceipt::DesktopPaused(..) | InputReceipt::DesktopUnavailable(_)
-            ) && !matches!(idle, ControlIdle::Interactive))
+            ) && !idle.interactive())
         {
             return Err(SessionError::WrongDirection.into());
         }
@@ -3794,26 +3804,26 @@ fn receive_client_control(
         shape,
     } = message
     {
-        if !matches!(idle, ControlIdle::Interactive) {
+        if !idle.interactive() {
             return Err(SessionError::WrongDirection.into());
         }
         return Ok(core.receive_cursor(header, session, lease_id, shape)?);
     }
     if let Control::DesktopPulse { session } = message {
-        if !matches!(idle, ControlIdle::Interactive) {
+        if !idle.interactive() {
             return Err(SessionError::WrongDirection.into());
         }
         return Ok(core.receive_desktop_pulse(header, session)?);
     }
     if let Control::ReleaseAck { session, lease_id } = message {
-        if !matches!(idle, ControlIdle::Interactive) {
+        if !idle.interactive() {
             return Err(SessionError::WrongDirection.into());
         }
         return Ok(core.receive_release_ack(header, session, lease_id)?);
     }
     if let Some(expected) = idle.view_capabilities() {
         match message {
-            Control::ViewFinished(view) if matches!(idle, ControlIdle::Interactive) => {
+            Control::ViewFinished(view) if idle.interactive() => {
                 return Ok(core.receive_interactive_finished(header, view)?);
             }
             Control::ViewFinished(view) => return Ok(core.receive_view_finished(header, view)?),
@@ -9940,7 +9950,10 @@ mod tests {
                         Ok(ClientUpdate::ViewFinished(_)),
                     ));
                 }
-                ControlIdle::ShiftTap | ControlIdle::InputLab | ControlIdle::Interactive => {
+                ControlIdle::ShiftTap
+                | ControlIdle::InputLab
+                | ControlIdle::Interactive
+                | ControlIdle::InteractiveImages => {
                     unreachable!("legacy modes only")
                 }
                 ControlIdle::Standard => {

@@ -23,14 +23,21 @@ struct SessionRequest {
 
     let access: Access
     let clipboard: Clipboard?
+    let images: Clipboard?
 
-    init(_ access: Access, toMac: Bool = false, toWindows: Bool = false) {
+    init(_ access: Access, toMac: Bool = false, toWindows: Bool = false,
+         imagesToMac: Bool = false, imagesToWindows: Bool = false) {
         self.access = access
+        clipboard = Self.directions(access, toMac, toWindows)
+        images = Self.directions(access, imagesToMac, imagesToWindows)
+    }
+
+    private static func directions(_ access: Access, _ toMac: Bool, _ toWindows: Bool) -> Clipboard? {
         switch (access, toMac, toWindows) {
-        case (.control, true, true): clipboard = .both
-        case (.control, true, false): clipboard = .toMac
-        case (.control, false, true): clipboard = .toWindows
-        default: clipboard = nil
+        case (.control, true, true): .both
+        case (.control, true, false): .toMac
+        case (.control, false, true): .toWindows
+        default: nil
         }
     }
 
@@ -39,16 +46,18 @@ struct SessionRequest {
             return "View only sends no keyboard or mouse input and shares no clipboard. Windows must be listening in view-only mode."
         }
         let input = "Keyboard and mouse input can reach the entire Windows desktop, including the foreground app. Wait for green in the viewer before typing."
-        guard let clipboard else {
+        if clipboard == nil && images == nil {
             return input + " Control–Option–Escape pauses input. Clipboard off." + build.reconnectNotice
         }
-        return """
-        \(input)
-
-        Clipboard: \(clipboard.direction) for this session only, if Windows allows it. Newly copied plain text (up to 32 KiB) from any app is shared automatically and replaces the receiving clipboard. This can include passwords.
-
-        Leaving the picture does not pause sharing. Control–Option–Escape pauses input and sharing.\(build.reconnectNotice)
-        """
+        var paragraphs = [input]
+        if let clipboard {
+            paragraphs.append("Plain text: \(clipboard.direction) for this session only, if Windows allows it. New plain text from any app (including passwords) can replace the receiving clipboard.")
+        }
+        if let images {
+            paragraphs.append("Images: \(images.direction) for this session only, if Windows separately allows it. New supported images from any app, including screenshots, can replace the receiving clipboard.")
+        }
+        paragraphs.append("Leaving the picture does not pause sharing. Control–Option–Escape pauses input and sharing.\(build.reconnectNotice)")
+        return paragraphs.joined(separator: "\n\n")
     }
 
     func admitted(for build: LauncherBuild) -> String {
@@ -59,10 +68,12 @@ struct SessionRequest {
         if build == .desktop {
             input += "\nRed border: Windows pointer position is unconfirmed. Input is still sent. Stop typing and check the Surface."
         }
-        guard let clipboard else {
+        if clipboard == nil && images == nil {
             return input + "\nClipboard off. Control–Option–Escape pauses input." + build.reconnectNotice
         }
-        return input + "\nPlain text requested: \(clipboard.direction), even outside the picture. Control–Option–Escape pauses input and sharing." + build.reconnectNotice
+        if let clipboard { input += "\nPlain text requested: \(clipboard.direction), even outside the picture." }
+        if let images { input += "\nImages requested: \(images.direction), if Windows also allows it." }
+        return input + " Control–Option–Escape pauses input and sharing." + build.reconnectNotice
     }
 }
 
@@ -146,6 +157,9 @@ struct Peer: Equatable {
                          local, "\(host):\(port)", certificate, pin, "--placement", placement.rawValue]
         if let clipboard = request.clipboard {
             arguments += ["--clipboard", clipboard.rawValue]
+        }
+        if let images = request.images {
+            arguments += ["--image-clipboard", images.rawValue]
         }
         arguments.append("--json")
         return arguments

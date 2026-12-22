@@ -60,9 +60,25 @@ impl SessionListener {
         host: &Identity,
         client: &EnrolledPeer,
     ) -> Result<Self, SessionFailure> {
+        Self::bind_interactive_with_images(bind, client_ip, host, client, false)
+    }
+
+    /// Offer the optional image-clipboard ALPN only with local consent.
+    pub fn bind_interactive_with_images(
+        bind: SocketAddrV4,
+        client_ip: Ipv4Addr,
+        host: &Identity,
+        client: &EnrolledPeer,
+        images: bool,
+    ) -> Result<Self, SessionFailure> {
         validate_view_only_addresses(bind, client_ip)?;
-        Self::bind_paired(config(host, client), ControlIdle::Interactive, || {
-            PairedListener::bind_session_view(bind, client_ip, host, client, INTERACTIVE_ALPN)
+        let profile = if images {
+            ControlIdle::InteractiveImages
+        } else {
+            ControlIdle::Interactive
+        };
+        Self::bind_paired(config(host, client), profile, || {
+            PairedListener::bind_session_view(bind, client_ip, host, client, profile.alpn())
         })
     }
 }
@@ -75,6 +91,17 @@ impl ClientConnection {
         identity: &Identity,
         host: &EnrolledPeer,
     ) -> Result<Self, SessionFailure> {
+        Self::connect_interactive_with_images(host_addr, local_ip, identity, host, false).await
+    }
+
+    /// Offer the image extension and ordinary interactive fallback on the same pinned connection.
+    pub async fn connect_interactive_with_images(
+        host_addr: SocketAddrV4,
+        local_ip: Ipv4Addr,
+        identity: &Identity,
+        host: &EnrolledPeer,
+        images: bool,
+    ) -> Result<Self, SessionFailure> {
         validate_view_only_addresses(host_addr, local_ip)?;
         Self::connect_paired(
             host_addr,
@@ -82,7 +109,11 @@ impl ClientConnection {
             identity,
             host,
             config(identity, host),
-            ControlIdle::Interactive,
+            if images {
+                ControlIdle::InteractiveImages
+            } else {
+                ControlIdle::Interactive
+            },
         )
         .await
     }
@@ -90,7 +121,7 @@ impl ClientConnection {
     fn is_interactive(&self) -> bool {
         self.control
             .as_ref()
-            .is_some_and(|c| matches!(c.read.idle, ControlIdle::Interactive))
+            .is_some_and(|c| c.read.idle.interactive())
     }
 
     /// Refresh only the application-level idle timer, never input authority.
@@ -178,7 +209,7 @@ impl HostConnection<'_> {
         Self: 'a,
     {
         let listener = self.owner.listener;
-        let admitted = matches!(listener.control_idle, ControlIdle::Interactive)
+        let admitted = listener.control_idle.interactive()
             && self.info().capabilities == (CAP_VIDEO | CAP_INPUT);
         let owner = InteractiveOwner {
             listener,

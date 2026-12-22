@@ -475,7 +475,10 @@ pub(crate) async fn run_live(
     deadline: Instant,
     placement: ScreenHalf,
     mode: ConnectMode,
-    clipboard: union_core::clipboard::Directions,
+    (clipboard, images): (
+        union_core::clipboard::Directions,
+        union_core::clipboard::Directions,
+    ),
     mut desktop: Option<crate::connect_view::Desktop<'_>>,
 ) -> (ViewReport, Result<(), String>) {
     let admitted = WallInstant::now();
@@ -528,6 +531,9 @@ pub(crate) async fn run_live(
                 let (mut adapter, window, output) = PairedInput::open(&reader, &control, placement, report.initial_pause.take())?;
                 if clipboard.enabled() {
                     adapter.enable_clipboard(&control, clipboard);
+                }
+                if images.enabled() {
+                    adapter.enable_clipboard_images(&control, images);
                 }
                 input = Some(adapter);
                 (window, output)

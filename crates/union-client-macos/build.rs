@@ -69,6 +69,7 @@ fn main() {
         "CoreMedia",
         "CoreVideo",
         "CoreGraphics",
+        "ImageIO",
         "Metal",
         "CoreFoundation",
         "VideoToolbox",

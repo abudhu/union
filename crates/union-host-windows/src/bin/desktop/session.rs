@@ -57,14 +57,16 @@ impl fmt::Display for Video {
 pub(super) struct Group {
     pub video: Video,
     pub clipboard: bool,
+    pub images: bool,
     pub remaining: u8,
 }
 
 impl Group {
-    pub fn review(video: Video, clipboard: bool) -> Result<Self, &'static str> {
+    pub fn review(video: Video, clipboard: bool, images: bool) -> Result<Self, &'static str> {
         Ok(Self {
             video: video.validate()?,
             clipboard,
+            images,
             remaining: LIMIT,
         })
     }
@@ -98,6 +100,9 @@ impl Group {
             ]);
         if self.clipboard {
             cmd.args(["--clipboard", "both"]);
+        }
+        if self.images {
+            cmd.args(["--image-clipboard", "both"]);
         }
         cmd.args(["--until-disconnect", "--json"]);
         cmd
@@ -368,9 +373,11 @@ mod tests {
         for codec in [VideoCodec::H264, VideoCodec::Hevc] {
             for mbps in [12, 16, 24] {
                 for fps in [30, 60] {
-                    for clipboard in [false, true] {
+                    for (clipboard, images) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
                         let video = Video { codec, mbps, fps };
-                        let mut group = Group::review(video, clipboard).unwrap();
+                        let mut group = Group::review(video, clipboard, images).unwrap();
                         let rate = fps.to_string();
                         let bitrate = mbps.to_string();
                         let mut args = vec![
@@ -387,6 +394,9 @@ mod tests {
                         ];
                         if clipboard {
                             args.extend(["--clipboard", "both"]);
+                        }
+                        if images {
+                            args.extend(["--image-clipboard", "both"]);
                         }
                         args.extend(["--until-disconnect", "--json"]);
                         for remaining in (1..=LIMIT).rev() {

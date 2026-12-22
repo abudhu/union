@@ -49,7 +49,7 @@ const SHIFT_TAP_BUTTON: &str = "--connect-isolated-shift-tap-button";
 const PREPARE_TAP: &str = "--prepare-isolated-shift-tap-identity";
 const TAP_USAGE: &str = "union-client-macos --connect-isolated-shift-tap <MAC_IPV4:PORT> <GUEST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256>";
 const VIEW_USAGE: &str = "union-client-macos --connect-view <LOCAL_IPV4> <HOST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256> [--placement left-half|right-half] [--json]";
-const CONTROL_USAGE: &str = "union-client-macos --connect-control <LOCAL_IPV4> <HOST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256> [--placement left-half|right-half] [--clipboard to-mac|to-windows|both] [--json]";
+const CONTROL_USAGE: &str = "union-client-macos --connect-control <LOCAL_IPV4> <HOST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256> [--placement left-half|right-half] [--clipboard to-mac|to-windows|both] [--image-clipboard to-mac|to-windows|both] [--json]";
 const EXPORT_USAGE: &str = "union-client-macos --pair-export <NEW_PUBLIC_CERT>";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +66,7 @@ struct ViewOptions {
     pin: String,
     placement: ScreenHalf,
     clipboard: Directions,
+    images: Directions,
     json: bool,
 }
 
@@ -133,6 +134,7 @@ fn view_options(args: &[OsString], mode: ConnectMode) -> Result<ViewOptions, Str
     let mut flags = flags.iter();
     let mut placement = None;
     let mut clipboard = Directions::default();
+    let mut images = Directions::default();
     let mut json = false;
     while let Some(flag) = flags.next() {
         match flag.to_str() {
@@ -142,6 +144,12 @@ fn view_options(args: &[OsString], mode: ConnectMode) -> Result<ViewOptions, Str
                     .next()
                     .and_then(|v| Directions::parse(v.to_str()?, false))
                     .ok_or("--clipboard requires to-mac, to-windows or both")?;
+            }
+            Some("--image-clipboard") if mode == ConnectMode::Control && !images.enabled() => {
+                images = flags
+                    .next()
+                    .and_then(|v| Directions::parse(v.to_str()?, false))
+                    .ok_or("--image-clipboard requires to-mac, to-windows or both")?;
             }
             Some("--placement") if placement.is_none() => {
                 placement = Some(match flags.next().and_then(|v| v.to_str()) {
@@ -183,6 +191,7 @@ fn view_options(args: &[OsString], mode: ConnectMode) -> Result<ViewOptions, Str
         pin: pin.into(),
         placement: placement.unwrap_or_default(),
         clipboard,
+        images,
         json,
     })
 }
@@ -516,6 +525,7 @@ fn run_connect_view(view: ViewOptions) -> Result<ExitCode, String> {
         view.pin,
         view.placement,
         view.clipboard,
+        view.images,
         view.json,
     );
     Err("native viewing requires macOS 14.4 or newer".into())
@@ -748,6 +758,33 @@ mod tests {
         }
         args[8] = "to-mac";
         args.extend(["--clipboard", "to-windows"]);
+        assert!(parse(&args).is_err());
+    }
+
+    #[test]
+    fn image_clipboard_is_independent_directional_and_control_only() {
+        let mut args = vec![
+            CONNECT_CONTROL,
+            "192.168.1.7",
+            "192.168.1.8:4433",
+            "host.union-peer",
+            "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+            "--image-clipboard",
+            "to-mac",
+            "--json",
+        ];
+        assert!(matches!(parse(&args), Ok(Mode::ConnectView(v))
+            if v.images.receive && !v.images.send && !v.clipboard.enabled()));
+        args.extend(["--clipboard", "to-windows"]);
+        assert!(matches!(parse(&args), Ok(Mode::ConnectView(v))
+            if v.images.receive && !v.images.send && v.clipboard.send && !v.clipboard.receive));
+        args[0] = CONNECT_VIEW;
+        assert!(parse(&args).is_err());
+        args[0] = CONNECT_CONTROL;
+        args[6] = "png";
+        assert!(parse(&args).is_err());
+        args[6] = "both";
+        args.extend(["--image-clipboard", "to-windows"]);
         assert!(parse(&args).is_err());
     }
 

@@ -760,8 +760,19 @@ impl PairedInput {
         }
     }
 
+    pub fn enable_clipboard_images(&mut self, client: &ClientConnection, directions: Directions) {
+        if self.0.input.belongs_to(client)
+            && let Some(link) = client.clipboard_images(directions)
+        {
+            self.0
+                .sharing
+                .get_or_insert_with(Sharing::without_text)
+                .enable_images(link);
+        }
+    }
+
     pub fn clipboard_stats(&self) -> Option<TextStats> {
-        self.0.sharing.as_ref().map(Sharing::stats)
+        self.0.sharing.as_ref().and_then(Sharing::stats)
     }
 
     fn pause(&mut self, at: Instant, through: u64) {

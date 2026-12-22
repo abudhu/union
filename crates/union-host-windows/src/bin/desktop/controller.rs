@@ -32,6 +32,8 @@ enum Request {
         mbps: u8,
         fps: u8,
         clipboard: bool,
+        #[serde(default)]
+        images: bool,
     },
     Start {},
     Cancel {},
@@ -70,6 +72,7 @@ struct Snapshot<'a> {
     #[serde(flatten)]
     video: Video,
     clipboard: bool,
+    images: bool,
     remaining: u8,
     saved: bool,
 }
@@ -92,6 +95,7 @@ impl<'a> Snapshot<'a> {
             reports: folder.and_then(Path::to_str).unwrap_or_default(),
             video: group.map_or(video, |g| g.video),
             clipboard: group.is_some_and(|g| g.clipboard),
+            images: group.is_some_and(|g| g.images),
             remaining: group.map_or(LIMIT, |g| g.remaining),
             saved: profile.is_some(),
         }
@@ -258,17 +262,27 @@ impl Controller {
         Ok(message)
     }
 
-    fn review(&mut self, video: Video, clipboard: bool) -> Result<String, &'static str> {
+    fn review(
+        &mut self,
+        video: Video,
+        clipboard: bool,
+        images: bool,
+    ) -> Result<String, &'static str> {
         let p = self.profile.as_ref().ok_or(NO_MAC)?;
         self.store.peer(p)?;
-        let group = Group::review(video, clipboard)?;
+        let group = Group::review(video, clipboard, images)?;
         let text = if clipboard {
             "New plain text copied in ANY app, including passwords, can replace either clipboard. The Mac must opt in each time."
         } else {
-            "Clipboard sharing is off."
+            "Plain-text sharing is off."
+        };
+        let image = if images {
+            "New supported images copied in ANY app, including screenshots, can replace either clipboard. The Mac must separately opt in each time."
+        } else {
+            "Image sharing is off."
         };
         let mut message = format!(
-            "Allow this Mac to view your entire built-in display and control the keyboard and mouse?\n\nThis PC: {}\nMac: {}\nVerify the full Mac fingerprint independently:\n{}\n{}\n\nVideo: {video}\n{text}\n\nStay present. Up to {LIMIT} sessions, including reconnects after clean disconnects. The Mac must approve each session and connect within {CONTROL_ADMISSION_SECONDS} seconds each time. Stop or close Union to end access.\n\nSave diagnostics locally in:\n{}",
+            "Allow this Mac to view your entire built-in display and control the keyboard and mouse?\n\nThis PC: {}\nMac: {}\nVerify the full Mac fingerprint independently:\n{}\n{}\n\nVideo: {video}\n{text}\n{image}\n\nStay present. Up to {LIMIT} sessions, including reconnects after clean disconnects. The Mac must approve each session and connect within {CONTROL_ADMISSION_SECONDS} seconds each time. Stop or close Union to end access.\n\nSave diagnostics locally in:\n{}",
             p.bind,
             p.mac,
             &p.pin[..32],
@@ -351,9 +365,10 @@ impl Controller {
                     mbps,
                     fps,
                     clipboard,
+                    images,
                 },
                 Phase::Idle,
-            ) => self.review(Video { codec, mbps, fps }, clipboard),
+            ) => self.review(Video { codec, mbps, fps }, clipboard, images),
             (Request::Start {}, Phase::Review(group)) => self.next(group),
             (Request::Cancel {} | Request::Stop {}, _) => {
                 Ok(if self.profile.is_some() { OFF } else { NO_MAC }.into())
@@ -720,7 +735,7 @@ mod tests {
         let setup = Setup::new("bad-copy");
         let (mut controller, _) = Controller::open(setup.store(), None, || false);
         controller.shared = Some(setup.profile()); // A file, never a directory.
-        let group = Group::review(Video::default(), true).unwrap();
+        let group = Group::review(Video::default(), true, false).unwrap();
         controller
             .save_copy(
                 group,

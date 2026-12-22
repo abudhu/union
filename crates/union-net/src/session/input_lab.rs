@@ -36,6 +36,25 @@ impl InputLab {
     }
 
     fn with_profile(profile: ControlIdle) -> Result<Self, SessionFailure> {
+        Self::with_profiles(profile, profile)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_image_consent(host: bool, client: bool) -> Result<Self, SessionFailure> {
+        let profile = |yes| {
+            if yes {
+                ControlIdle::InteractiveImages
+            } else {
+                ControlIdle::Interactive
+            }
+        };
+        Self::with_profiles(profile(host), profile(client))
+    }
+
+    fn with_profiles(
+        profile: ControlIdle,
+        client_profile: ControlIdle,
+    ) -> Result<Self, SessionFailure> {
         let (host, host_pin) = memory::identity(Role::Host)?;
         let (client, client_pin) = memory::identity(Role::Client)?;
         let mut config = interactive::config(&host, &client_pin);
@@ -43,8 +62,8 @@ impl InputLab {
             config.capabilities = CAP_VIDEO;
         }
         let opening = ClientOpening::new(config.expected_peer, config.local, config.capabilities)?;
-        let mut tls = client_config_with_alpn(&client, &host_pin, profile.alpn())?;
-        tls.transport_config(view_transport(Role::Client, profile.alpn()));
+        let mut tls = client_config_with_alpn(&client, &host_pin, client_profile.alpn())?;
+        tls.transport_config(view_transport(Role::Client, client_profile.alpn()));
         let (paired, endpoint) =
             memory::endpoints_with_alpn(&host, &client_pin, Duration::ZERO, profile.alpn())?;
         let listener = SessionListener::bind_paired(config, profile, || Ok(paired))?;

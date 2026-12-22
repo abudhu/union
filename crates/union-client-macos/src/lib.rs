@@ -4,6 +4,8 @@ pub mod callback;
 mod clipboard;
 pub mod h264;
 #[cfg(target_os = "macos")]
+mod image_pasteboard;
+#[cfg(target_os = "macos")]
 pub mod interaction;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]

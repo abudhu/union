@@ -58,10 +58,21 @@
           <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <FontIcon Glyph="&#xE8C8;" Style="{StaticResource RowIcon}"/>
           <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-            <TextBlock Text="Share clipboard" TextWrapping="Wrap"/>
+            <TextBlock Text="Share plain text" TextWrapping="Wrap"/>
             <TextBlock Text="Sync plain text in both directions" Style="{StaticResource Detail}"/>
           </StackPanel>
-          <ToggleSwitch Grid.Column="2" x:Name="Clipboard" MinWidth="0" AutomationProperties.Name="Share clipboard" OffContent="Off" OnContent="On" VerticalAlignment="Center"/>
+          <ToggleSwitch Grid.Column="2" x:Name="Clipboard" MinWidth="0" AutomationProperties.Name="Share plain text" OffContent="Off" OnContent="On" VerticalAlignment="Center"/>
+        </Grid>
+      </Border>
+      <Border x:Name="ImagesCard" Style="{StaticResource Card}">
+        <Grid ColumnSpacing="14">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <FontIcon Glyph="&#xEB9F;" Style="{StaticResource RowIcon}"/>
+          <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+            <TextBlock Text="Share images" TextWrapping="Wrap"/>
+            <TextBlock Text="Sync supported images in both directions" Style="{StaticResource Detail}"/>
+          </StackPanel>
+          <ToggleSwitch Grid.Column="2" x:Name="Images" MinWidth="0" AutomationProperties.Name="Share images" OffContent="Off" OnContent="On" VerticalAlignment="Center"/>
         </Grid>
       </Border>
       <Expander x:Name="Video" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
