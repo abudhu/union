@@ -116,6 +116,8 @@ static BOOL image_wheels(double x, double y, BOOL precise, double *rx, double *r
     BOOL showing, scrolling, pauseDown, resuming, waitingForPicture, waitingForRestart, localClick;
     BOOL drainPending;
     BOOL awaitingDesktopEntry;
+    CATextLayer *handoffNotice;
+    BOOL openMoonlightPending, handoffReported;
     // The keyboard client drops its ledger on cancellation, not physical up.
     uint64_t heldKeys[2];
     BOOL pausePointKnown;
@@ -129,19 +131,80 @@ static BOOL image_wheels(double x, double y, BOOL precise, double *rx, double *r
 - (void)invalidate;
 @end
 
+// Offer only the local app, never a URL or command supplied by the host.
+static NSURL *moonlight_application(void) {
+    NSBundle *app = [NSBundle bundleWithPath:@"/Applications/Moonlight.app"];
+    return [app.bundleIdentifier isEqualToString:@"com.moonlight-stream.Moonlight"] ? app.bundleURL : nil;
+}
+
 @implementation UnionImageInput
 - (NSMenu *)installInMenu:(NSMenu *)main {
     NSMenu *menu = [super installInMenu:main];
     [menu addItem:NSMenuItem.separatorItem];
+    [menu addItemWithTitle:@"Pause for Another App" action:@selector(pauseForAnotherApp:) keyEquivalent:@""].target = self;
+    if (moonlight_application())
+        [menu addItemWithTitle:@"Pause and Open Moonlight" action:@selector(pauseForMoonlight:) keyEquivalent:@""].target = self;
     NSMenuItem *resume = [menu addItemWithTitle:@"Resume Control on Next Move"
                                         action:@selector(rearmControl:) keyEquivalent:@""];
     resume.target = self;
     return menu;
 }
 - (void)menuWillOpen:(NSMenu *)menu { (void)menu; [self invalidate]; }
+- (void)pauseControl {
+    openMoonlightPending = NO;
+    // This cut survives invalidation and even a same-turn clean exit.
+    pausePointKnown = NO;
+    batch.pauseCut = 1;
+    focus.phase = ImagePaused;
+    [self invalidate];
+}
+- (void)pauseForAnotherApp:(id)sender {
+    (void)sender;
+    handoffReported = NO;
+    [self pauseControl];
+    if (handoffNotice) return;
+    handoffNotice = [CATextLayer layer];
+    handoffNotice.actions = @{@"bounds":NSNull.null, @"position":NSNull.null, @"hidden":NSNull.null,
+                              @"contentsScale":NSNull.null, kCAOnOrderIn:NSNull.null, kCAOnOrderOut:NSNull.null};
+    handoffNotice.zPosition = 3;
+    handoffNotice.backgroundColor = [NSColor colorWithWhite:0.08 alpha:0.92].CGColor;
+    handoffNotice.foregroundColor = NSColor.whiteColor.CGColor;
+    handoffNotice.cornerRadius = 10;
+    handoffNotice.fontSize = 15;
+    handoffNotice.alignmentMode = kCAAlignmentCenter;
+    handoffNotice.wrapped = YES;
+    handoffNotice.string = @"Input and clipboard paused\nDisplay → Resume Control on Next Move";
+    [self refresh];
+}
+- (void)pauseForMoonlight:(id)sender {
+    [self pauseForAnotherApp:sender];
+    openMoonlightPending = YES;
+}
+- (void)openMoonlight {
+    NSURL *app = moonlight_application();
+    if (app) [NSWorkspace.sharedWorkspace openApplicationAtURL:app
+        configuration:NSWorkspaceOpenConfiguration.configuration completionHandler:nil];
+    else NSBeep();
+}
+- (void)refresh {
+    [super refresh];
+    if (!handoffNotice) return;
+    CALayer *backing = view.layer;
+    if (handoffNotice.superlayer != backing) [backing addSublayer:handoffNotice];
+    if (handoffNotice.hidden != (desktopMask != nil)) handoffNotice.hidden = desktopMask != nil;
+    CGFloat scale = window.backingScaleFactor;
+    if (handoffNotice.contentsScale != scale) handoffNotice.contentsScale = scale;
+    NSRect bounds = view.bounds;
+    CGFloat width = MIN(360, MAX(0, NSWidth(bounds) - 16));
+    CGFloat height = width < 320 ? 68 : 44;
+    NSRect frame = NSMakeRect(round(NSMidX(bounds) - width / 2),
+        view.flipped ? NSMinY(bounds) + 12 : NSMaxY(bounds) - height - 12, width, height);
+    if (!NSEqualRects(handoffNotice.frame, frame)) handoffNotice.frame = frame;
+}
 - (void)rearmControl:(id)sender {
     (void)sender;
     if (desktopMask) return;
+    openMoonlightPending = NO;
     // A full-screen picture may have no reachable outside edge. The gesture
     // itself never enters, activates, grants control or forwards a click.
     [self invalidate];
@@ -209,6 +272,7 @@ static BOOL image_wheels(double x, double y, BOOL precise, double *rx, double *r
 - (void)windowDidBecomeKey:(NSNotification *)note { (void)note; [self reconcileHeldKeys]; }
 - (void)menuDidClose:(NSMenu *)menu { (void)menu; [self reconcileHeldKeys]; }
 - (void)observePauseAt:(NSPoint)screen outside:(BOOL)outside {
+    if (handoffNotice) return; // Only an explicit menu rearm may end a handoff.
     // A mode switch can put a stationary pointer in the letterbox. Require
     // motion under the new mapping, not just a new hit-test result.
     if (pausePointKnown && outside && !NSEqualPoints(screen, pausePoint)) focus.phase = ImageOutside;
@@ -357,6 +421,11 @@ static BOOL image_wheels(double x, double y, BOOL precise, double *rx, double *r
     residueX = residueY = 0;
     scrolling = NO;
 }
+- (BOOL)neutralRearm:(NSEventModifierFlags)flags {
+    NSEventModifierFlags held = NSEventModifierFlagShift | NSEventModifierFlagControl |
+        NSEventModifierFlagOption | NSEventModifierFlagCommand | NSEventModifierFlagFunction;
+    return !NSEvent.pressedMouseButtons && !((flags | NSEvent.modifierFlags) & held) && [self keyboardIdle];
+}
 - (BOOL)dispatch:(NSEvent *)event {
     NSEventType type = event.type;
     BOOL key = type == NSEventTypeKeyDown || type == NSEventTypeKeyUp || type == NSEventTypeFlagsChanged;
@@ -390,11 +459,7 @@ static BOOL image_wheels(double x, double y, BOOL precise, double *rx, double *r
         NSEventModifierFlags chord = NSEventModifierFlagControl | NSEventModifierFlagOption;
         if (type == NSEventTypeKeyDown && !event.isARepeat && (event.modifierFlags & chord) == chord) {
             pauseDown = YES;
-            pausePointKnown = NO;
-            // This cut survives invalidation and even a same-turn clean exit.
-            batch.pauseCut = 1;
-            focus.phase = ImagePaused;
-            [self invalidate];
+            [self pauseControl];
             return YES;
         }
     }
@@ -460,11 +525,9 @@ static BOOL image_wheels(double x, double y, BOOL precise, double *rx, double *r
         [self invalidate]; return NO;
     }
     if (rearmUntil && move && p.hit && event.timestamp >= shownAt) {
-        NSEventModifierFlags held = NSEventModifierFlagShift | NSEventModifierFlagControl |
-            NSEventModifierFlagOption | NSEventModifierFlagCommand | NSEventModifierFlagFunction;
+        if (handoffNotice && (type != NSEventTypeMouseMoved || !(event.deltaX || event.deltaY))) return NO;
         BOOL eligible = NSProcessInfo.processInfo.systemUptime < rearmUntil && matched && !transitioning &&
-            window.keyWindow && NSApp.active && !NSEvent.pressedMouseButtons &&
-            !((event.modifierFlags | NSEvent.modifierFlags) & held) && [self keyboardIdle] &&
+            window.keyWindow && NSApp.active && [self neutralRearm:event.modifierFlags] &&
             image_can_enter(showing, waitingForPicture, shownAt, event.timestamp);
         rearmUntil = 0;
         if (!eligible) { [self invalidate]; return NO; }
@@ -474,6 +537,12 @@ static BOOL image_wheels(double x, double y, BOOL precise, double *rx, double *r
         image_can_enter(showing, waitingForPicture, shownAt, event.timestamp)) {
         if (union_key_modifiers(event)) [self invalidate];
         else [self enter];
+        if (handoffNotice) {
+            if (focus.phase == ImageActivating) {
+                [handoffNotice removeFromSuperlayer];
+                handoffNotice = nil;
+            } else [self pauseControl];
+        }
         return NO;
     }
     if (focus.phase == ImageActivating && (exit || (!key && !p.hit))) [self invalidate];

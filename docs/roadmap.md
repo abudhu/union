@@ -81,10 +81,30 @@ rules out gaining access by simply elevating the viewer's host.
 is not a general remote-control entitlement. [Intune Remote Help's support matrix](https://learn.microsoft.com/en-us/intune/remote-help/plan#helper-and-client-modes)
 lists attended Windows elevation from a native Windows helper, not a Mac.
 
-**Next decision: qualify a supported remote console before building a service.**
-Require a native Windows 11 ARM64 host, an Apple Silicon client, direct LAN
-operation, the existing console session, and personal interaction with genuine
-consent prompts under unchanged policy. No candidate is a runtime dependency.
+**Companion trial:** A separately installed app is acceptable. Try the existing
+Moonlight/Sunshine pair first, where approved, because the operator has already
+used it for Windows consent. This is a manual switch between Mac apps, not
+embedded consent or a second transport in Union. Keep the companion independent:
+no shared credentials, automatic connection, prompt detection or automatic
+return. Neither program is required for ordinary Union sessions.
+
+First establish that the companion alone can reach the same desktop. Then
+pause Union input and text sharing, switch apps and verify that crossing Union
+does not regain control. After finishing in the companion, leave an ordinary
+app in front on Windows, end the companion stream and explicitly resume Union.
+Check both consent outcomes, input in each window, clipboard isolation, time
+away, and whether two streams contend for encoding or interrupt each other.
+A separate-app pass solves the lid workflow only, not in-viewer consent.
+
+**Other candidates:** Require a native Windows 11 ARM64 host, an Apple Silicon
+client, direct LAN operation, the existing console session and genuine consent
+under unchanged policy. Verify work-device approval and licensing first.
+
+- TeamViewer documents [native Windows ARM and macOS support](https://www.teamviewer.com/en/global/support/knowledge-base/teamviewer-remote/download-and-installation/supported-operating-systems-for-teamviewer-remote/),
+  [LAN operation](https://www.teamviewer.com/en/global/support/knowledge-base/teamviewer-remote/remote-control/use-teamviewer-remote-in-lan/)
+  and [UAC via Windows authentication](https://www.teamviewer.com/en/global/support/knowledge-base/teamviewer-remote/remote-control/control-uac-during-a-teamviewer-session/)
+  separately. That does not verify the combined workflow without an additional
+  administrator sign-in.
 
 - [AnyDesk documents installed Windows UAC interaction](https://support.anydesk.com/docs/administrative-privileges-and-elevation-uac).
   Its [platform list](https://support.anydesk.com/docs/supported-operating-systems)

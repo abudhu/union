@@ -287,7 +287,7 @@ enum { PanLeft = 10, PanRight, PanUp, PanDown, PanCenter, FullScreen, Geometry, 
     desktopNotice.wrapped = YES;
     desktopNotice.fontSize = 18;
     desktopNotice.foregroundColor = NSColor.whiteColor.CGColor;
-    desktopNotice.string = @"Windows control paused\nCheck the Surface.\nWhen video returns, move or click here. Wait for green.";
+    desktopNotice.string = @"Windows control paused\nCheck Windows or switch apps from Display.\nWait for live video before resuming.";
     [desktopMask addSublayer:desktopNotice];
     [self refresh];
     return desktopMask.superlayer && desktopNotice.superlayer == desktopMask;

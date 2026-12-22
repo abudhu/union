@@ -2328,7 +2328,16 @@ int32_t union_input_window_pump(void *raw, int32_t showing, uint64_t ready,
         __unsafe_unretained UnionProbeWindow *p = (__bridge UnionProbeWindow *)raw;
         __unsafe_unretained UnionImageInput *input = p->imageInput;
         if (!input || p->viewerTrial) return -1;
-        input->batch = (ImageBatch){0};
+        // Defer the local launch until the previous cut has returned to
+        // Rust for clipboard suspension and lease release. No connection
+        // arguments, credentials, launch callbacks or automatic re-entry.
+        if (input->openMoonlightPending && input->handoffReported) {
+            input->openMoonlightPending = NO;
+            if (input->handoffNotice && !p.closeRequested && p.liveMenu && NSApp.active) {
+                @autoreleasepool { [input openMoonlight]; }
+            }
+        }
+        input->batch = (ImageBatch){.pauseCut = input->handoffNotice != nil};
         // DesktopPaused (4) is not a neutral picture gap. Keep the cover
         // through unavailable/restart turns and drain even the first Fresh
         // turn behind it. No old ACK, return or hover can cross this fence.
@@ -2348,6 +2357,7 @@ int32_t union_input_window_pump(void *raw, int32_t showing, uint64_t ready,
             [input previewDesktop:showing == 5];
             int32_t result = window_pump_tick(p, nil, NO, NULL);
             if (result) return result;
+            input->handoffReported = input->batch.pauseCut != 0;
             input->batch.keyWindowLosses = input->keyWindowLosses;
             *out = input->batch;
             return 0;
@@ -2441,6 +2451,7 @@ int32_t union_input_window_pump(void *raw, int32_t showing, uint64_t ready,
             if (input->focus.phase == ImageReturning) input->batch.returning = input->focus.episode;
             if (input->focus.phase == ImageWaiting) input->batch.waiting = input->focus.episode;
         }
+        input->handoffReported = input->batch.pauseCut != 0;
         input->batch.keyWindowLosses = input->keyWindowLosses;
         *out = input->batch;
         return 0;
