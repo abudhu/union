@@ -1,5 +1,4 @@
-//! Decisions for one cross-desktop copy. Native adapters remain responsible
-//! for identifying the current original gesture and revoking it synchronously.
+//! Authority for an experimental copy gesture, separate from file staging.
 use std::num::NonZeroU64;
 
 use crate::{clipboard::Directions, wire::SessionId};
@@ -10,8 +9,7 @@ pub enum LocalDirection {
     Receive,
 }
 
-/// The session, displayed generation and monotonically allocated local
-/// gesture. A native event or pointer position is never retained here.
+/// Session, displayed generation and monotonically allocated local gesture.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Gesture {
     pub session: SessionId,
@@ -27,102 +25,366 @@ pub struct Ticket {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Origin {
+    Host,
+    Client,
+}
+
+/// The source's gesture, not a surrogate allocated by the receiver.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Binding {
+    pub source: Gesture,
+    pub offer: NonZeroU64,
+    pub origin: Origin,
+}
+
+/// Position in the displayed viewport, normalized to the full u16 range.
+/// No input action, buttons, modifiers, window selectors or absolute coordinates.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Position {
+    pub x: u16,
+    pub y: u16,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Copied,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Event {
+    Bind,
+    Position(Position),
+    Ready,
+    Release,
+    Cancel,
+    Complete(Outcome),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Signal {
+    pub binding: Binding,
+    pub event: Event,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Phase {
+    Binding,
     Offered,
     Preparing,
-    Ready,
     Native,
+    ReadyQueued,
+    Ready(u64),
+    ReleaseQueued,
+    Released(u64),
     Committing,
+    Complete(Outcome),
+}
+
+struct Active {
+    binding: Binding,
+    ticket: Option<Ticket>,
+    phase: Phase,
 }
 
 pub struct Drag {
     session: SessionId,
     generation: u64,
     directions: Directions,
-    last: u64,
-    active: Option<(Ticket, Phase)>,
+    origin: Origin,
+    last_local: u64,
+    last_peer: u64,
+    active: Option<Active>,
+    position: Option<Position>,
+    outcome: Option<(Ticket, Outcome)>,
+    cancelled: bool,
+    cancel_pending: Option<Binding>,
 }
 
 impl Drag {
-    /// `directions` must be the bilateral intersection for drag-copy, never
-    /// permission to read the clipboard. Retire this guard on display change.
-    pub fn new(session: SessionId, generation: u64, directions: Directions) -> Self {
+    /// `directions` is the negotiated drag-copy intersection, never clipboard permission.
+    pub fn new(
+        session: SessionId,
+        generation: u64,
+        directions: Directions,
+        origin: Origin,
+    ) -> Self {
         Self {
             session,
             generation,
             directions,
-            last: 0,
+            origin,
+            last_local: 0,
+            last_peer: 0,
             active: None,
+            position: None,
+            outcome: None,
+            cancelled: false,
+            cancel_pending: None,
         }
     }
 
-    pub fn offer(&mut self, ticket: Ticket) -> bool {
-        let gesture = ticket.gesture;
-        let permitted = match ticket.direction {
-            LocalDirection::Send => self.directions.send,
-            LocalDirection::Receive => self.directions.receive,
+    pub fn binding(&self) -> Option<Binding> {
+        self.active.as_ref().map(|active| active.binding)
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    pub fn idle(&self) -> bool {
+        !self.cancelled && self.active.is_none()
+    }
+
+    fn in_scope(&self, gesture: Gesture) -> bool {
+        gesture.session == self.session && gesture.generation == self.generation
+    }
+
+    pub fn offer(&mut self, current: Gesture, offer: NonZeroU64) -> Option<Ticket> {
+        if !self.idle()
+            || !self.directions.send
+            || !self.in_scope(current)
+            || current.serial.get() <= self.last_local
+        {
+            return None;
+        }
+        let ticket = Ticket {
+            gesture: current,
+            offer,
+            direction: LocalDirection::Send,
         };
-        if !permitted
-            || self.active.is_some()
-            || gesture.session != self.session
-            || gesture.generation != self.generation
-            || gesture.serial.get() <= self.last
+        self.last_local = current.serial.get();
+        self.outcome = None;
+        self.active = Some(Active {
+            binding: Binding {
+                source: current,
+                offer,
+                origin: self.origin,
+            },
+            ticket: Some(ticket),
+            phase: Phase::Binding,
+        });
+        Some(ticket)
+    }
+
+    fn bind_peer(&mut self, binding: Binding) -> bool {
+        if !self.idle()
+            || !self.directions.receive
+            || binding.origin == self.origin
+            || !self.in_scope(binding.source)
+            || binding.source.serial.get() <= self.last_peer
         {
             return false;
         }
-        self.last = gesture.serial.get();
-        self.active = Some((ticket, Phase::Offered));
+        self.last_peer = binding.source.serial.get();
+        self.active = Some(Active {
+            binding,
+            ticket: None,
+            phase: Phase::Offered,
+        });
         true
     }
 
-    fn advance(&mut self, ticket: Ticket, from: Phase, to: Phase) -> bool {
-        if self.active != Some((ticket, from)) {
+    /// Called only on affirmative local review of this exact wire offer.
+    pub fn approve(&mut self, binding: Binding, current: Gesture) -> Option<Ticket> {
+        if !self.in_scope(current) || current.serial.get() <= self.last_local {
+            return None;
+        }
+        let active = self.active.as_mut()?;
+        if active.binding != binding
+            || binding.origin == self.origin
+            || active.phase != Phase::Offered
+        {
+            return None;
+        }
+        let ticket = Ticket {
+            gesture: current,
+            offer: binding.offer,
+            direction: LocalDirection::Receive,
+        };
+        self.last_local = current.serial.get();
+        active.ticket = Some(ticket);
+        active.phase = Phase::Preparing;
+        Some(ticket)
+    }
+
+    pub fn matches(&self, ticket: Ticket, current: Gesture) -> bool {
+        ticket.gesture == current
+            && self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.ticket == Some(ticket))
+    }
+
+    pub fn awaiting_review(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.binding.origin != self.origin && a.phase == Phase::Offered)
+    }
+
+    fn advance(&mut self, from: Phase, to: Phase) -> bool {
+        if let Some(active) = self.active.as_mut().filter(|a| a.phase == from) {
+            active.phase = to;
+            return true;
+        }
+        false
+    }
+
+    /// The file engine has verified private roots. The native target isn't ready yet.
+    pub fn begin_native(&mut self) -> bool {
+        self.advance(Phase::Preparing, Phase::Native)
+    }
+
+    pub fn native_ready(&mut self) -> bool {
+        self.advance(Phase::Native, Phase::ReadyQueued)
+    }
+
+    pub fn source_ready(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.binding.origin == self.origin && matches!(a.phase, Phase::Ready(_)))
+    }
+
+    pub fn position(&mut self, position: Position) -> bool {
+        if !self.active.as_ref().is_some_and(|a| {
+            a.binding.origin == self.origin
+                && matches!(a.phase, Phase::Binding | Phase::Offered | Phase::Ready(_))
+        }) {
             return false;
         }
-        self.active = Some((ticket, to));
+        self.position = Some(position);
         true
     }
 
-    /// Called only on affirmative review of this offer, never on hover.
-    pub fn approve(&mut self, ticket: Ticket) -> bool {
-        self.advance(ticket, Phase::Offered, Phase::Preparing)
+    pub fn take_position(&mut self) -> Option<Position> {
+        self.position.take()
     }
 
-    /// Receiving roots must already have been verified by the file engine.
-    pub fn verified(&mut self, ticket: Ticket) -> bool {
-        self.advance(ticket, Phase::Preparing, Phase::Ready)
-    }
-
-    pub fn begin_native(&mut self, ticket: Ticket, current: Gesture) -> bool {
-        current == ticket.gesture && self.advance(ticket, Phase::Ready, Phase::Native)
-    }
-
-    /// The original gesture has ended. A premature genuine release cancels
-    /// rather than queuing an action against a later native target.
-    pub fn request_drop(&mut self, ticket: Ticket, current: Gesture) -> bool {
-        if current != ticket.gesture || !self.active.is_some_and(|(active, _)| active == ticket) {
+    /// A genuine early release retires this lane; it is never deferred. Nor may
+    /// release overtake a position update that has not been sent yet.
+    pub fn release(&mut self) -> bool {
+        if self.active.as_ref().is_some_and(|a| {
+            a.binding.origin == self.origin
+                && matches!(a.phase, Phase::ReleaseQueued | Phase::Released(_))
+        }) {
             return false;
         }
-        if self.advance(ticket, Phase::Native, Phase::Committing) {
-            true
+        if !self.source_ready() || self.position.is_some() {
+            self.cancel();
+            return false;
+        }
+        self.active.as_mut().unwrap().phase = Phase::ReleaseQueued;
+        true
+    }
+
+    /// One-shot authority. A newer position must not be skipped at the target.
+    pub fn request_drop(&mut self) -> bool {
+        let Some(active) = self.active.as_mut() else {
+            return false;
+        };
+        if active.binding.origin == self.origin
+            || !matches!(active.phase, Phase::Released(_))
+            || self.position.is_some()
+        {
+            return false;
+        }
+        active.phase = Phase::Committing;
+        true
+    }
+
+    pub fn finish(&mut self, outcome: Outcome) -> bool {
+        self.advance(Phase::Committing, Phase::Complete(outcome))
+    }
+
+    pub fn take_outcome(&mut self, ticket: Ticket) -> Option<Outcome> {
+        if self.outcome.is_some_and(|(active, _)| active == ticket) {
+            self.outcome.take().map(|(_, outcome)| outcome)
         } else {
-            if self.active != Some((ticket, Phase::Committing)) {
-                self.cancel();
-            }
-            false
+            None
         }
-    }
-
-    /// Positive outcome from the native target, not a local send or staging receipt.
-    pub fn finish(&mut self, ticket: Ticket) -> bool {
-        if self.active != Some((ticket, Phase::Committing)) {
-            return false;
-        }
-        self.cancel();
-        true
     }
 
     pub fn cancel(&mut self) {
+        if let Some(active) = self.active.take().filter(|a| a.phase != Phase::Binding) {
+            self.cancel_pending = Some(active.binding);
+        }
+        self.invalidate();
+    }
+
+    fn invalidate(&mut self) {
         self.active = None;
+        self.position = None;
+        self.outcome = None;
+        self.cancelled = true;
+    }
+
+    pub fn outbound(&mut self, turn: u64) -> Option<Signal> {
+        if let Some(binding) = self.cancel_pending.take() {
+            return Some(Signal {
+                binding,
+                event: Event::Cancel,
+            });
+        }
+        let active = self.active.as_mut()?;
+        let binding = active.binding;
+        let event = match active.phase {
+            Phase::Binding => {
+                active.phase = Phase::Offered;
+                Event::Bind
+            }
+            Phase::ReadyQueued => {
+                active.phase = Phase::Ready(turn);
+                Event::Ready
+            }
+            Phase::ReleaseQueued => {
+                active.phase = Phase::Released(turn);
+                Event::Release
+            }
+            Phase::Complete(outcome) => {
+                self.active = None;
+                Event::Complete(outcome)
+            }
+            _ if binding.origin == self.origin => Event::Position(self.position.take()?),
+            _ => return None,
+        };
+        Some(Signal { binding, event })
+    }
+
+    /// The lane supplies its authenticated origin and exact, ordered turn.
+    /// A release cannot share the turn that first advertised readiness.
+    pub fn inbound(&mut self, signal: Signal, turn: u64) -> bool {
+        let Signal { binding, event } = signal;
+        if event == Event::Bind {
+            return self.bind_peer(binding);
+        }
+        let Some(active) = self.active.as_mut().filter(|a| a.binding == binding) else {
+            return false;
+        };
+        let from_source = binding.origin != self.origin;
+        match (from_source, active.phase, event) {
+            (_, _, Event::Cancel) => self.invalidate(),
+            (
+                true,
+                Phase::Offered
+                | Phase::Preparing
+                | Phase::Native
+                | Phase::ReadyQueued
+                | Phase::Ready(_),
+                Event::Position(position),
+            ) => {
+                self.position = Some(position);
+            }
+            (false, Phase::Offered, Event::Ready) => active.phase = Phase::Ready(turn),
+            (true, Phase::Ready(ready), Event::Release) if turn > ready => {
+                active.phase = Phase::Released(turn);
+            }
+            (false, Phase::Released(released), Event::Complete(outcome)) if turn > released => {
+                self.outcome = Some((active.ticket.unwrap(), outcome));
+                self.active = None;
+            }
+            _ => return false,
+        }
+        true
     }
 }

@@ -2,178 +2,360 @@
 //! No clipboard source or output operation is available on this adapter.
 use std::{num::NonZeroU64, path::PathBuf};
 
-use union_core::drag::{Drag, Gesture, LocalDirection, Ticket};
+use tokio::time::Instant;
+use union_core::{
+    clipboard::Directions,
+    drag::{
+        Binding, Drag, Event, Gesture, LocalDirection, Origin, Outcome, Position, Signal, Ticket,
+    },
+};
 
 use super::{
     Destination, FileEngine, FileError, FileLane, Manifest, Offer, Phase, Snapshot, Source,
+    codec::Record, lane::TURN,
 };
 
 pub struct DragCopy {
     lane: FileLane,
-    files: FileEngine,
-    drag: Drag,
-    active: Option<Ticket>,
-    drop_requested: bool,
+    transfer: DragTransfer,
 }
 
 impl DragCopy {
     pub async fn negotiate(mut lane: FileLane) -> Result<Self, FileError> {
-        let info = lane.drag_info().ok_or(FileError::Unavailable)?;
+        let (info, origin) = lane.drag_info().ok_or(FileError::Unavailable)?;
         let permissions = lane.negotiate().await?;
         Ok(Self {
             lane,
-            files: FileEngine::new(permissions),
-            drag: Drag::new(info.session, info.generation, permissions),
-            active: None,
-            drop_requested: false,
+            transfer: DragTransfer {
+                files: FileEngine::new(permissions),
+                drag: Drag::new(info.session, info.generation, permissions, origin),
+                origin,
+                release_deadline: None,
+            },
         })
     }
 
-    /// The caller obtained the selection from the exact live native gesture,
-    /// with local permission to offer it. This does not open a destination.
+    /// The caller obtained this selection from the current original source gesture.
     pub fn offer_selection(
         &mut self,
         current: Gesture,
         source: Box<dyn Source>,
     ) -> Result<Ticket, FileError> {
-        if !self.lane.is_live() || self.active.is_some() || self.files.offer().is_some() {
+        if !self.lane.drag_live() || !self.transfer.drag.idle() {
+            self.cancel();
             return Err(FileError::Unavailable);
         }
-        let id = self.files.send(source)?;
-        let ticket = Ticket {
-            gesture: current,
-            offer: NonZeroU64::new(id).unwrap(),
-            direction: LocalDirection::Send,
-        };
-        if !self.drag.offer(ticket) {
-            self.files.cancel_upload();
-            return Err(FileError::Unavailable);
+        let offer = self.transfer.files.send(source)?;
+        if let Some(ticket) = self
+            .transfer
+            .drag
+            .offer(current, NonZeroU64::new(offer).unwrap())
+        {
+            Ok(ticket)
+        } else {
+            self.cancel();
+            Err(FileError::Unavailable)
         }
-        self.active = Some(ticket);
-        Ok(ticket)
     }
 
-    pub fn pending(&self) -> Option<Offer<'_>> {
-        if !self.lane.is_live() || self.active.is_some() {
+    pub fn pending(&self) -> Option<(Binding, Offer<'_>)> {
+        if !self.lane.drag_live() || !self.transfer.drag.awaiting_review() {
             return None;
         }
-        self.files.offer()
+        Some((self.transfer.drag.binding()?, self.transfer.files.offer()?))
     }
 
-    /// Called only on affirmative local review of this exact offer, while the
-    /// view and gesture remain current. Stage creation is still engine-owned.
+    /// Affirmative local review of this exact wire offer in the current native
+    /// gesture. The destination must be private staging, not a native target.
     pub fn accept(
         &mut self,
         current: Gesture,
-        id: NonZeroU64,
+        binding: Binding,
         make: impl FnOnce(&Manifest) -> std::io::Result<Box<dyn Destination>>,
     ) -> Result<Ticket, FileError> {
-        if !self.pending().is_some_and(|offer| offer.id == id.get()) {
+        if self.pending().is_none_or(|(bound, _)| bound != binding) {
+            self.cancel();
             return Err(FileError::Unavailable);
         }
-        let ticket = Ticket {
-            gesture: current,
-            offer: id,
-            direction: LocalDirection::Receive,
+        let Some(ticket) = self.transfer.drag.approve(binding, current) else {
+            self.cancel();
+            return Err(FileError::Unavailable);
         };
-        if !self.drag.offer(ticket) || !self.drag.approve(ticket) {
-            return Err(FileError::Unavailable);
-        }
-        if let Err(error) = self.files.accept(id.get(), make) {
-            self.drag.cancel();
+        if let Err(error) = self.transfer.files.accept(binding.offer.get(), make) {
+            self.cancel();
             return Err(error);
         }
-        self.active = Some(ticket);
         Ok(ticket)
     }
 
-    /// No consumer may cache a stale pointer: only the current native dispatch
-    /// can turn verified roots into a drag source. This succeeds at most once.
+    /// One-time preparation with verified private roots. This doesn't tell the
+    /// source the native target is ready and does not authorize publication.
     pub fn begin_native(&mut self, ticket: Ticket, current: Gesture) -> Option<&[PathBuf]> {
-        if !self.lane.is_live()
-            || self.active != Some(ticket)
-            || ticket.direction != LocalDirection::Receive
-            || self.files.download().phase != Phase::Verified
+        if !self.current(ticket, current, LocalDirection::Receive)
+            || self.transfer.files.download().phase != Phase::Verified
+            || !self.transfer.drag.begin_native()
         {
             return None;
         }
-        if current == ticket.gesture {
-            self.drag.verified(ticket);
-        }
-        if self.drag.begin_native(ticket, current) {
-            self.files.received()
+        self.transfer.files.received()
+    }
+
+    /// Call only after native readiness is observed, not when staging finishes.
+    pub fn native_ready(&mut self, ticket: Ticket, current: Gesture) -> bool {
+        self.current(ticket, current, LocalDirection::Receive) && self.transfer.drag.native_ready()
+    }
+
+    pub fn source_ready(&mut self, ticket: Ticket, current: Gesture) -> bool {
+        self.current(ticket, current, LocalDirection::Send) && self.transfer.drag.source_ready()
+    }
+
+    /// Only the latest position is sent; no input effect is attached.
+    pub fn update_position(
+        &mut self,
+        ticket: Ticket,
+        current: Gesture,
+        position: Position,
+    ) -> bool {
+        self.current(ticket, current, LocalDirection::Send) && self.transfer.drag.position(position)
+    }
+
+    pub fn take_position(&mut self, ticket: Ticket, current: Gesture) -> Option<Position> {
+        if self.current(ticket, current, LocalDirection::Receive) {
+            self.transfer.drag.take_position()
         } else {
             None
         }
     }
 
+    /// Call only for the explicit drop of the original source gesture. A
+    /// generic button-up or loss of the gesture must call `cancel` instead.
+    pub fn release_source(&mut self, ticket: Ticket, current: Gesture) -> bool {
+        if !self.current(ticket, current, LocalDirection::Send) {
+            return false;
+        }
+        if !self.transfer.drag.release() {
+            if self.transfer.drag.cancelled() {
+                self.transfer.cancel();
+            }
+            return false;
+        }
+        self.transfer.release_deadline = Some(Instant::now() + TURN);
+        true
+    }
+
+    /// Consume the peer's explicit release at the native decision point, never
+    /// as a queued action. A staging receipt or local release cannot grant it.
     pub fn request_drop(&mut self, ticket: Ticket, current: Gesture) -> bool {
-        if !self.lane.is_live()
-            || self.active != Some(ticket)
-            || current != ticket.gesture
-            || self.drop_requested
+        if !self.current(ticket, current, LocalDirection::Receive)
+            || !self.transfer.drag.request_drop()
         {
             return false;
         }
-        if !self.drag.request_drop(ticket, current) {
-            self.cancel();
-            return false;
-        }
-        self.drop_requested = true;
+        self.transfer.release_deadline = None;
         true
     }
 
-    pub fn finish(&mut self, ticket: Ticket) -> bool {
-        if !self.lane.is_live() || self.active != Some(ticket) || !self.drag.finish(ticket) {
+    /// Report the actual native destination outcome after the authorized drop.
+    pub fn finish(&mut self, ticket: Ticket, current: Gesture, outcome: Outcome) -> bool {
+        if !self.current(ticket, current, LocalDirection::Receive)
+            || !self.transfer.drag.finish(outcome)
+        {
             return false;
         }
-        self.files.take_received();
-        self.active = None;
-        self.drop_requested = false;
+        self.transfer.files.take_received();
         true
+    }
+
+    pub fn take_outcome(&mut self, ticket: Ticket) -> Option<Outcome> {
+        if !self.lane.drag_live() {
+            self.cancel();
+            return None;
+        }
+        self.transfer.drag.take_outcome(ticket)
+    }
+
+    fn current(&mut self, ticket: Ticket, current: Gesture, direction: LocalDirection) -> bool {
+        self.transfer.expire_release();
+        if self.lane.drag_live()
+            && self.transfer.drag.matches(ticket, current)
+            && ticket.direction == direction
+        {
+            return true;
+        }
+        if self.transfer.drag.binding().is_some() {
+            self.cancel();
+        }
+        false
     }
 
     pub fn progress(&self) -> (Snapshot, Snapshot) {
-        (self.files.upload(), self.files.download())
+        (self.transfer.files.upload(), self.transfer.files.download())
     }
 
-    /// Losing the gesture permanently retires the optional drag lane. It cannot
-    /// replay the old commit after re-entry. No effect on base control/video.
+    pub fn is_cancelled(&self) -> bool {
+        !self.lane.drag_live() || self.transfer.drag.cancelled()
+    }
+
+    /// Synchronously revoke local drag effects. While the lane remains live,
+    /// the next exchange sends the bound cancellation; otherwise reset closes it.
     pub fn cancel(&mut self) {
-        self.lane.retire();
-        self.active = None;
-        self.drop_requested = false;
+        self.transfer.cancel();
+    }
+
+    /// `allowed` is the current view/admission guard, not a generic input grant.
+    /// If it is revoked, do not flush queued authority, even for an old gesture.
+    pub async fn exchange(&mut self, allowed: impl Fn() -> bool) -> Result<(), FileError> {
+        let result = self.lane.exchange_drag(&mut self.transfer, allowed).await;
+        if result.is_err() {
+            self.lane.retire();
+            self.cancel();
+        }
+        result
+    }
+}
+
+pub(super) struct DragTransfer {
+    files: FileEngine,
+    drag: Drag,
+    origin: Origin,
+    // Bound a queued source release and the receiver's native decision window.
+    release_deadline: Option<Instant>,
+}
+
+impl DragTransfer {
+    pub(super) fn directions(&self) -> Directions {
+        self.files.directions()
+    }
+
+    fn cancel(&mut self) {
         self.drag.cancel();
+        self.discard_transfer();
+    }
+
+    fn discard_transfer(&mut self) {
+        self.release_deadline = None;
         self.files.cancel_download();
         self.files.cancel_upload();
         self.files.take_received();
     }
 
-    pub async fn exchange(&mut self, allowed: impl Fn() -> bool) -> Result<(), FileError> {
-        let result = self.lane.exchange(&mut self.files, allowed).await;
-        if result.is_err() {
+    fn expire_release(&mut self) {
+        if self
+            .release_deadline
+            .is_some_and(|end| Instant::now() >= end)
+        {
             self.cancel();
         }
-        result
     }
 
-    /// The source no longer owns the original gesture. A successful staging
-    /// receipt permits releasing that local selection, but is not a native
-    /// destination success receipt. Releasing early cancels the optional lane.
-    pub fn release_source(&mut self, ticket: Ticket, current: Gesture) -> bool {
-        if !self.lane.is_live()
-            || self.active != Some(ticket)
-            || ticket.direction != LocalDirection::Send
-            || current != ticket.gesture
+    fn check_transfer(&mut self) {
+        if let Some(binding) = self.drag.binding() {
+            let phase = if binding.origin == self.origin {
+                self.files.upload().phase
+            } else {
+                self.files.download().phase
+            };
+            if matches!(phase, Phase::Cancelled | Phase::Failed) {
+                self.cancel();
+            }
+        }
+    }
+
+    pub(super) fn outbound(&mut self, turn: u64) -> (Record, Option<Signal>) {
+        self.expire_release();
+        let file = if self.drag.cancelled() {
+            Record::Idle
+        } else {
+            let file = self.files.outbound();
+            self.check_transfer();
+            if self.drag.cancelled() {
+                Record::Idle
+            } else {
+                file
+            }
+        };
+        let signal = self.drag.outbound(turn);
+        if signal.is_some_and(|s| s.event == Event::Release) {
+            self.release_deadline = None;
+        }
+        (file, signal)
+    }
+
+    pub(super) fn inbound(
+        &mut self,
+        file: Record,
+        signal: Option<Signal>,
+        turn: u64,
+    ) -> Result<(), FileError> {
+        self.expire_release();
+        if self.drag.cancelled() {
+            // Nothing on this lane can revive the cancelled gesture.
+            return Ok(());
+        }
+        let begin = matches!(file, Record::Begin { .. });
+        if begin != signal.is_some_and(|s| s.event == Event::Bind) {
+            return Err(FileError::Protocol);
+        }
+        if let Some(signal) = signal {
+            if begin {
+                if !self.drag.inbound(signal, turn) {
+                    return Err(FileError::Protocol);
+                }
+            } else if self.drag.binding() != Some(signal.binding) {
+                return Err(FileError::Protocol);
+            }
+            match signal.event {
+                Event::Release | Event::Cancel | Event::Complete(_) if !file.idle() => {
+                    return Err(FileError::Protocol);
+                }
+                Event::Ready if !matches!(file, Record::Idle | Record::Verified(_)) => {
+                    return Err(FileError::Protocol);
+                }
+                _ => {}
+            }
+        }
+        self.check_file(&file)?;
+        self.files.inbound(file)?;
+        if let Some(signal) = signal.filter(|_| !begin) {
+            if (signal.event == Event::Ready && self.files.upload().phase != Phase::Verified)
+                || !self.drag.inbound(signal, turn)
+            {
+                return Err(FileError::Protocol);
+            }
+            if signal.event == Event::Release {
+                self.release_deadline = Some(Instant::now() + TURN);
+            }
+        }
+        if self.drag.cancelled() {
+            self.discard_transfer();
+        } else {
+            self.check_transfer();
+        }
+        Ok(())
+    }
+
+    fn check_file(&self, file: &Record) -> Result<(), FileError> {
+        let (offer, from_source) = match *file {
+            Record::Idle => return Ok(()),
+            Record::Begin { offer, .. }
+            | Record::Entries { offer, .. }
+            | Record::End { offer, .. }
+            | Record::Chunk { offer, .. }
+            | Record::FileEnd { offer, .. }
+            | Record::Finish(offer)
+            | Record::SenderCancel(offer) => (offer, true),
+            Record::Accept(offer) | Record::ReceiverCancel(offer) | Record::Verified(offer) => {
+                (offer, false)
+            }
+        };
+        if self
+            .drag
+            .binding()
+            .is_some_and(|b| b.offer.get() == offer && (b.origin != self.origin) == from_source)
         {
-            return false;
+            Ok(())
+        } else {
+            Err(FileError::Protocol)
         }
-        if self.files.upload().phase != Phase::Verified {
-            self.cancel();
-            return false;
-        }
-        self.active = None;
-        self.drag.cancel();
-        true
     }
 }

@@ -1,7 +1,7 @@
 use std::num::NonZeroU64;
 use union_core::{
     clipboard::Directions,
-    drag::{Drag, Gesture, LocalDirection, Ticket},
+    drag::{Binding, Drag, Event, Gesture, Origin, Outcome, Position, Signal},
 };
 
 fn id(serial: u64) -> NonZeroU64 {
@@ -16,15 +16,7 @@ fn gesture(serial: u64) -> Gesture {
     }
 }
 
-fn ticket(serial: u64, direction: LocalDirection) -> Ticket {
-    Ticket {
-        gesture: gesture(serial),
-        offer: id(serial),
-        direction,
-    }
-}
-
-fn both() -> Drag {
+fn both(origin: Origin) -> Drag {
     Drag::new(
         [1; 16],
         7,
@@ -32,100 +24,206 @@ fn both() -> Drag {
             send: true,
             receive: true,
         },
+        origin,
     )
 }
 
 #[test]
-fn drag_copy_requires_the_exact_local_approval_and_original_gesture() {
-    let t = ticket(1, LocalDirection::Receive);
-    let mut drag = both();
-    assert!(drag.offer(t));
-    assert!(!drag.approve(Ticket { offer: id(2), ..t }));
-    assert!(!drag.verified(t));
-    assert!(!drag.begin_native(t, t.gesture));
-    assert!(drag.approve(t));
-    assert!(drag.verified(t));
-    assert!(!drag.begin_native(t, gesture(2)));
-    assert!(drag.begin_native(t, t.gesture));
-    assert!(!drag.request_drop(t, gesture(2)));
-    assert!(drag.request_drop(t, t.gesture));
-    assert!(!drag.request_drop(t, t.gesture));
-    assert!(drag.finish(t));
-    assert!(!drag.finish(t));
-    assert!(!drag.offer(t));
+fn drag_copy_requires_peer_release_after_native_ready_and_actual_outcome() {
+    let (mut src, mut dst) = (both(Origin::Host), both(Origin::Client));
+    let sent = src.offer(gesture(41), id(1)).unwrap();
+    assert!(dst.inbound(src.outbound(0).unwrap(), 0));
+    let binding = dst.binding().unwrap();
+    assert_eq!(binding.source, sent.gesture);
+    assert!(
+        dst.approve(
+            Binding {
+                offer: id(2),
+                ..binding
+            },
+            gesture(5)
+        )
+        .is_none()
+    );
+    assert!(!dst.begin_native());
+    let received = dst.approve(binding, gesture(5)).unwrap();
+    assert!(!dst.matches(received, sent.gesture));
+    assert!(dst.matches(received, gesture(5)));
+    assert!(dst.begin_native());
+    assert!(!dst.request_drop());
+    assert!(dst.native_ready());
+    assert!(src.inbound(dst.outbound(3).unwrap(), 3));
+    assert!(!dst.request_drop());
+    assert!(src.release());
+    assert!(!src.release());
+    let release = src.outbound(4).unwrap();
+    assert!(!dst.inbound(release, 3));
+    assert!(dst.inbound(release, 4));
+    assert!(!dst.inbound(release, 5));
+    assert!(dst.request_drop());
+    assert!(!dst.request_drop());
+    assert_eq!(src.take_outcome(sent), None);
+    assert!(dst.finish(Outcome::Failed));
+    let completion = dst.outbound(5).unwrap();
+    assert!(!src.inbound(completion, 4));
+    assert!(src.inbound(completion, 5));
+    assert!(!src.inbound(completion, 6));
+    assert_eq!(src.take_outcome(sent), Some(Outcome::Failed));
+    assert_eq!(src.take_outcome(sent), None);
+    assert!(src.offer(sent.gesture, id(2)).is_none());
+    assert!(!dst.inbound(
+        Signal {
+            binding: Binding {
+                offer: id(2),
+                ..binding
+            },
+            event: Event::Bind
+        },
+        6
+    ));
+    let second = src.offer(gesture(42), id(2)).unwrap();
+    assert!(dst.inbound(src.outbound(6).unwrap(), 6));
+    let second_binding = dst.binding().unwrap();
+    assert_eq!(second_binding.source, second.gesture);
+    assert!(dst.approve(second_binding, received.gesture).is_none());
+    assert!(dst.approve(second_binding, gesture(6)).is_some());
 }
 
 #[test]
-fn drag_copy_rejects_disabled_old_and_cross_admission_offers() {
-    let incoming = ticket(1, LocalDirection::Receive);
-    let mut drag = Drag::new(
+fn drag_copy_binds_origin_generation_session_and_offer() {
+    let mut dst = both(Origin::Host);
+    let binding = Binding {
+        source: gesture(9),
+        offer: id(2),
+        origin: Origin::Client,
+    };
+    for invalid in [
+        Binding {
+            origin: Origin::Host,
+            ..binding
+        },
+        Binding {
+            source: Gesture {
+                session: [2; 16],
+                ..binding.source
+            },
+            ..binding
+        },
+        Binding {
+            source: Gesture {
+                generation: 6,
+                ..binding.source
+            },
+            ..binding
+        },
+    ] {
+        assert!(!dst.inbound(
+            Signal {
+                binding: invalid,
+                event: Event::Bind
+            },
+            0
+        ));
+    }
+    let mut send_only = Drag::new(
         [1; 16],
         7,
         Directions {
             send: true,
             receive: false,
         },
+        Origin::Host,
     );
-    assert!(!drag.offer(incoming));
-    let outgoing = Ticket {
-        direction: LocalDirection::Send,
-        ..incoming
+    let open = Signal {
+        binding,
+        event: Event::Bind,
     };
-    assert!(!drag.offer(Ticket {
-        gesture: Gesture {
-            session: [2; 16],
-            ..outgoing.gesture
+    assert!(!send_only.inbound(open, 0));
+    assert!(dst.inbound(open, 0));
+    assert!(!dst.inbound(open, 1));
+    assert!(!dst.inbound(
+        Signal {
+            event: Event::Release,
+            ..open
         },
-        ..outgoing
-    }));
-    assert!(!drag.offer(Ticket {
-        gesture: Gesture {
-            generation: 6,
-            ..outgoing.gesture
+        1
+    ));
+    assert!(dst.approve(binding, gesture(1)).is_some());
+    assert!(dst.begin_native());
+    assert!(dst.native_ready());
+    assert!(dst.outbound(2).is_some());
+    for invalid in [
+        Binding {
+            origin: Origin::Host,
+            ..binding
         },
-        ..outgoing
-    }));
-    assert!(drag.offer(outgoing));
-    assert!(!drag.offer(ticket(2, LocalDirection::Send)));
-    drag.cancel();
-    assert!(!drag.offer(outgoing));
-    assert!(drag.offer(ticket(2, LocalDirection::Send)));
+        Binding {
+            offer: id(3),
+            ..binding
+        },
+        Binding {
+            source: gesture(10),
+            ..binding
+        },
+    ] {
+        assert!(!dst.inbound(
+            Signal {
+                binding: invalid,
+                event: Event::Release
+            },
+            3
+        ));
+        assert!(!dst.request_drop());
+    }
 }
 
 #[test]
-fn drag_copy_leave_pause_escape_disconnect_and_premature_drop_cannot_commit_late() {
-    for (event, timing) in [
-        ("leave", 0),
-        ("pause", 1),
-        ("escape", 2),
-        ("disconnect", 3),
-        ("promise failure", 3),
-        ("layout change", 2),
-        ("early drop", 1),
-    ] {
-        let t = ticket(1, LocalDirection::Receive);
-        let mut drag = both();
-        assert!(drag.offer(t));
-        if timing >= 1 {
-            assert!(drag.approve(t));
-        }
-        if timing >= 2 {
-            assert!(drag.verified(t));
-            assert!(drag.begin_native(t, t.gesture));
-        }
-        if timing >= 3 {
-            assert!(drag.request_drop(t, t.gesture));
-        }
-        if event == "early drop" {
-            assert!(!drag.request_drop(t, t.gesture));
+fn drag_copy_early_release_cancels_and_cannot_replay_after_late_ready() {
+    let (mut src, mut dst) = (both(Origin::Client), both(Origin::Host));
+    let sent = src.offer(gesture(8), id(1)).unwrap();
+    assert!(dst.inbound(src.outbound(0).unwrap(), 0));
+    let binding = dst.binding().unwrap();
+    assert!(dst.approve(binding, gesture(12)).is_some());
+    assert!(dst.begin_native());
+    assert!(dst.native_ready());
+    assert!(!src.release());
+    assert!(src.cancelled());
+    assert!(!src.inbound(dst.outbound(1).unwrap(), 1));
+    assert!(dst.inbound(src.outbound(2).unwrap(), 2));
+    assert!(dst.cancelled());
+    assert!(!dst.inbound(
+        Signal {
+            binding,
+            event: Event::Release
+        },
+        3
+    ));
+    assert!(!dst.request_drop());
+    assert_eq!(src.take_outcome(sent), None);
+}
+
+#[test]
+fn drag_copy_never_skips_an_unsent_or_unapplied_position_on_release() {
+    for queued_at_source in [false, true] {
+        let (mut src, mut dst) = (both(Origin::Host), both(Origin::Client));
+        src.offer(gesture(4), id(1)).unwrap();
+        assert!(dst.inbound(src.outbound(0).unwrap(), 0));
+        dst.approve(dst.binding().unwrap(), gesture(2)).unwrap();
+        assert!(dst.begin_native());
+        assert!(dst.native_ready());
+        assert!(src.inbound(dst.outbound(1).unwrap(), 1));
+        let position = Position { x: 7, y: 8 };
+        assert!(src.position(position));
+        if queued_at_source {
+            assert!(!src.release());
+            assert_eq!(src.outbound(2).unwrap().event, Event::Cancel);
         } else {
-            drag.cancel();
+            assert!(dst.inbound(src.outbound(2).unwrap(), 2));
+            assert!(src.release());
+            assert!(dst.inbound(src.outbound(3).unwrap(), 3));
+            assert!(!dst.request_drop());
+            assert_eq!(dst.take_position(), Some(position));
+            assert!(dst.request_drop());
         }
-        assert!(!drag.approve(t));
-        assert!(!drag.verified(t));
-        assert!(!drag.begin_native(t, t.gesture));
-        assert!(!drag.request_drop(t, t.gesture));
-        assert!(!drag.finish(t));
-        assert!(!drag.offer(t));
     }
 }
