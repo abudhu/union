@@ -118,6 +118,8 @@ const CONTROL_PRIORITY: i32 = 2;
 mod clipboard;
 pub(crate) use clipboard::TextOwner;
 pub use clipboard::{ClipboardLink, PasteCheck, TextError, TextFrame};
+mod client_retirement;
+use client_retirement::{ClientOperation, client_operation, interrupt_client_control};
 mod interactive;
 pub use interactive::InteractiveInput;
 use interactive::{GuardSource, Suspension};
@@ -3065,7 +3067,7 @@ impl ClientConnection {
             |cx, remaining| Pin::new(&mut *send).poll_write(cx, remaining),
         )
         .await?;
-        operation.complete = true;
+        operation.complete();
         Ok(())
     }
 
@@ -3210,23 +3212,8 @@ impl ClientConnection {
         )
         .await
         .map_err(|_| SessionFailure::Timeout)??;
-        operation.complete = true;
+        operation.complete();
         Ok(())
-    }
-
-    /// Canceling an idle async read leaves the connection usable. Once any
-    /// byte of the frame has been read, dropping this future retires the
-    /// connection. It resumes the same cursor as [`Self::poll_receive`].
-    pub async fn receive(&mut self) -> Result<ClientUpdate, SessionFailure> {
-        let reset_idle = self
-            .control
-            .as_ref()
-            .is_some_and(|c| c.read.deadline.is_none());
-        let read = LegacyReceive {
-            owner: self,
-            reset_idle,
-        };
-        poll_fn(|cx| read.owner.poll_receive(cx)).await
     }
 
     /// Poll one control update on the owning scheduler. `Pending` retains
@@ -3332,58 +3319,6 @@ impl ClientConnection {
             self.data.stop_clipboard();
         }
         Ok(update)
-    }
-
-    pub async fn shutdown(self) -> Result<(), SessionFailure> {
-        self.shutdown_with(None).await
-    }
-
-    /// A foreground viewer was explicitly closed. Retire all local
-    /// authority before touching AppKit or waiting for endpoint idleness.
-    pub fn disconnect_view(mut self) -> impl Future<Output = Result<(), SessionFailure>> {
-        self.retire(None);
-        self.wait_for_idle()
-    }
-
-    /// Retire an incomplete view synchronously, then return the bounded
-    /// endpoint-idle wait. Local retirement does not establish peer receipt.
-    pub fn abort_view(mut self) -> impl Future<Output = Result<(), SessionFailure>> {
-        self.retire(Some(&SessionFailure::ViewIncomplete));
-        self.wait_for_idle()
-    }
-
-    /// Initiate failure retirement now and return the bounded endpoint-idle
-    /// wait. An already retired client is only drained; a prior transport
-    /// close cannot be replaced. Idle does not prove the peer saw the close.
-    pub fn abort(mut self) -> impl Future<Output = Result<(), SessionFailure>> {
-        self.retire_with(|link| link.close_failure(FAILED_CLOSE));
-        self.wait_for_idle()
-    }
-
-    async fn shutdown_with(
-        mut self,
-        failure: Option<SessionFailure>,
-    ) -> Result<(), SessionFailure> {
-        self.retire(failure.as_ref());
-        self.wait_for_idle().await
-    }
-
-    async fn wait_for_idle(self) -> Result<(), SessionFailure> {
-        timeout(IO_LIMIT, self.endpoint.wait_idle())
-            .await
-            .map_err(|_| SessionFailure::Timeout)
-    }
-
-    fn retire(&mut self, failure: Option<&SessionFailure>) {
-        self.retire_with(|link| close_link(link, failure));
-    }
-
-    fn retire_with(&mut self, close: impl FnOnce(&Link)) {
-        if self.control.is_some() {
-            self.data.retire(|| {});
-            close(&self.link);
-            drop(self.control.take());
-        }
     }
 }
 
@@ -3585,7 +3520,7 @@ impl<S: TrialWrite, R: TrialRead> ClientShiftControl<'_, S, R> {
                 .expect("matching ACK activates exactly one lease"),
             attempt,
         };
-        operation.complete = true;
+        operation.complete();
         Ok(lease)
     }
 
@@ -3625,7 +3560,7 @@ impl<S: TrialWrite, R: TrialRead> ClientShiftControl<'_, S, R> {
         )
         .await?;
         check_shift_write_deadline(cutoff, io_deadline, now())?;
-        operation.complete = true;
+        operation.complete();
         Ok(())
     }
 }
@@ -3838,12 +3773,6 @@ fn receive_client_control(
     }
 }
 
-impl Drop for ClientConnection {
-    fn drop(&mut self) {
-        self.retire(None);
-    }
-}
-
 fn failure_close_code(failure: &SessionFailure) -> u32 {
     match failure {
         SessionFailure::Rejected(reject) => *reject as u32,
@@ -3861,73 +3790,6 @@ fn retirement_close(failure: Option<&SessionFailure>) -> (u32, &'static [u8]) {
 fn close_link(link: &Link, failure: Option<&SessionFailure>) {
     let (code, reason) = retirement_close(failure);
     link.0.close(code.into(), reason);
-}
-
-struct ClientOperation<'a, T, F: FnOnce(&mut Option<T>)> {
-    streams: &'a mut Option<T>,
-    interrupt: Option<F>,
-    complete: bool,
-}
-
-impl<'a, T, F: FnOnce(&mut Option<T>)> ClientOperation<'a, T, F> {
-    fn new(streams: &'a mut Option<T>, interrupt: F) -> Self {
-        Self {
-            streams,
-            interrupt: Some(interrupt),
-            complete: false,
-        }
-    }
-
-    fn control(&mut self) -> &mut T {
-        self.streams
-            .as_mut()
-            .expect("live client owns control streams")
-    }
-}
-
-impl<T, F: FnOnce(&mut Option<T>)> Drop for ClientOperation<'_, T, F> {
-    fn drop(&mut self) {
-        if !self.complete {
-            (self.interrupt.take().expect("one retirement owner"))(self.streams);
-        }
-    }
-}
-
-fn client_operation<'a>(
-    link: &'a Link,
-    data: &'a DataStreams,
-    streams: &'a mut Option<ClientControl>,
-) -> ClientOperation<'a, ClientControl, impl FnOnce(&mut Option<ClientControl>) + 'a> {
-    ClientOperation::new(streams, move |streams| {
-        interrupt_client_control(link, data, streams)
-    })
-}
-
-fn interrupt_client_control(link: &Link, data: &DataStreams, streams: &mut Option<ClientControl>) {
-    data.retire(|| {});
-    link.0
-        .close(FAILED_CLOSE.into(), b"control frame interrupted");
-    drop(streams.take());
-}
-
-struct LegacyReceive<'a> {
-    owner: &'a mut ClientConnection,
-    reset_idle: bool,
-}
-
-impl Drop for LegacyReceive<'_> {
-    fn drop(&mut self) {
-        let Some(control) = self.owner.control.as_mut() else {
-            return;
-        };
-        if control.read.used != 0 {
-            interrupt_client_control(&self.owner.link, &self.owner.data, &mut self.owner.control);
-        } else if self.reset_idle {
-            // Cancel only an idle wait this future started, not the owning
-            // scheduler's earlier wait. A completed frame already reset it.
-            control.read.deadline = None;
-        }
-    }
 }
 
 struct ControlRead {
@@ -10673,34 +10535,16 @@ mod tests {
         assert!(start.elapsed() >= CONTROL_IDLE && start.elapsed() < watchdog);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn legacy_receive_cancellation_and_owner_drop_revoke_only_as_required() {
         for cancel_partial in [false, true] {
-            let host_id = Identity::generate(Role::Host).unwrap();
-            let client_id = Identity::generate(Role::Client).unwrap();
-            let config = |local, expected_peer| SessionConfig {
-                local: [local; 16],
-                expected_peer: [expected_peer; 16],
-                capabilities: CAP_BULK,
-            };
-            let listener =
-                SessionListener::bind_loopback(&host_id, &pin(&client_id), config(1, 2)).unwrap();
-            let host_pin = pin(&host_id);
-            let (host, mut client) = tokio::try_join!(
-                listener.accept(),
-                ClientConnection::connect(
-                    listener.local_addr().unwrap(),
-                    &client_id,
-                    &host_pin,
-                    config(2, 1),
-                ),
-            )
-            .unwrap();
+            let lab = InputLab::new_video().unwrap();
+            let (host, mut client) = lab.pair().await.unwrap();
             let data = client.data();
             let host_data = host.data();
             let authority = client.presentation_authority();
             let (writer, reader) =
-                tokio::try_join!(data.open(DataKind::Bulk), host_data.accept()).unwrap();
+                tokio::try_join!(host_data.open(DataKind::Video), data.accept()).unwrap();
             assert!(authority.current_scope().is_some());
             assert!(!data.is_drained());
 
@@ -10769,9 +10613,20 @@ mod tests {
             }
             assert!(data.is_drained());
             assert!(authority.current_scope().is_none());
+            let reason = timeout(IO_LIMIT, host.owner.link.0.closed()).await.unwrap();
+            let ConnectionError::ApplicationClosed(close) = reason else {
+                panic!("expected the client's close, got {reason:?}");
+            };
+            let (code, message) = if cancel_partial {
+                (FAILED_CLOSE, &b"control frame interrupted"[..])
+            } else {
+                (NORMAL_CLOSE, &b"session ended"[..])
+            };
+            assert_eq!(close.error_code, code.into());
+            assert_eq!(close.reason, message);
             drop((writer, reader)); // Neither retained handle kept resources alive.
             drop(host);
-            listener.shutdown().await.unwrap();
+            lab.shutdown().await.unwrap();
         }
     }
 
