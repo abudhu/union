@@ -12,7 +12,7 @@ use std::{
     num::NonZeroU64,
     path::{Path, PathBuf},
 };
-use union_core::drag::Gesture;
+use union_core::drag::Ticket;
 
 const SEND: Directions = Directions {
     send: true,
@@ -155,93 +155,345 @@ async fn drag_copy_rejects_clipboard_consent_and_no_second_lane_is_granted() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn drag_copy_uses_the_file_engine_for_real_roots_in_each_direction() {
-    for (from_host, cut) in [(true, false), (false, false), (true, true), (false, true)] {
-        let lab = InputLab::new_interactive().unwrap();
-        let (host, viewer) = lab.pair().await.unwrap();
-        let (source, destination) = if from_host {
-            (host.data(), viewer.data())
-        } else {
-            (viewer.data(), host.data())
-        };
-        let (src, dst) = (
-            source.drag_copy(SEND).unwrap(),
-            destination.drag_copy(RECEIVE).unwrap(),
-        );
-        let scope = src.drag_info().unwrap();
-        let gesture = Gesture {
-            session: scope.session,
-            generation: scope.generation,
-            serial: NonZeroU64::MIN,
-        };
-        let stale = Gesture {
-            generation: gesture.generation + 1,
-            ..gesture
-        };
-        let (mut src, mut dst) =
-            tokio::try_join!(DragCopy::negotiate(src), DragCopy::negotiate(dst)).unwrap();
-        let (original, receiving) = (Temp::new(), Temp::new());
-        let stage = receiving.0.join("private");
-        let sent = src
-            .offer_selection(gesture, Box::new(Selection::new(&original.0)))
-            .unwrap();
-        for _ in 0..3 {
-            tokio::try_join!(src.exchange(|| true), dst.exchange(|| true)).unwrap();
+#[derive(Clone, Copy)]
+enum End {
+    Copied,
+    TargetFailed,
+    CancelWhileStaging,
+    EarlyRelease,
+    StaleApproval,
+    ConflictingGesture,
+    LateSource,
+    LateTarget,
+    CancelAfterRelease,
+    Revoked,
+    GenerationChanged,
+    Disconnected,
+}
+
+async fn turn(src: &mut DragCopy, dst: &mut DragCopy) {
+    tokio::try_join!(src.exchange(|| true), dst.exchange(|| true)).unwrap();
+}
+
+async fn probe(from_host: bool, end: End) {
+    let lab = InputLab::new_interactive().unwrap();
+    let (host, viewer) = lab.pair().await.unwrap();
+    let (source, destination) = if from_host {
+        (host.data(), viewer.data())
+    } else {
+        (viewer.data(), host.data())
+    };
+    let (src, dst) = (
+        source.drag_copy(SEND).unwrap(),
+        destination.drag_copy(RECEIVE).unwrap(),
+    );
+    let permit = dst.permit();
+    let (scope, origin) = src.drag_info().unwrap();
+    let sender = Gesture {
+        session: scope.session,
+        generation: scope.generation,
+        serial: NonZeroU64::new(101).unwrap(),
+    };
+    let receiver = Gesture {
+        serial: NonZeroU64::new(7).unwrap(),
+        ..sender
+    };
+    let stale = Gesture {
+        generation: receiver.generation + 1,
+        ..receiver
+    };
+    let (mut src, mut dst) =
+        tokio::try_join!(DragCopy::negotiate(src), DragCopy::negotiate(dst)).unwrap();
+    let (original, receiving) = (Temp::new(), Temp::new());
+    let stage = receiving.0.join("private");
+    let target = receiving.0.join("native-target");
+    let sent = src
+        .offer_selection(sender, Box::new(Selection::new(&original.0)))
+        .unwrap();
+    for _ in 0..3 {
+        turn(&mut src, &mut dst).await;
+    }
+    let (binding, preview) = dst.pending().unwrap();
+    assert_eq!(
+        binding,
+        Binding {
+            source: sender,
+            offer: sent.offer,
+            origin
         }
-        let preview = dst.pending().unwrap();
-        assert_eq!(preview.manifest.entries().len(), 3);
-        assert_eq!(
-            preview.manifest.bytes(),
-            (SYNTHETIC.len() + NESTED.len()) as u64
-        );
-        assert!(!stage.exists());
+    );
+    assert_eq!(preview.id, sent.offer.get());
+    assert_eq!(preview.manifest.entries().len(), 3);
+    assert_eq!(
+        preview.manifest.bytes(),
+        (SYNTHETIC.len() + NESTED.len()) as u64
+    );
+    assert!(!stage.exists());
+    if matches!(end, End::StaleApproval) {
         assert!(
-            dst.accept(stale, sent.offer, |_| panic!(
-                "stale acceptance opened the stage"
-            ))
-            .is_err()
+            dst.accept(stale, binding, |_| panic!("stale review opened staging"))
+                .is_err()
         );
-        let received = dst
-            .accept(gesture, sent.offer, |_| {
-                fs::create_dir(&stage)?;
-                Ok(Box::new(Stage {
-                    root: stage.clone(),
-                    keep: false,
-                }))
-            })
-            .unwrap();
-        assert!(dst.begin_native(received, gesture).is_none());
+        turn(&mut src, &mut dst).await;
+        assert!(src.is_cancelled() && dst.is_cancelled());
+        assert!(!stage.exists());
+        lab.shutdown().await.unwrap();
+        return;
+    }
+    let received = dst
+        .accept(receiver, binding, |_| {
+            fs::create_dir(&stage)?;
+            Ok(Box::new(Stage {
+                root: stage.clone(),
+                keep: false,
+            }))
+        })
+        .unwrap();
+    assert_ne!(sent.gesture, received.gesture);
+    assert!(dst.begin_native(received, receiver).is_none());
+    if matches!(end, End::CancelWhileStaging) {
         for _ in 0..3 {
-            tokio::try_join!(src.exchange(|| true), dst.exchange(|| true)).unwrap();
+            turn(&mut src, &mut dst).await;
         }
         assert!(dst.progress().1.bytes > 0);
-        if cut {
-            assert!(!dst.request_drop(received, gesture));
-            assert!(!stage.exists());
-            assert!(src.exchange(|| true).await.is_err());
-            assert!(dst.begin_native(received, gesture).is_none());
-        } else {
-            for _ in 0..15 {
-                tokio::try_join!(src.exchange(|| true), dst.exchange(|| true)).unwrap();
-                if src.progress().0.phase == crate::files::Phase::Verified {
-                    break;
-                }
+        src.cancel(); // generic release, leave, or escape
+        turn(&mut src, &mut dst).await;
+        assert!(dst.is_cancelled());
+        assert!(!stage.exists());
+        assert!(dst.begin_native(received, receiver).is_none());
+        assert!(!dst.request_drop(received, receiver));
+    } else {
+        for _ in 0..15 {
+            turn(&mut src, &mut dst).await;
+            if src.progress().0.phase == crate::files::Phase::Verified {
+                break;
             }
-            assert!(dst.begin_native(received, stale).is_none());
-            let roots = dst.begin_native(received, gesture).unwrap();
-            assert_eq!(roots, [stage.join("résumé.txt"), stage.join("資料")]);
-            assert_eq!(fs::read(&roots[0]).unwrap(), SYNTHETIC);
-            assert_eq!(fs::read(roots[1].join("part")).unwrap(), NESTED);
-            assert!(!dst.request_drop(received, stale));
-            assert!(dst.request_drop(received, gesture));
-            assert!(dst.finish(received));
-            assert!(!dst.finish(received));
-            assert!(src.release_source(sent, gesture));
         }
-        assert_eq!(fs::read(original.0.join("résumé.txt")).unwrap(), SYNTHETIC);
-        assert_eq!(fs::read(original.0.join("資料/part")).unwrap(), NESTED);
-        drop((src, dst, host, viewer));
+        assert_eq!(src.progress().0.phase, crate::files::Phase::Verified);
+        assert_eq!(src.take_outcome(sent), None);
+        assert!(!src.source_ready(sent, sender));
+        assert!(!dst.request_drop(received, receiver));
+        let roots = dst.begin_native(received, receiver).unwrap().to_vec();
+        assert_eq!(roots, [stage.join("résumé.txt"), stage.join("資料")]);
+        assert_eq!(fs::read(&roots[0]).unwrap(), SYNTHETIC);
+        assert_eq!(fs::read(roots[1].join("part")).unwrap(), NESTED);
+        assert!(
+            !dst.request_drop(received, receiver),
+            "staging is not publication authority"
+        );
+        assert!(!dst.finish(received, receiver, Outcome::Copied));
+        assert!(dst.native_ready(received, receiver));
+        assert!(
+            !src.source_ready(sent, sender),
+            "ready is a wire event, not shared state"
+        );
+        assert!(!target.exists());
+        if matches!(end, End::EarlyRelease) {
+            assert!(!src.release_source(sent, sender));
+            // Competing ready and cancel records cannot revive this gesture.
+            turn(&mut src, &mut dst).await;
+            assert!(src.is_cancelled() && dst.is_cancelled());
+            assert!(!dst.request_drop(received, receiver));
+            assert_eq!(src.take_outcome(sent), None);
+        } else {
+            turn(&mut src, &mut dst).await;
+            assert!(src.source_ready(sent, sender));
+            assert!(!dst.request_drop(received, receiver));
+            let latest = Position {
+                x: u16::MAX,
+                y: 400,
+            };
+            assert!(src.update_position(sent, sender, Position { x: 0, y: 0 }));
+            assert!(src.update_position(sent, sender, latest));
+            turn(&mut src, &mut dst).await;
+            assert!(!src.source_ready(sent, sender));
+            assert!(!dst.native_ready(received, receiver));
+            assert!(dst.apply_position(received, receiver, |position| position == latest));
+            assert!(!dst.apply_position(received, receiver, |_| panic!("position replay")));
+            assert!(dst.native_ready(received, receiver));
+            turn(&mut src, &mut dst).await;
+            assert!(src.source_ready(sent, sender));
+            assert!(!dst.request_drop(received, receiver));
+            assert!(src.release_source(sent, sender));
+            assert!(!src.release_source(sent, sender));
+            assert!(!dst.request_drop(received, receiver));
+            if matches!(end, End::LateSource) {
+                sleep(TURN).await;
+            }
+            turn(&mut src, &mut dst).await;
+            assert_eq!(src.take_outcome(sent), None);
+            match end {
+                End::Copied | End::TargetFailed => {
+                    assert!(dst.request_drop(received, receiver));
+                    assert!(!dst.request_drop(received, receiver));
+                    let outcome = if matches!(end, End::Copied) {
+                        fs::create_dir(&target).unwrap();
+                        fs::copy(&roots[0], target.join("résumé.txt")).unwrap();
+                        fs::create_dir(target.join("資料")).unwrap();
+                        fs::copy(roots[1].join("part"), target.join("資料/part")).unwrap();
+                        assert_eq!(fs::read(target.join("résumé.txt")).unwrap(), SYNTHETIC);
+                        assert_eq!(fs::read(target.join("資料/part")).unwrap(), NESTED);
+                        Outcome::Copied
+                    } else {
+                        Outcome::Failed
+                    };
+                    assert!(dst.finish(received, receiver, outcome));
+                    assert!(!dst.finish(received, receiver, outcome));
+                    assert_eq!(src.take_outcome(sent), None);
+                    turn(&mut src, &mut dst).await;
+                    let unrelated = Ticket {
+                        gesture: receiver,
+                        ..sent
+                    };
+                    assert_eq!(src.take_outcome(unrelated), None);
+                    assert_eq!(src.take_outcome(sent), Some(outcome));
+                    assert_eq!(src.take_outcome(sent), None);
+                }
+                End::ConflictingGesture => {
+                    assert!(!dst.request_drop(received, sender));
+                    assert!(!dst.request_drop(received, receiver));
+                    turn(&mut src, &mut dst).await;
+                    assert!(src.is_cancelled());
+                }
+                End::LateSource | End::LateTarget => {
+                    if matches!(end, End::LateTarget) {
+                        sleep(TURN).await;
+                    }
+                    assert!(!dst.request_drop(received, receiver));
+                    turn(&mut src, &mut dst).await;
+                    assert!(src.is_cancelled() && dst.is_cancelled());
+                }
+                End::CancelAfterRelease => {
+                    src.cancel();
+                    turn(&mut src, &mut dst).await;
+                    assert!(!dst.request_drop(received, receiver));
+                    assert!(src.is_cancelled() && dst.is_cancelled());
+                    assert_eq!(src.take_outcome(sent), None);
+                }
+                End::GenerationChanged => {
+                    source.fence_generation(stale.generation);
+                    destination.fence_generation(stale.generation);
+                    assert!(!dst.request_drop(received, receiver));
+                    assert!(src.is_cancelled() && dst.is_cancelled());
+                }
+                End::Revoked => {
+                    permit.revoke();
+                    assert!(!dst.request_drop(received, receiver));
+                    assert!(dst.exchange(|| true).await.is_err());
+                    assert!(src.exchange(|| true).await.is_err());
+                }
+                End::Disconnected => {
+                    lab.shutdown().await.unwrap();
+                    assert!(!dst.request_drop(received, receiver));
+                    assert!(src.is_cancelled() && dst.is_cancelled());
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+    assert_eq!(target.exists(), matches!(end, End::Copied));
+    assert_eq!(fs::read(original.0.join("résumé.txt")).unwrap(), SYNTHETIC);
+    assert_eq!(fs::read(original.0.join("資料/part")).unwrap(), NESTED);
+    drop((src, dst, host, viewer));
+    lab.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn drag_copy_transfers_both_directions_and_reports_real_target_outcome() {
+    for direction in [true, false] {
+        probe(direction, End::Copied).await;
+        probe(direction, End::TargetFailed).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn drag_copy_early_late_stale_and_cancelled_authority_never_publishes() {
+    for end in [
+        End::CancelWhileStaging,
+        End::EarlyRelease,
+        End::StaleApproval,
+        End::ConflictingGesture,
+        End::LateSource,
+        End::LateTarget,
+        End::CancelAfterRelease,
+        End::Revoked,
+        End::GenerationChanged,
+        End::Disconnected,
+    ] {
+        for direction in [true, false] {
+            probe(direction, end).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn drag_copy_wire_rejects_reordered_and_mismatched_release() {
+    for (wrong_offer, wrong_generation) in [(false, false), (true, false), (false, true)] {
+        let lab = InputLab::new_interactive().unwrap();
+        let (host, viewer) = lab.pair().await.unwrap();
+        let mut src = viewer.data().drag_copy(SEND).unwrap();
+        let dst = host.data().drag_copy(RECEIVE).unwrap();
+        let (scope, origin) = src.drag_info().unwrap();
+        let (_, mut dst) = tokio::try_join!(src.negotiate(), DragCopy::negotiate(dst)).unwrap();
+        let pipe = src.stream.as_mut().unwrap();
+        let binding = Binding {
+            source: Gesture {
+                session: scope.session,
+                generation: scope.generation,
+                serial: NonZeroU64::MIN,
+            },
+            offer: NonZeroU64::MIN,
+            origin,
+        };
+        let bind = Turn {
+            file: Record::Begin {
+                offer: binding.offer.get(),
+                count: 1,
+                bytes: 1,
+            },
+            signal: Some(Signal {
+                binding,
+                event: Event::Bind,
+            }),
+        };
+        let ((), ()) = tokio::try_join!(
+            async {
+                write_turn(pipe, scope.generation, 0, Purpose::DragCopy, bind).await?;
+                assert!(read_turn(pipe, scope, 0, Purpose::DragCopy).await?.idle());
+                Ok(())
+            },
+            dst.exchange(|| true)
+        )
+        .unwrap();
+        let release = Turn {
+            file: Record::Idle,
+            signal: Some(Signal {
+                binding: if wrong_offer {
+                    Binding {
+                        offer: NonZeroU64::new(2).unwrap(),
+                        ..binding
+                    }
+                } else {
+                    binding
+                },
+                event: Event::Release,
+            }),
+        };
+        let (sent, received) = tokio::join!(
+            write_turn(
+                pipe,
+                scope.generation + u64::from(wrong_generation),
+                1,
+                Purpose::DragCopy,
+                release
+            ),
+            dst.exchange(|| true),
+        );
+        sent.unwrap();
+        assert!(matches!(received, Err(FileError::Protocol)));
+        assert!(dst.is_cancelled());
+        assert!(dst.pending().is_none());
+        drop((host, viewer));
         lab.shutdown().await.unwrap();
     }
 }

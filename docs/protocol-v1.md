@@ -362,6 +362,34 @@ totals (1,024 entries, 1 GiB, depth 32), before offering local approval. No
 absolute path crosses the wire. Only the authorized transfer can open staging.
 A chunk contains an offer ID, file ID and at most 8 KiB; completion requires
 exact byte count and SHA-256 per file, durable close, and a verified tree.
+An approved copy expires after 30 seconds without progress or four hours in
+all. Only newly received file bytes, verified file completions, and ordered
+receipts for new outbound copy records extend the stall deadline.
 Cancel, a stalled turn or a retired session/generation discards incomplete
 staging. There is no retry or resume across sessions. Clipboard publication of
 verified local copies remains a separate local action.
+
+## Experimental drag-copy authority
+
+An interactive admission can opt into drag-copy instead of file clipboard on
+that same optional bidirectional grant. Its preface is `UD`, version `1`,
+extension identifier `0x08`, then the same session ID, generation and opposing
+direction permissions. It never falls back to `UF/1` or the pre-authority drag
+preface. No new stream or native input grant is negotiated.
+
+Each ordered turn prefixes the existing file record with `0` (no drag signal)
+or a 26-byte signal: one-byte event, one-byte source role, 8-byte offer ID,
+8-byte source gesture serial and 8 event-specific bytes. All multibyte values
+are big endian. `Bind` accompanies `OfferBegin`; `Position` carries two `u16`
+normalized coordinates followed by zeroes. `Ready` carries the applied position
+turn (`u64::MAX` if no position has been sent), only after native target review
+and staged-file verification. Later motion invalidates readiness. `Release`
+requires a subsequent exact turn after matching readiness and is consumed at
+most once by the still-current destination gesture. `Cancel`, `CompleteCopied`
+and `CompleteFailed` have zero event data, as do `Bind` and `Release`.
+
+Ready, release and completion are distinct from file verification. An
+unapplied or rejected position cannot authorize release. The source gesture
+serial crosses the wire; the receiver's local gesture serial and any native
+pointer event or window handle do not. This extension does not itself apply
+pointer motion or start a shell drag.

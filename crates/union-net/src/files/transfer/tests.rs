@@ -188,6 +188,111 @@ pub(in crate::files) fn stage(
     writes
 }
 
+// Drive paired engine turns on virtual time, with real staging but only a few
+// MiB of synthetic data. No socket, listener or native clipboard is involved.
+async fn slow_copy(hard_limit: bool) {
+    let scratch = Temp::new();
+    let turn = Duration::from_secs(29);
+    let worst_copy_at_15_ms = Duration::from_millis(15 * (Limits::BYTES / Limits::CHUNK as u64));
+    let lifetime = Duration::from_secs(4 * 60 * 60);
+    let target = if hard_limit {
+        lifetime
+    } else {
+        worst_copy_at_15_ms
+    };
+    let turns = (target.as_secs() / turn.as_secs()) as usize + 1;
+    let bytes = vec![19; turns * Limits::CHUNK];
+    let (mut tx, mut rx, id) = offer(Demo::new(&scratch.0, &bytes));
+    let path = scratch.0.join("copy");
+    stage(&mut rx, id, path.clone(), false);
+    receive(&mut rx, &mut tx);
+    for _ in 1..turns {
+        tokio::time::advance(turn).await;
+        receive(&mut tx, &mut rx);
+        receive(&mut rx, &mut tx);
+        assert_eq!(tx.upload().phase, Phase::Copying);
+        assert_eq!(rx.download().phase, Phase::Copying);
+    }
+    let remaining = target - turn * (turns as u32 - 1);
+    tokio::time::advance(remaining).await;
+    receive(&mut tx, &mut rx);
+    receive(&mut rx, &mut tx);
+    if hard_limit {
+        assert_eq!(tx.upload().phase, Phase::Cancelled);
+        assert_eq!(rx.download().phase, Phase::Cancelled);
+        assert!(rx.received().is_none());
+        assert!(!path.exists());
+    } else {
+        // Two FileEnd records (including the empty file), then Finish.
+        for _ in 0..3 {
+            tokio::time::advance(turn).await;
+            receive(&mut tx, &mut rx);
+            receive(&mut rx, &mut tx);
+        }
+        assert_eq!(tx.upload().phase, Phase::Verified);
+        assert_eq!(
+            fs::read(rx.received().unwrap()[0].join("plain")).unwrap(),
+            bytes
+        );
+    }
+    assert_eq!(fs::read(scratch.0.join("résumé/plain")).unwrap(), bytes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn file_clipboard_progress_survives_old_cutoff_but_not_hard_limit() {
+    slow_copy(false).await;
+    slow_copy(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn file_clipboard_idle_and_stale_records_cannot_extend_approval_or_copy() {
+    let scratch = Temp::new();
+    let (mut tx, mut rx, id) = offer(Demo::new(&scratch.0, b"small"));
+    tokio::time::advance(REVIEW).await;
+    assert!(
+        rx.accept(id, |_| panic!("expired offer opened staging"))
+            .is_err()
+    );
+    tx.inbound(Record::Accept(id)).unwrap();
+    assert_eq!(tx.upload().phase, Phase::Cancelled);
+
+    let scratch = Temp::new();
+    let (mut tx, mut rx, id) = offer(Demo::new(&scratch.0, b"small"));
+    // Use a non-first offer ID so stale records are valid but must have no effect.
+    rx.cancel_download();
+    receive(&mut rx, &mut tx);
+    let scratch2 = Temp::new();
+    let new = tx.send(Box::new(Demo::new(&scratch2.0, b"small"))).unwrap();
+    for _ in 0..3 {
+        receive(&mut tx, &mut rx);
+    }
+    let path = scratch2.0.join("copy");
+    let writes = stage(&mut rx, new, path.clone(), false);
+    receive(&mut rx, &mut tx);
+    // Producing a chunk is not an acknowledgment, and the receiver has not
+    // seen it yet. Idle turns and old-offer traffic cannot keep either alive.
+    for _ in 0..2 {
+        tokio::time::advance(Duration::from_secs(10)).await;
+        rx.inbound(Record::Chunk {
+            offer: id,
+            file: 2,
+            data: vec![1],
+        })
+        .unwrap();
+        rx.inbound(Record::Idle).unwrap();
+        tx.inbound(Record::Idle).unwrap();
+    }
+    let chunk = tx.outbound();
+    assert!(matches!(chunk, Record::Chunk { .. }));
+    tokio::time::advance(Duration::from_secs(10)).await;
+    rx.inbound(chunk).unwrap();
+    tx.inbound(Record::Idle).unwrap();
+    assert_eq!(tx.upload().phase, Phase::Cancelled);
+    assert_eq!(rx.download().phase, Phase::Cancelled);
+    assert_eq!(writes.load(Ordering::Relaxed), 0);
+    assert!(!path.exists());
+}
+
 #[test]
 fn file_clipboard_verified_copy_preserves_source_and_directory_roots() {
     let temp = Temp::new();
