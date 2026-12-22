@@ -225,6 +225,9 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
     private let explanation = label("", .callout, secondary: true)
     private let toMac = NSButton(checkboxWithTitle: SessionRequest.Clipboard.toMac.direction, target: nil, action: nil)
     private let toWindows = NSButton(checkboxWithTitle: SessionRequest.Clipboard.toWindows.direction, target: nil, action: nil)
+    private let playbackAudio = NSButton(checkboxWithTitle: "Play Windows audio on this Mac", target: nil, action: nil)
+    private let muteAudio = NSButton(checkboxWithTitle: "Mute Windows audio", target: nil, action: #selector(changePlaybackMute))
+    private let playbackVolume = NSSlider(value: 100, minValue: 0, maxValue: 100, target: nil, action: #selector(changePlaybackVolume))
     private let action = NSButton(title: "Connect…", target: nil, action: #selector(sessionAction))
     private let reconnectButton = NSButton(title: "Reconnect…", target: nil, action: #selector(reconnectSession))
     private let menuAction = NSMenuItem(title: "Connect…", action: #selector(sessionAction), keyEquivalent: "")
@@ -360,15 +363,22 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         toWindows.setAccessibilityLabel("Share plain text from this Mac to Windows for this session")
         let clipboard = group([row([symbol("doc.on.clipboard"), label("Clipboard", .headline), NSView(),
                                     toWindows, toMac], gap: 12)])
+        muteAudio.target = self
+        playbackVolume.target = self
+        playbackVolume.isContinuous = false
+        playbackVolume.setAccessibilityLabel("Windows playback volume in Union")
+        playbackVolume.widthAnchor.constraint(greaterThanOrEqualToConstant: 100).isActive = true
+        let audio = group([row([symbol("speaker.wave.2"), playbackAudio, NSView()]),
+                           row([muteAudio, NSView(), label("Volume", .callout), playbackVolume])])
         return column([settings, column([clipboard, label("Plain text only. Sharing ends with this session.", .callout,
-                                                         secondary: true)], gap: 7)], gap: 16)
+                                                         secondary: true)], gap: 7), audio], gap: 16)
     }
 
     private func sessionBar() -> NSView {
         action.controlSize = .large
         action.widthAnchor.constraint(greaterThanOrEqualToConstant: 132).isActive = true
         reconnectButton.controlSize = .large
-        reconnectButton.toolTip = "Disconnect, then confirm a new interactive session with clipboard off."
+        reconnectButton.toolTip = "Disconnect, then confirm a new interactive session with clipboard and audio off."
         let controls = row([stateIcon, headline, NSView(), reconnectButton, action], gap: 8)
         controls.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 0, right: 12)
         let bar: NSView
@@ -561,7 +571,12 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
     private func resetSharing() {
         toMac.state = .off
         toWindows.state = .off
+        playbackAudio.state = .off
     }
+
+    @objc private func changePlaybackMute() { viewer?.playbackControl(muteAudio.state == .on ? 101 : 102) }
+
+    @objc private func changePlaybackVolume() { viewer?.playbackControl(UInt8(playbackVolume.integerValue)) }
 
     @objc private func changeAccess() {
         resetSharing()
@@ -594,6 +609,9 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         let canShare = configured && access.selectedSegment == 1
         toMac.isEnabled = canShare
         toWindows.isEnabled = canShare
+        playbackAudio.isEnabled = canShare
+        muteAudio.isEnabled = viewer?.playbackAudio == true && !stopping
+        playbackVolume.isEnabled = muteAudio.isEnabled
         menuReport.isEnabled = editing && report != nil
         menuFinder.isEnabled = trialURL != nil
         reportButton.isHidden = !menuReport.isEnabled
@@ -609,7 +627,8 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         guard var peer = selection.peer else { editPairing(); return }
         peer.placement = position
         let mode: Access = access.selectedSegment == 1 ? .control : .view
-        let request = SessionRequest(mode, toMac: toMac.state == .on, toWindows: toWindows.state == .on)
+        let request = SessionRequest(mode, toMac: toMac.state == .on, toWindows: toWindows.state == .on,
+                                     playbackAudio: playbackAudio.state == .on)
         confirm(peer, request)
     }
 
@@ -628,6 +647,8 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
     private func connect(_ peer: Peer, _ request: SessionRequest) {
         guard viewer == nil, !quitting else { return }
         do {
+            muteAudio.state = .off
+            playbackVolume.integerValue = 100
             viewer = try Viewer(executable: bundledViewer(), peer: peer, request: request,
                                 build: build) { [weak self] event in
                 guard let self else { return }
@@ -646,6 +667,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
                     updateAction()
                 case .ended(let outcome):
                     viewer = nil
+                    playbackAudio.state = .off
                     let next = reconnect.ended(outcome)
                     showResult(outcome)
                     if case .failed = outcome, !quitting, !NSApp.isActive {
@@ -675,7 +697,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         if let viewer {
             viewer.stop()
             status("Disconnecting…", reconnect.pending
-                   ? "Closing the viewer before asking for fresh approval. Clipboard will be off."
+                   ? "Closing the viewer before asking for fresh approval. Clipboard and playback audio will be off."
                    : "Waiting for the viewer to close.")
         }
         updateAction()

@@ -23,9 +23,11 @@ struct SessionRequest {
 
     let access: Access
     let clipboard: Clipboard?
+    let playbackAudio: Bool
 
-    init(_ access: Access, toMac: Bool = false, toWindows: Bool = false) {
+    init(_ access: Access, toMac: Bool = false, toWindows: Bool = false, playbackAudio: Bool = false) {
         self.access = access
+        self.playbackAudio = access == .control && playbackAudio
         switch (access, toMac, toWindows) {
         case (.control, true, true): clipboard = .both
         case (.control, true, false): clipboard = .toMac
@@ -39,15 +41,18 @@ struct SessionRequest {
             return "View only sends no keyboard or mouse input and shares no clipboard. Windows must be listening in view-only mode."
         }
         let input = "Keyboard and mouse input can reach the entire Windows desktop, including the foreground app. Wait for green in the viewer before typing."
+        let audio = playbackAudio
+            ? "\n\nPlayback audio: hear the Windows default output if Windows allows it. This can include private calls and notifications. No microphones are shared. Desktop loss or disconnect ends audio."
+            : "\n\nPlayback audio off."
         guard let clipboard else {
-            return input + " Control–Option–Escape pauses input. Clipboard off." + build.reconnectNotice
+            return input + " Control–Option–Escape pauses input. Clipboard off." + audio + build.reconnectNotice
         }
         return """
         \(input)
 
         Clipboard: \(clipboard.direction) for this session only, if Windows allows it. Newly copied plain text (up to 32 KiB) from any app is shared automatically and replaces the receiving clipboard. This can include passwords.
 
-        Leaving the picture does not pause sharing. Control–Option–Escape pauses input and sharing.\(build.reconnectNotice)
+        Leaving the picture does not pause clipboard sharing. Control–Option–Escape pauses input and clipboard.\(audio)\(build.reconnectNotice)
         """
     }
 
@@ -59,10 +64,11 @@ struct SessionRequest {
         if build == .desktop {
             input += "\nRed border: Windows pointer position is unconfirmed. Input is still sent. Stop typing and check the Surface."
         }
+        if playbackAudio { input += "\nWindows playback requested for this connection. Mute and volume only affect Union on this Mac." }
         guard let clipboard else {
             return input + "\nClipboard off. Control–Option–Escape pauses input." + build.reconnectNotice
         }
-        return input + "\nPlain text requested: \(clipboard.direction), even outside the picture. Control–Option–Escape pauses input and sharing." + build.reconnectNotice
+        return input + "\nPlain text requested: \(clipboard.direction), even outside the picture. Control–Option–Escape pauses input and clipboard." + build.reconnectNotice
     }
 }
 
@@ -147,6 +153,7 @@ struct Peer: Equatable {
         if let clipboard = request.clipboard {
             arguments += ["--clipboard", clipboard.rawValue]
         }
+        if request.playbackAudio { arguments.append("--playback-audio") }
         arguments.append("--json")
         return arguments
     }
@@ -159,7 +166,7 @@ enum LauncherBuild {
 
     var reconnectNotice: String {
         self == .desktop
-            ? "\n\nAfter a clean disconnect, Windows waits up to 2 minutes. Reconnect asks for fresh approval with clipboard off."
+            ? "\n\nAfter a clean disconnect, Windows waits up to 2 minutes. Reconnect asks for fresh approval with clipboard and playback audio off."
             : ""
     }
 }
@@ -762,11 +769,19 @@ final class Viewer {
     private let process = Process()
     private let input = Pipe()
     private(set) var stopping = false
+    let playbackAudio: Bool
     private var forced = false
 
     init(executable: URL, peer: Peer, request: SessionRequest, build: LauncherBuild,
          notify: @escaping @MainActor (Event) -> Void) throws {
         let output = Pipe()
+        playbackAudio = request.playbackAudio
+        if playbackAudio {
+            let fd = input.fileHandleForWriting.fileDescriptor
+            guard fcntl(fd, F_SETNOSIGPIPE, 1) != -1, fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else {
+                throw ValidationError("Could not initialize playback controls.")
+            }
+        }
         process.executableURL = executable
         process.arguments = peer.arguments(for: request)
         var environment = ["UNION_DESKTOP": "1"]
@@ -812,6 +827,12 @@ final class Viewer {
                                          forced: self.forced, testBuild: build.recordsResults)))
             }
         }
+    }
+
+    func playbackControl(_ command: UInt8) {
+        guard playbackAudio && !stopping && process.isRunning else { return }
+        var byte = command
+        _ = Darwin.write(input.fileHandleForWriting.fileDescriptor, &byte, 1)
     }
 
     func stop() {

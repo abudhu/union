@@ -10,6 +10,8 @@ use union_client_macos::h264::MAX_FILE;
 use union_client_macos::native;
 use union_core::{clipboard::Directions, geometry::ScreenHalf};
 #[cfg(target_os = "macos")]
+mod audio;
+#[cfg(target_os = "macos")]
 mod connect_view;
 #[cfg(target_os = "macos")]
 mod focus_probe;
@@ -49,7 +51,7 @@ const SHIFT_TAP_BUTTON: &str = "--connect-isolated-shift-tap-button";
 const PREPARE_TAP: &str = "--prepare-isolated-shift-tap-identity";
 const TAP_USAGE: &str = "union-client-macos --connect-isolated-shift-tap <MAC_IPV4:PORT> <GUEST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256>";
 const VIEW_USAGE: &str = "union-client-macos --connect-view <LOCAL_IPV4> <HOST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256> [--placement left-half|right-half] [--json]";
-const CONTROL_USAGE: &str = "union-client-macos --connect-control <LOCAL_IPV4> <HOST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256> [--placement left-half|right-half] [--clipboard to-mac|to-windows|both] [--json]";
+const CONTROL_USAGE: &str = "union-client-macos --connect-control <LOCAL_IPV4> <HOST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256> [--placement left-half|right-half] [--clipboard to-mac|to-windows|both] [--playback-audio [--audio-volume 0..100] [--audio-muted]] [--json]";
 const EXPORT_USAGE: &str = "union-client-macos --pair-export <NEW_PUBLIC_CERT>";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +68,7 @@ struct ViewOptions {
     pin: String,
     placement: ScreenHalf,
     clipboard: Directions,
+    playback: Option<(u8, bool)>,
     json: bool,
 }
 
@@ -133,6 +136,9 @@ fn view_options(args: &[OsString], mode: ConnectMode) -> Result<ViewOptions, Str
     let mut flags = flags.iter();
     let mut placement = None;
     let mut clipboard = Directions::default();
+    let mut playback = false;
+    let mut volume = None;
+    let mut mute = false;
     let mut json = false;
     while let Some(flag) = flags.next() {
         match flag.to_str() {
@@ -143,6 +149,19 @@ fn view_options(args: &[OsString], mode: ConnectMode) -> Result<ViewOptions, Str
                     .and_then(|v| Directions::parse(v.to_str()?, false))
                     .ok_or("--clipboard requires to-mac, to-windows or both")?;
             }
+            Some("--playback-audio") if mode == ConnectMode::Control && !playback => {
+                playback = true
+            }
+            Some("--audio-volume") if mode == ConnectMode::Control && volume.is_none() => {
+                volume = Some(
+                    flags
+                        .next()
+                        .and_then(|v| v.to_str()?.parse::<u8>().ok())
+                        .filter(|&v| v <= 100)
+                        .ok_or("--audio-volume requires 0 through 100")?,
+                );
+            }
+            Some("--audio-muted") if mode == ConnectMode::Control && !mute => mute = true,
             Some("--placement") if placement.is_none() => {
                 placement = Some(match flags.next().and_then(|v| v.to_str()) {
                     Some("left-half") => ScreenHalf::Left,
@@ -175,6 +194,9 @@ fn view_options(args: &[OsString], mode: ConnectMode) -> Result<ViewOptions, Str
         .to_str()
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("HOST_SHA256 must be exactly 64 hexadecimal digits")?;
+    if !playback && (volume.is_some() || mute) {
+        return Err("volume and mute require --playback-audio".into());
+    }
     Ok(ViewOptions {
         mode,
         local,
@@ -183,6 +205,7 @@ fn view_options(args: &[OsString], mode: ConnectMode) -> Result<ViewOptions, Str
         pin: pin.into(),
         placement: placement.unwrap_or_default(),
         clipboard,
+        playback: playback.then_some((volume.unwrap_or(100), mute)),
         json,
     })
 }
@@ -714,6 +737,32 @@ mod tests {
             invalid_args[i] = invalid;
             assert!(parse(&invalid_args).is_err(), "accepted {invalid_args:?}");
         }
+    }
+
+    #[test]
+    fn playback_audio_consent_and_gain_are_control_only() {
+        let mut args = vec![
+            CONNECT_CONTROL,
+            "192.168.1.7",
+            "192.168.1.8:4433",
+            "host.union-peer",
+            "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+        ];
+        assert!(matches!(parse(&args), Ok(Mode::ConnectView(view)) if view.playback.is_none()));
+        args.extend(["--audio-volume", "42", "--audio-muted"]);
+        assert!(parse(&args).is_err());
+        args.push("--playback-audio");
+        assert!(
+            matches!(parse(&args), Ok(Mode::ConnectView(view)) if view.playback == Some((42, true)))
+        );
+        args[6] = "101";
+        assert!(parse(&args).is_err());
+        args[6] = "0";
+        assert!(
+            matches!(parse(&args), Ok(Mode::ConnectView(view)) if view.playback == Some((0, true)))
+        );
+        args[0] = CONNECT_VIEW;
+        assert!(parse(&args).is_err());
     }
 
     #[test]

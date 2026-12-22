@@ -477,6 +477,7 @@ pub(crate) async fn run_live(
     mode: ConnectMode,
     clipboard: union_core::clipboard::Directions,
     mut desktop: Option<crate::connect_view::Desktop<'_>>,
+    audio: Option<std::sync::Arc<crate::audio::Controls>>,
 ) -> (ViewReport, Result<(), String>) {
     let admitted = WallInstant::now();
     let mut report = ViewReport {
@@ -535,6 +536,10 @@ pub(crate) async fn run_live(
         };
         let window = window.insert(created);
         let worker = worker.insert(LiveWorker::spawn(reader, output, mode == ConnectMode::Control));
+        let _audio = audio.and_then(|controls| {
+            crate::audio::Owner::spawn(control.data().playback_reader()?, controls,
+                desktop.as_ref().map(Desktop::lifetime)).ok()
+        });
         let result = drive_live(window, &mut control, state, worker, &mut report, &mut input, desktop.as_mut()).await;
         report.control = input.as_ref().map(PairedInput::report);
         report.clipboard = input.as_ref().and_then(PairedInput::clipboard_stats);

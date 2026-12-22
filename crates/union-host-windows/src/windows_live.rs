@@ -167,6 +167,8 @@ fn supervise_session(
         let mut lane_opened = false;
         #[cfg(target_arch = "aarch64")]
         let mut clipboard_owner = None;
+        #[cfg(target_arch = "aarch64")]
+        let mut audio_owner = None;
         let native = live.start_media_after_handoff(
             || {
                 let lane = native_runtime.block_on(bounded(
@@ -227,6 +229,13 @@ fn supervise_session(
                     data,
                     control,
                 };
+                #[cfg(target_arch = "aarch64")]
+                if let Some(lane) = native.data.playback_writer() {
+                    audio_owner = std::thread::Builder::new()
+                        .name("union-playback-audio".into())
+                        .spawn_scoped(scope, move || crate::audio::run(authority, lane))
+                        .ok();
+                }
                 let terminal = with_media(report, args.codec, Some(startup), |owner, report| {
                     native.stream(args, owner, report, measurements, writer)
                 })
@@ -249,6 +258,10 @@ fn supervise_session(
             drop(finished);
         }
         let network = network.join();
+        #[cfg(target_arch = "aarch64")]
+        if let Some(owner) = audio_owner {
+            let _ = owner.join();
+        }
         // Control revokes admission before it exits. Never wait for a
         // clipboard owner (including delayed rendering) on that runtime.
         #[cfg(target_arch = "aarch64")]
@@ -519,6 +532,7 @@ async fn session(
     }
     let bind = match args.access {
         Access::View => SessionListener::bind_view_only,
+        Access::Control if args.playback_audio => SessionListener::bind_interactive_with_playback,
         Access::Control => SessionListener::bind_interactive,
     };
     let listener = bind(args.bind, args.client_ip, &host, &client)

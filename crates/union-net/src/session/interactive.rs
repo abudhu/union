@@ -60,9 +60,35 @@ impl SessionListener {
         host: &Identity,
         client: &EnrolledPeer,
     ) -> Result<Self, SessionFailure> {
+        Self::bind_interactive_profile(bind, client_ip, host, client, INTERACTIVE_ALPN)
+    }
+
+    /// Permit Windows playback PCM only if the pinned Mac also offers it.
+    pub fn bind_interactive_with_playback(
+        bind: SocketAddrV4,
+        client_ip: Ipv4Addr,
+        host: &Identity,
+        client: &EnrolledPeer,
+    ) -> Result<Self, SessionFailure> {
+        Self::bind_interactive_profile(
+            bind,
+            client_ip,
+            host,
+            client,
+            crate::tls::PLAYBACK_AUDIO_ALPN,
+        )
+    }
+
+    fn bind_interactive_profile(
+        bind: SocketAddrV4,
+        client_ip: Ipv4Addr,
+        host: &Identity,
+        client: &EnrolledPeer,
+        profile: &[u8],
+    ) -> Result<Self, SessionFailure> {
         validate_view_only_addresses(bind, client_ip)?;
         Self::bind_paired(config(host, client), ControlIdle::Interactive, || {
-            PairedListener::bind_session_view(bind, client_ip, host, client, INTERACTIVE_ALPN)
+            PairedListener::bind_session_view(bind, client_ip, host, client, profile)
         })
     }
 }
@@ -83,6 +109,26 @@ impl ClientConnection {
             host,
             config(identity, host),
             ControlIdle::Interactive,
+        )
+        .await
+    }
+
+    /// Offer playback audio without requiring it from a legacy peer.
+    pub async fn connect_interactive_with_playback(
+        host_addr: SocketAddrV4,
+        local_ip: Ipv4Addr,
+        identity: &Identity,
+        host: &EnrolledPeer,
+    ) -> Result<Self, SessionFailure> {
+        validate_view_only_addresses(host_addr, local_ip)?;
+        Self::connect_profile(
+            host_addr,
+            SocketAddrV4::new(local_ip, 0),
+            identity,
+            host,
+            config(identity, host),
+            ControlIdle::Interactive,
+            crate::tls::PLAYBACK_AUDIO_ALPN,
         )
         .await
     }

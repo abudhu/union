@@ -19,7 +19,7 @@ union-host --pair-export <NEW_PUBLIC_CERT>
 union-host --check-host-lock
 union-host --check-host-desktop
 union-host --serve-view <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--seconds 60] --json
-union-host --serve-control <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--gpu-input [--codec h264|hevc] [--fps 30|60] [--mbps 8|12|16|24|40]] [--local-cursor] [--clipboard to-mac|to-windows|both] [--seconds N|--until-disconnect] --json
+union-host --serve-control <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--gpu-input [--codec h264|hevc] [--fps 30|60] [--mbps 8|12|16|24|40]] [--local-cursor] [--clipboard to-mac|to-windows|both] [--playback-audio] [--seconds N|--until-disconnect] --json
 
 No mode: no capture and exit 2. --probe explicitly consents to capture the
 selected monitor (default: primary). Monitor indices are zero-based in the
@@ -32,6 +32,7 @@ The capture ceiling defaults to 30 fps. --fps 60 requires --gpu-input.
 --codec defaults to h264. HEVC Main requires GPU input and an updated Mac.
 --mbps sets the encoder target (8 by default). Higher targets require GPU input.
 --local-cursor leaves the pointer out of captured video. Use the matching Mac viewer.
+--playback-audio permits Windows playback on the Mac only with Mac opt-in.
 --clipboard permits new plain-text copies (up to 32 KiB UTF-8) in the named
 directions for this control session only. Off by default. The paired Mac must
 also opt in and may request only permitted directions.
@@ -181,6 +182,7 @@ pub struct ViewArgs {
     pub bitrate: Bitrate,
     pub local_cursor: bool,
     pub clipboard: Directions,
+    pub playback_audio: bool,
     pub seconds: Option<u64>,
 }
 
@@ -481,6 +483,12 @@ impl ViewArgs {
             }
             _ => (Directions::default(), tail),
         };
+        let (playback_audio, tail) = match tail {
+            [flag, rest @ ..] if flag == "--playback-audio" && access == Access::Control => {
+                (true, rest)
+            }
+            _ => (false, tail),
+        };
         let seconds = match tail {
             [json] if json == "--json" => Some(FULL_VIEW_SECONDS),
             [flag, json]
@@ -517,6 +525,7 @@ impl ViewArgs {
             bitrate,
             local_cursor,
             clipboard,
+            playback_audio,
             seconds,
             client_cert: cert_path(client_cert)?,
             client_pin: client_pin
@@ -650,6 +659,46 @@ mod tests {
                 json: false,
             }))
         );
+    }
+
+    #[test]
+    fn playback_audio_requires_explicit_control_opt_in() {
+        let mut args = vec![
+            "--serve-control",
+            "192.168.1.10:4433",
+            "192.168.1.11",
+            "mac.der",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--monitor-index",
+            "0",
+            "--json",
+        ];
+        assert!(matches!(
+            parse(&args),
+            Ok(ParseResult::Run(Args {
+                invocation: Invocation::ServeView(ViewArgs {
+                    playback_audio: false,
+                    ..
+                }),
+                ..
+            }))
+        ));
+        args.insert(7, "--playback-audio");
+        assert!(matches!(
+            parse(&args),
+            Ok(ParseResult::Run(Args {
+                invocation: Invocation::ServeView(ViewArgs {
+                    playback_audio: true,
+                    ..
+                }),
+                ..
+            }))
+        ));
+        args[0] = "--serve-view";
+        assert!(parse(&args).is_err());
+        args[0] = "--serve-control";
+        args.insert(7, "--playback-audio");
+        assert!(parse(&args).is_err());
     }
 
     #[test]

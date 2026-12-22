@@ -64,6 +64,30 @@ summary: sent counts acknowledged offers, received counts native writes,
 not application pastes. A successful video trial alone does not prove text
 sharing. Test reconnect and each one-way setting in new approved sessions.
 
+## Windows playback audio (experimental)
+
+Off by default. In the Windows launcher enable **Share Windows playback**
+before **Review sharing**. In Union.app select **Interactive** and enable
+**Play Windows audio on this Mac** before confirming. Both endpoints must
+opt in. A matched build can also use `--playback-audio` on both paired
+control commands: on Windows put it after any `--clipboard` option and
+before the session duration; on Mac specify it before `--json`, optionally
+with `--audio-volume 0..100` and `--audio-muted`.
+
+This mirrors the Windows default playback output, including playback from
+other apps, calls and notifications. Windows local playback is unchanged.
+There is no Mac microphone, camera or device forwarding. Mac **Mute Windows
+audio** and **Volume** apply to Union only; mute does not stop Windows
+from sending. To stop audio sharing, end the session. Audio ends on
+Windows desktop loss or disconnect, stays off on reconnect and requires a
+new explicit approval on both endpoints. On Windows stop and review sharing
+again before opting in. An incompatible peer or unsupported endpoint mix
+format leaves the session silent without interrupting video. Supported mixes
+are mono or stereo, 8–48 kHz, signed 16-bit or 32-bit float PCM.
+
+Validation uses synthetic samples and offline rendering only. Real endpoint
+latency, native capture and audible output are unverified.
+
 ## Paired control (experimental)
 
 `--serve-view` and `--connect-view` remain read-only. For a supervised

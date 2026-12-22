@@ -64,6 +64,17 @@
           <ToggleSwitch Grid.Column="2" x:Name="Clipboard" MinWidth="0" AutomationProperties.Name="Share clipboard" OffContent="Off" OnContent="On" VerticalAlignment="Center"/>
         </Grid>
       </Border>
+      <Border x:Name="PlaybackAudioCard" Style="{StaticResource Card}">
+        <Grid ColumnSpacing="14">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <FontIcon Glyph="&#xE767;" Style="{StaticResource RowIcon}"/>
+          <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+            <TextBlock Text="Share Windows playback" TextWrapping="Wrap"/>
+            <TextBlock Text="Default output only; this PC still plays normally" Style="{StaticResource Detail}"/>
+          </StackPanel>
+          <ToggleSwitch Grid.Column="2" x:Name="PlaybackAudio" MinWidth="0" AutomationProperties.Name="Share Windows playback audio" OffContent="Off" OnContent="On" VerticalAlignment="Center"/>
+        </Grid>
+      </Border>
       <Expander x:Name="Video" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
         <Expander.Header>
           <Grid ColumnSpacing="14" Padding="0,6">

@@ -32,6 +32,8 @@ enum Request {
         mbps: u8,
         fps: u8,
         clipboard: bool,
+        #[serde(default)]
+        playback_audio: bool,
     },
     Start {},
     Cancel {},
@@ -70,6 +72,7 @@ struct Snapshot<'a> {
     #[serde(flatten)]
     video: Video,
     clipboard: bool,
+    playback_audio: bool,
     remaining: u8,
     saved: bool,
 }
@@ -92,6 +95,7 @@ impl<'a> Snapshot<'a> {
             reports: folder.and_then(Path::to_str).unwrap_or_default(),
             video: group.map_or(video, |g| g.video),
             clipboard: group.is_some_and(|g| g.clipboard),
+            playback_audio: group.is_some_and(|g| g.playback_audio),
             remaining: group.map_or(LIMIT, |g| g.remaining),
             saved: profile.is_some(),
         }
@@ -258,17 +262,27 @@ impl Controller {
         Ok(message)
     }
 
-    fn review(&mut self, video: Video, clipboard: bool) -> Result<String, &'static str> {
+    fn review(
+        &mut self,
+        video: Video,
+        clipboard: bool,
+        playback_audio: bool,
+    ) -> Result<String, &'static str> {
         let p = self.profile.as_ref().ok_or(NO_MAC)?;
         self.store.peer(p)?;
-        let group = Group::review(video, clipboard)?;
+        let group = Group::review(video, clipboard, playback_audio)?;
+        let audio = if playback_audio {
+            "The Mac can hear playback from any app on the Windows default output, including calls and notifications. This is not microphone sharing. Windows playback continues locally. The Mac must opt in; reconnects are silent."
+        } else {
+            "Windows playback sharing is off."
+        };
         let text = if clipboard {
             "New plain text copied in ANY app, including passwords, can replace either clipboard. The Mac must opt in each time."
         } else {
             "Clipboard sharing is off."
         };
         let mut message = format!(
-            "Allow this Mac to view your entire built-in display and control the keyboard and mouse?\n\nThis PC: {}\nMac: {}\nVerify the full Mac fingerprint independently:\n{}\n{}\n\nVideo: {video}\n{text}\n\nStay present. Up to {LIMIT} sessions, including reconnects after clean disconnects. The Mac must approve each session and connect within {CONTROL_ADMISSION_SECONDS} seconds each time. Stop or close Union to end access.\n\nSave diagnostics locally in:\n{}",
+            "Allow this Mac to view your entire built-in display and control the keyboard and mouse?\n\nThis PC: {}\nMac: {}\nVerify the full Mac fingerprint independently:\n{}\n{}\n\nVideo: {video}\n{text}\n{audio}\n\nStay present. Up to {LIMIT} sessions, including reconnects after clean disconnects. The Mac must approve each session and connect within {CONTROL_ADMISSION_SECONDS} seconds each time. Stop or close Union to end access.\n\nSave diagnostics locally in:\n{}",
             p.bind,
             p.mac,
             &p.pin[..32],
@@ -351,9 +365,10 @@ impl Controller {
                     mbps,
                     fps,
                     clipboard,
+                    playback_audio,
                 },
                 Phase::Idle,
-            ) => self.review(Video { codec, mbps, fps }, clipboard),
+            ) => self.review(Video { codec, mbps, fps }, clipboard, playback_audio),
             (Request::Start {}, Phase::Review(group)) => self.next(group),
             (Request::Cancel {} | Request::Stop {}, _) => {
                 Ok(if self.profile.is_some() { OFF } else { NO_MAC }.into())
@@ -664,7 +679,7 @@ mod tests {
     #[test]
     fn only_confirmed_video_is_remembered_and_start_cannot_replay() {
         let setup = Setup::new("review-confirmation");
-        let review = json!({"op":"review","codec":"hevc","mbps":16,"fps":30,"clipboard":true});
+        let review = json!({"op":"review","codec":"hevc","mbps":16,"fps":30,"clipboard":true,"playback_audio":true});
         let start = json!({"op":"start"});
         let results = transcript(
             &setup,
@@ -679,15 +694,18 @@ mod tests {
         assert_eq!(results[3]["state"], "review");
         let consent = results[3]["message"].as_str().unwrap();
         assert!(consent.contains("passwords"));
+        assert!(consent.contains("default output"));
         assert!(consent.contains("Windows Trial.txt"));
         assert!(consent.contains("HEVC · 16 Mbps · 30 fps"));
         assert_eq!(results[4]["clipboard"], false);
+        assert_eq!(results[4]["playback_audio"], false);
         assert_eq!(results[5]["state"], "idle");
         assert_eq!(setup.store().video().unwrap(), Video::default());
 
         let approved = transcript(&setup, &[review, start.clone(), start]);
         assert_eq!(approved[1]["reports"], "");
         assert_eq!(approved[1]["clipboard"], true);
+        assert_eq!(approved[1]["playback_audio"], true);
         assert_eq!(approved[2]["state"], "idle");
         assert_eq!(approved[2]["clipboard"], false);
         assert_ne!(approved[2]["message"], approved[3]["message"]);
@@ -696,6 +714,7 @@ mod tests {
         assert_eq!(reopened[0]["mbps"], 16);
         assert_eq!(reopened[0]["fps"], 30);
         assert_eq!(reopened[0]["clipboard"], false);
+        assert_eq!(reopened[0]["playback_audio"], false);
         assert_eq!(reopened[1]["mac"], "");
         let store = setup.store();
         assert_eq!(store.video().unwrap(), Video::default());
@@ -720,7 +739,7 @@ mod tests {
         let setup = Setup::new("bad-copy");
         let (mut controller, _) = Controller::open(setup.store(), None, || false);
         controller.shared = Some(setup.profile()); // A file, never a directory.
-        let group = Group::review(Video::default(), true).unwrap();
+        let group = Group::review(Video::default(), true, false).unwrap();
         controller
             .save_copy(
                 group,

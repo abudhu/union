@@ -25,6 +25,8 @@ use crate::{
     video::VideoFailure,
 };
 
+pub(crate) mod audio;
+
 pub const STREAM_RECEIVE_WINDOW: usize = STREAM_WINDOW as usize;
 /// Canonical on-wire limit, independent of the negotiated QUIC credit.
 pub const MAX_DATA_BODY: usize = 16 * 1024;
@@ -174,6 +176,7 @@ struct State {
     lanes: Lanes,
     incoming: Incoming,
     clipboard: Option<TextOwner>,
+    audio: Option<audio::AudioState>,
 }
 
 #[derive(Clone, Copy)]
@@ -451,6 +454,7 @@ impl DataStreams {
                 lanes: Lanes::default(),
                 incoming: Incoming::default(),
                 clipboard: None,
+                audio: audio::AudioState::negotiated(link, alpn == INTERACTIVE_ALPN),
             }),
             changed,
             close_waker,
@@ -554,6 +558,7 @@ impl DataStreams {
         {
             let mut state = self.state();
             state.clipboard = None;
+            state.audio = None;
             let link = state.link.take();
             fence_control();
             state.lanes = Lanes::default();
@@ -570,6 +575,7 @@ impl DataStreams {
         state.link.is_none()
             && state.close_wait.is_none()
             && state.clipboard.is_none()
+            && state.audio.is_none()
             && state.lanes.send.iter().all(Option::is_none)
             && state.lanes.receive.iter().all(Option::is_none)
             && state.incoming.next.is_none()

@@ -80,11 +80,16 @@ struct Checks {
             precondition(connected.contains("unconfirmed") && connected.contains("still sent"))
             precondition(consent.contains("2 minutes") && connected.contains("2 minutes"))
         }
+        let audio = SessionRequest(.control, playbackAudio: true)
+        precondition(peer.arguments(for: audio).suffix(2) == ["--playback-audio", "--json"])
+        precondition(audio.confirmation(for: .desktop).contains("No microphones"))
+        precondition(!peer.arguments(for: SessionRequest(.view, playbackAudio: true)).contains("--playback-audio"))
         trial = packaged.preferences
         trial["clipboard"] = "both"
         let restored = LauncherPreset(info: ["UnionInteractiveTestPeer": trial])
         let reconnect = SessionRequest(restored.access(for: restored.restore(nil)!))
         precondition(!packaged.arguments(for: reconnect).contains("--clipboard"))
+        precondition(!packaged.arguments(for: reconnect).contains("--playback-audio"))
         precondition(reconnect.admitted(for: .trial).contains("Clipboard off"))
         precondition(!reconnect.confirmation(for: .trial).contains("2 minutes"))
         for (key, value) in [("host", "172.32.0.1"), ("host", "172.16.0.9"), ("local", "127.0.0.1"),

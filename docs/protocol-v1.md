@@ -221,6 +221,38 @@ application consumed the clipboard. No clipboard activity renews an input
 lease. Session teardown retires the text stream without clearing clipboard
 contents. DU/1 uses no B2 `ClipboardOffer`, bulk or file-transfer records.
 
+### Optional playback PCM datagrams
+
+For interactive sessions only, an endpoint that explicitly opts in offers
+`union-control/2+audio/1` ahead of `union-control/2`. Neither side activates
+playback on the base profile. Open/Welcome still require exactly video +
+input. Audio adds no permitted bidi or uni streams, no stream flow credit,
+and no control or clipboard authority.
+
+The host alone sends Audio (`Kind=4`) frames, one per QUIC datagram. Each has
+its usual generation and nonzero sequence, then session ID (16 bytes),
+nonzero endpoint episode (`u32`), capture time in microseconds since the
+host's authenticated session opened (`u64`), sample rate (`u32`), layout
+(`u8`: 1 mono, 2 stereo), sample type (`u8`: 1 signed 16-bit, 2 float32), two
+zero bytes and the interleaved little-endian samples. All metadata integers
+are big-endian. Rates are 8–48 kHz. A block is `floor(rate / 400)` frames. A
+metadata-only record denotes exactly one silent block; otherwise the PCM
+length must exactly match the declared format. A format change uses a new
+endpoint episode. No samples, endpoint IDs or credentials go in logs.
+
+The host retains at most eight blocks and only one outstanding datagram;
+it drops audio when a video write owns the writer or the lane is rebinding.
+Datagrams share the path's congestion budget but cannot hold or expand
+stream credit. Quinn can put an already-queued audio datagram ahead of
+stream bytes; the one-packet bound prevents an audio backlog from taking
+priority over video. Audio never retries a lost block. The viewer schedules
+about 45 ms of playout delay by comparing the session clocks, steers the
+output cursor gradually for drift, and discards stale, duplicate, and
+wrong-scope blocks. Metadata-only silence during idle keeps clock tracking
+active without sending sample data. Missing data plays as silence. No exact A/V sync or
+physical latency guarantee. Desktop loss or disconnect retires audio;
+new video alone cannot authorize it again.
+
 ### Video and bulk streams
 
 Video (host to client, once per generation) and bulk (one active lane per
@@ -253,8 +285,8 @@ retain their own limits. This
 does not change the 16 KiB record body, control body cap, application
 deadlines or wire encoding. Local write completion is not peer delivery.
 
-Datagrams and audio are disabled. Priority schedules buffered data; it does
-not reserve bandwidth. Host retirement clears the published lease and drops
+Datagrams are disabled except in the optional playback profile. Priority
+schedules buffered data; it does not reserve bandwidth. Host retirement clears the published lease and drops
 application-owned I/O before readmission. Quinn connection draining is distinct
 from application resource retirement. The native input and codec paths remain
 unwired in B2.

@@ -38,6 +38,7 @@ pub use session::{
     ShiftTapListener, ShiftTapPair, ShiftTapTeardown,
 };
 pub use session::{ClipboardLink, PasteCheck, TextError, TextFrame};
+pub use streams::audio::{PlaybackReader, PlaybackWriter};
 pub use streams::{
     DATA_PREAMBLE_LEN, DataFrame, DataKind, DataReader, DataStreams, DataWriter, MAX_DATA_BODY,
     PresentationAuthority, STREAM_RECEIVE_WINDOW, StreamFailure,

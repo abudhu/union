@@ -57,14 +57,20 @@ impl fmt::Display for Video {
 pub(super) struct Group {
     pub video: Video,
     pub clipboard: bool,
+    pub playback_audio: bool,
     pub remaining: u8,
 }
 
 impl Group {
-    pub fn review(video: Video, clipboard: bool) -> Result<Self, &'static str> {
+    pub fn review(
+        video: Video,
+        clipboard: bool,
+        playback_audio: bool,
+    ) -> Result<Self, &'static str> {
         Ok(Self {
             video: video.validate()?,
             clipboard,
+            playback_audio,
             remaining: LIMIT,
         })
     }
@@ -72,6 +78,7 @@ impl Group {
     pub fn reconnect(self, end: End, stopped: bool) -> Option<Self> {
         (end == End::Disconnected && !stopped && self.remaining > 1).then(|| Self {
             remaining: self.remaining - 1,
+            playback_audio: false,
             ..self
         })
     }
@@ -98,6 +105,9 @@ impl Group {
             ]);
         if self.clipboard {
             cmd.args(["--clipboard", "both"]);
+        }
+        if self.playback_audio {
+            cmd.arg("--playback-audio");
         }
         cmd.args(["--until-disconnect", "--json"]);
         cmd
@@ -370,7 +380,7 @@ mod tests {
                 for fps in [30, 60] {
                     for clipboard in [false, true] {
                         let video = Video { codec, mbps, fps };
-                        let mut group = Group::review(video, clipboard).unwrap();
+                        let mut group = Group::review(video, clipboard, true).unwrap();
                         let rate = fps.to_string();
                         let bitrate = mbps.to_string();
                         let mut args = vec![
@@ -397,7 +407,11 @@ mod tests {
                                 Path::new("a b/mac.union-peer"),
                             );
                             assert_eq!(cmd.get_args().nth(4).unwrap(), "a b/mac.union-peer");
-                            assert!(cmd.get_args().skip(6).eq(args.iter().copied()));
+                            let mut expected = args.clone();
+                            if remaining == LIMIT {
+                                expected.insert(expected.len() - 2, "--playback-audio");
+                            }
+                            assert!(cmd.get_args().skip(6).eq(expected.iter().copied()));
                             assert!(group.reconnect(End::Disconnected, true).is_none());
                             assert!(group.reconnect(End::ListenerInterrupted, false).is_none());
                             assert!(group.reconnect(End::Failed("save failed"), false).is_none());

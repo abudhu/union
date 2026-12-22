@@ -1375,6 +1375,7 @@ impl HostConnection<'_> {
                     && let Some(count) = guard.interruptions()
                 {
                     if count != guard.reported {
+                        self.data.stop_audio();
                         let info = self.runtime.status.borrow().info;
                         self.runtime
                             .send(
@@ -2861,12 +2862,33 @@ impl ClientConnection {
         config: SessionConfig,
         control_idle: ControlIdle,
     ) -> Result<Self, SessionFailure> {
+        Self::connect_profile(
+            addr,
+            bind,
+            identity,
+            pin,
+            config,
+            control_idle,
+            control_idle.alpn(),
+        )
+        .await
+    }
+
+    async fn connect_profile(
+        addr: SocketAddrV4,
+        bind: SocketAddrV4,
+        identity: &Identity,
+        pin: &EnrolledPeer,
+        config: SessionConfig,
+        control_idle: ControlIdle,
+        profile: &[u8],
+    ) -> Result<Self, SessionFailure> {
         let opening = ClientOpening::new(config.local, config.expected_peer, config.capabilities)?;
-        let mut tls = client_config_with_alpn(identity, pin, control_idle.alpn())?;
+        let mut tls = client_config_with_alpn(identity, pin, profile)?;
         tls.transport_config(match control_idle {
             ControlIdle::Standard => session_transport(Role::Client),
             ControlIdle::ViewOnly | ControlIdle::InputLab | ControlIdle::Interactive => {
-                view_transport(Role::Client, control_idle.alpn())
+                view_transport(Role::Client, profile)
             }
             ControlIdle::ShiftTap => tap_transport(Role::Client),
         });
@@ -3330,6 +3352,15 @@ impl ClientConnection {
                 .publish_generation(self.core.info().generation, || {});
         } else if matches!(update, ClientUpdate::ViewFinished(_)) {
             self.data.stop_clipboard();
+        }
+        if matches!(
+            update,
+            ClientUpdate::ViewFinished(_)
+                | ClientUpdate::InputReceipt(
+                    InputReceipt::DesktopPaused(..) | InputReceipt::DesktopUnavailable(..)
+                )
+        ) {
+            self.data.stop_audio();
         }
         Ok(update)
     }

@@ -1,3 +1,5 @@
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod audio;
 mod cli;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod clipboard;

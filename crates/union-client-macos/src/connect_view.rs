@@ -4,7 +4,10 @@ use std::{
     fmt::Write,
     path::Path,
     process::ExitCode,
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant as WallInstant},
 };
@@ -52,7 +55,8 @@ const DESKTOP_TICK: Duration = Duration::from_secs(5);
 const DESKTOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Only the packaged launcher owns this pipe. EOF (including launcher death)
-/// or a byte requests shutdown. The reader owns no AppKit/decoder state.
+/// or an unrecognized byte requests shutdown. Opted-in audio accepts only
+/// local gain/mute bytes. The reader owns no AppKit/decoder state.
 pub(crate) struct Desktop<'a> {
     // The monitor owns the only receiver. Both the synchronous veto and
     // pending control writes observe its loss without consuming the signal.
@@ -77,16 +81,24 @@ impl<'a> Desktop<'a> {
     fn new(
         watchdog: &'a mpsc::Sender<WallInstant>,
         mut input: impl std::io::Read + Send + 'static,
+        audio: Option<Arc<crate::audio::Controls>>,
     ) -> Result<Self, String> {
         let (app, lifetime) = Self::monitor(watchdog);
         thread::Builder::new()
             .name("union-launcher-lifetime".into())
             .spawn(move || {
-                let _ = input.read_exact(&mut [0]);
+                let mut byte = [0];
+                while input.read_exact(&mut byte).is_ok()
+                    && audio.as_ref().is_some_and(|audio| audio.command(byte[0]))
+                {}
                 drop(lifetime);
             })
             .map_err(|error| format!("start launcher lifetime monitor: {error}"))?;
         Ok(app)
+    }
+
+    pub(crate) fn lifetime(&self) -> watch::Sender<()> {
+        self.close.clone()
     }
 
     pub(crate) fn disconnected(&self) -> bool {
@@ -220,8 +232,11 @@ fn view(
     watchdog: &mpsc::Sender<WallInstant>,
 ) -> Result<(ViewReport, Result<(), String>), String> {
     let launched = std::env::var_os("UNION_DESKTOP").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let audio = options
+        .playback
+        .map(|(volume, muted)| Arc::new(crate::audio::Controls::new(volume, muted)));
     let desktop = launched
-        .then(|| Desktop::new(watchdog, std::io::stdin()))
+        .then(|| Desktop::new(watchdog, std::io::stdin(), audio.clone()))
         .transpose()?;
     let fingerprint = options
         .pin
@@ -245,6 +260,7 @@ fn view(
             connection = async {
                 match options.mode {
                     ConnectMode::View => ClientConnection::connect_view_only(options.host, options.local, &identity, &host).await,
+                    ConnectMode::Control if audio.is_some() => ClientConnection::connect_interactive_with_playback(options.host, options.local, &identity, &host).await,
                     ConnectMode::Control => ClientConnection::connect_interactive(options.host, options.local, &identity, &host).await,
                 }
             } => connection.map_err(|error| admission_failure(error, launched))?,
@@ -260,7 +276,7 @@ fn view(
             writeln!(out, "{{\"event\":\"admitted\"}}").and_then(|()| out.flush())
                 .map_err(|e| format!("launcher channel: {e}"))?;
         }
-        Ok(window_probe::run_live(control, deadline, options.placement, options.mode, options.clipboard, desktop).await)
+        Ok(window_probe::run_live(control, deadline, options.placement, options.mode, options.clipboard, desktop, audio).await)
     });
     // A blocked decoder cannot be interrupted. On an unsuccessful join, do
     // not let dropping the runtime wait forever; the CLI exits as failed.
@@ -642,7 +658,7 @@ mod tests {
     async fn launcher_close_and_explicit_stop_are_both_terminal() {
         let (tx, _) = mpsc::channel();
         for bytes in [&b""[..], &b"x"[..]] {
-            let app = Desktop::new(&tx, bytes).unwrap();
+            let app = Desktop::new(&tx, bytes, None).unwrap();
             tokio::time::timeout(Duration::from_secs(2), Desktop::closed(Some(&app)))
                 .await
                 .unwrap();

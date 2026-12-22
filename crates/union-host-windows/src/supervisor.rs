@@ -194,6 +194,9 @@ fn launch(args: &Args) -> Result<Report, String> {
             if let Some(mode) = view.clipboard_argument() {
                 command.args(["--clipboard", mode]);
             }
+            if view.playback_audio {
+                command.arg("--playback-audio");
+            }
             match view.seconds {
                 Some(seconds) => {
                     command.args(["--seconds", &seconds.to_string()]);
