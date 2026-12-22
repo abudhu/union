@@ -2919,9 +2919,13 @@ impl ClientConnection {
                     .await
                     .map_err(|_| SessionFailure::Timeout)??
             });
-            let (send, receive, core) = timeout(IO_LIMIT, async {
+            let (send, receive, core, before_open) = timeout(IO_LIMIT, async {
                 let (mut send, mut receive) = link.0.open_bi().await?;
                 send.set_priority(CONTROL_PRIORITY)?;
+                // The host's playback epoch cannot precede receipt of OPEN.
+                // Using this earliest causal bound makes an unmeasured offset
+                // count toward age instead of making stale PCM look newer.
+                let before_open = std::time::Instant::now();
                 send.write_all(
                     EncodedControl::new(OPEN_GENERATION, HANDSHAKE_SEQUENCE, opening.open())?
                         .as_slice(),
@@ -2934,7 +2938,7 @@ impl ClientConnection {
                 {
                     return Err(SessionError::CapabilityDenied.into());
                 }
-                Ok::<_, SessionFailure>((send, receive, core))
+                Ok::<_, SessionFailure>((send, receive, core, before_open))
             })
             .await
             .map_err(|_| SessionFailure::Timeout)??;
@@ -2946,10 +2950,10 @@ impl ClientConnection {
                 link.fail(&SessionFailure::ShiftTapProtocol);
                 return Err(SessionFailure::ShiftTapProtocol);
             }
-            Ok::<_, SessionFailure>((link, send, receive, core))
+            Ok::<_, SessionFailure>((link, send, receive, core, before_open))
         }
         .await;
-        let (link, send, receive, core) = match establish {
+        let (link, send, receive, core, before_open) = match establish {
             Ok(open) => open,
             Err(opening) if tap => {
                 endpoint.close(FAILED_CLOSE.into(), b"shift tap opening failed");
@@ -2963,7 +2967,13 @@ impl ClientConnection {
             }
             Err(error) => return Err(error),
         };
-        let data = DataStreams::new(&link.0, Role::Client, core.info(), control_idle.alpn());
+        let data = DataStreams::new_with_audio_epoch(
+            &link.0,
+            Role::Client,
+            core.info(),
+            control_idle.alpn(),
+            before_open,
+        );
         Ok(Self {
             link,
             endpoint,
@@ -4215,6 +4225,53 @@ mod tests {
             .unwrap()
             .confirm(cert.fingerprint())
             .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_audio_reader_epoch_precedes_host_admission_over_delayed_welcome() {
+        use crate::tls::{PLAYBACK_AUDIO_ALPN, memory};
+        let (host_id, host_pin) = memory::identity(Role::Host).unwrap();
+        let (client_id, client_pin) = memory::identity(Role::Client).unwrap();
+        let (inbound, outbound) = memory::endpoints_with_alpn(
+            &host_id,
+            &client_pin,
+            Duration::from_millis(100),
+            PLAYBACK_AUDIO_ALPN,
+        )
+        .unwrap();
+        let listener = SessionListener::bind_paired(
+            interactive::config(&host_id, &client_pin),
+            ControlIdle::Interactive,
+            || Ok(inbound),
+        )
+        .unwrap();
+        let config = interactive::config(&client_id, &host_pin);
+        let opening =
+            ClientOpening::new(config.local, config.expected_peer, config.capabilities).unwrap();
+        let mut transport =
+            client_config_with_alpn(&client_id, &host_pin, PLAYBACK_AUDIO_ALPN).unwrap();
+        transport.transport_config(view_transport(Role::Client, PLAYBACK_AUDIO_ALPN));
+        let (admitted, client) = tokio::try_join!(
+            async {
+                let host = listener.accept().await?;
+                Ok::<_, SessionFailure>((std::time::Instant::now(), host))
+            },
+            ClientConnection::connect_endpoint(
+                outbound,
+                memory::HOST,
+                opening,
+                transport,
+                ControlIdle::Interactive
+            )
+        )
+        .unwrap();
+        let (host_observed, host) = admitted;
+        assert_eq!(host.info(), client.info());
+        let viewer = client.data().playback_reader().unwrap();
+        assert!(
+            viewer.epoch() <= host_observed,
+            "sample the viewer epoch before OPEN, not after delayed WELCOME"
+        );
     }
 
     #[tokio::test]

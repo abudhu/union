@@ -441,6 +441,16 @@ impl PresentationAuthority {
 }
 impl DataStreams {
     pub(crate) fn new(link: &Connection, role: Role, binding: SessionInfo, alpn: &[u8]) -> Self {
+        Self::new_with_audio_epoch(link, role, binding, alpn, std::time::Instant::now())
+    }
+
+    pub(crate) fn new_with_audio_epoch(
+        link: &Connection,
+        role: Role,
+        binding: SessionInfo,
+        alpn: &[u8],
+        audio_epoch: std::time::Instant,
+    ) -> Self {
         let (changed, _) = watch::channel(());
         let close_waker = Waker::from(Arc::new(CloseWake(changed.clone())));
         Self(Arc::new(Shared {
@@ -454,7 +464,7 @@ impl DataStreams {
                 lanes: Lanes::default(),
                 incoming: Incoming::default(),
                 clipboard: None,
-                audio: audio::AudioState::negotiated(link, alpn == INTERACTIVE_ALPN),
+                audio: audio::AudioState::negotiated(link, alpn == INTERACTIVE_ALPN, audio_epoch),
             }),
             changed,
             close_waker,

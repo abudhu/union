@@ -218,10 +218,25 @@ impl PlaybackClock {
     }
 }
 
+// Express time in rate × microseconds so a frame is exactly 1,000,000
+// phase units at every supported rate. Round a wire timestamp once, not
+// both sides of each per-sample lookup. Retain the sub-frame cursor for slew.
+const FRAME_PHASE: i128 = 1_000_000;
+
+fn frame_at(phase: i128) -> i128 {
+    (phase + FRAME_PHASE / 2).div_euclid(FRAME_PHASE)
+}
+
+struct ScheduledBlock {
+    start: i128,
+    block: PlaybackBlock,
+}
+
 pub struct Jitter {
     format: Format,
-    blocks: VecDeque<PlaybackBlock>,
-    cursor: Option<u64>,
+    blocks: VecDeque<ScheduledBlock>,
+    origin_us: Option<u64>,
+    cursor: Option<i128>,
 }
 
 impl Jitter {
@@ -229,38 +244,42 @@ impl Jitter {
         Self {
             format,
             blocks: VecDeque::with_capacity(SLOTS),
+            origin_us: None,
             cursor: None,
         }
     }
 
     pub fn push(&mut self, block: PlaybackBlock, arrival_us: u64) -> bool {
-        if block.format != self.format
-            || !is_fresh(block.time, arrival_us)
-            || self
-                .cursor
-                .is_some_and(|cursor| block.time + self.block_us() <= cursor)
+        if block.format != self.format || !is_fresh(block.time, arrival_us) {
+            return false;
+        }
+        let origin_us = *self.origin_us.get_or_insert(block.time);
+        let start = frame_at(self.phase(origin_us, block.time));
+        let end = start + self.format.frames() as i128;
+        if self.cursor.is_some_and(|cursor| end <= frame_at(cursor))
             || self
                 .blocks
                 .iter()
-                .any(|p| p.sequence == block.sequence || p.time == block.time)
+                .any(|p| p.start == start || p.block.sequence == block.sequence)
         {
             return false;
         }
-        let index = self.blocks.partition_point(|p| p.time < block.time);
+        let index = self.blocks.partition_point(|p| p.start < start);
+        let scheduled = ScheduledBlock { start, block };
         if self.blocks.len() == SLOTS {
             if index == 0 {
                 return false;
             }
             self.blocks.pop_front();
-            self.blocks.insert(index - 1, block);
+            self.blocks.insert(index - 1, scheduled);
         } else {
-            self.blocks.insert(index, block);
+            self.blocks.insert(index, scheduled);
         }
         true
     }
 
-    fn block_us(&self) -> u64 {
-        self.format.frame_us(self.format.frames())
+    fn phase(&self, origin_us: u64, time: u64) -> i128 {
+        (i128::from(time) - i128::from(origin_us)) * i128::from(self.format.rate)
     }
 
     /// Render against elapsed session time, independent of arrival jitter.
@@ -268,40 +287,49 @@ impl Jitter {
     /// correction per render); a stopped scheduler never replays its backlog.
     pub fn render(&mut self, now_us: u64, output: &mut [f32]) {
         output.fill(0.0);
-        let Some(target) = now_us.checked_sub(PLAYOUT_US) else {
+        let (Some(origin_us), Some(target_us)) = (self.origin_us, now_us.checked_sub(PLAYOUT_US))
+        else {
             return;
         };
+        let target = self.phase(origin_us, target_us);
         let channels = self.format.channels();
-        let frames = output.len() / channels;
-        let frame_span = self.format.frame_us(frames);
-        let slew = frame_span / 200;
+        let frames = (output.len() / channels) as i128;
+        let span = frames * FRAME_PHASE;
+        let slew = span / 200;
+        let catch_up = 12_000 * i128::from(self.format.rate);
         let start = self
             .cursor
-            .filter(|cursor| cursor.abs_diff(target) < 12_000)
-            .map_or(target, |cursor| {
-                target.clamp(cursor.saturating_sub(slew), cursor.saturating_add(slew))
-            });
-        let block_us = self.block_us();
-        let rate = u64::from(self.format.rate);
-        for (frame, out) in output.chunks_exact_mut(channels).enumerate() {
-            let time = start + frame as u64 * 1_000_000 / rate;
-            while self
-                .blocks
-                .front()
-                .is_some_and(|p| p.time + block_us <= time)
-            {
-                self.blocks.pop_front();
+            .filter(|&cursor| target - cursor < catch_up)
+            .map_or(target, |cursor| target.clamp(cursor - slew, cursor + slew));
+        let first = frame_at(start);
+        // Negative slew may keep the clock a fraction of a frame behind the
+        // previous turn, but may not render a previously consumed sample.
+        let mut next = self.cursor.map_or(first, frame_at).max(first);
+        let end = first + frames;
+        let block_frames = self.format.frames() as i128;
+        while let Some(p) = self.blocks.front().filter(|p| p.start < end) {
+            let block_end = p.start + block_frames;
+            let begin = next.max(p.start);
+            let through = end.min(block_end);
+            if begin < through {
+                let dst = (begin - first) as usize * channels;
+                let src = (begin - p.start) as usize * channels;
+                let count = (through - begin) as usize * channels;
+                output[dst..dst + count].copy_from_slice(&p.block.samples[src..src + count]);
+                next = through;
             }
-            if let Some(block) = self.blocks.front().filter(|p| p.time <= time) {
-                let index = ((time - block.time) * rate / 1_000_000) as usize * channels;
-                out.copy_from_slice(&block.samples[index..index + channels]);
+            if next >= block_end {
+                self.blocks.pop_front();
+            } else {
+                break;
             }
         }
-        self.cursor = Some(start + frame_span);
+        self.cursor = Some(start + span);
     }
 
     pub fn clear(&mut self) {
         self.blocks.clear();
+        self.origin_us = None;
         self.cursor = None;
     }
 }

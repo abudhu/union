@@ -246,10 +246,14 @@ Datagrams share the path's congestion budget but cannot hold or expand
 stream credit. Quinn can put an already-queued audio datagram ahead of
 stream bytes; the one-packet bound prevents an audio backlog from taking
 priority over video. Audio never retries a lost block. The viewer schedules
-about 45 ms of playout delay by comparing the session clocks, steers the
-output cursor gradually for drift, and discards stale, duplicate, and
-wrong-scope blocks. Metadata-only silence during idle keeps clock tracking
-active without sending sample data. Missing data plays as silence. No exact A/V sync or
+about 45 ms of playout delay, steers the output cursor gradually for drift,
+and discards stale, duplicate, and wrong-scope blocks. It starts its clock
+before sending Open, a conservative bound on when the host can start its
+clock. Admission delay in this bound counts toward packet age. If that
+uncertainty exhausts the playout budget, audio can stay silent: one-way
+PCM timestamps cannot distinguish clock offset from time spent in transit.
+Metadata-only silence during idle keeps clock tracking active without
+sending sample data. Missing data plays as silence. No exact A/V sync or
 physical latency guarantee. Desktop loss or disconnect retires audio;
 new video alone cannot authorize it again.
 

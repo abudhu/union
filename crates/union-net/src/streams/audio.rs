@@ -11,9 +11,13 @@ pub(super) struct AudioState {
 }
 
 impl AudioState {
-    pub(super) fn negotiated(link: &Connection, interactive: bool) -> Option<Self> {
+    pub(super) fn negotiated(
+        link: &Connection,
+        interactive: bool,
+        epoch: WallInstant,
+    ) -> Option<Self> {
         (interactive && crate::tls::has_playback_audio(link)).then(|| Self {
-            epoch: WallInstant::now(),
+            epoch,
             life: watch::channel(()).0,
             claimed: false,
         })
