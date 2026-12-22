@@ -1,0 +1,71 @@
+#import "../../native/drag.m"
+#include <assert.h>
+
+static NSError *writePromise(UnionDragSource *source, NSFilePromiseProvider *item, NSURL *destination) {
+    __block unsigned completed = 0;
+    __block NSError *result = nil;
+    [[source operationQueueForFilePromiseProvider:item] addOperationWithBlock:^{
+        [source filePromiseProvider:item writePromiseToURL:destination completionHandler:^(NSError *error) {
+            assert(!NSThread.isMainThread);
+            ++completed;
+            result = error;
+        }];
+    }];
+    [[source operationQueueForFilePromiseProvider:item] waitUntilAllOperationsAreFinished];
+    assert(completed == 1);
+    return result;
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        assert(argc == 2);
+        NSFileManager *fs = NSFileManager.defaultManager;
+        NSURL *parent = [NSURL fileURLWithFileSystemRepresentation:argv[1] isDirectory:YES relativeToURL:nil];
+        NSURL *temp = [parent URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+        NSURL *stage = [temp URLByAppendingPathComponent:@"stage" isDirectory:YES];
+        NSURL *dir = [stage URLByAppendingPathComponent:@"資料" isDirectory:YES];
+        NSURL *file = [stage URLByAppendingPathComponent:@"résumé.txt" isDirectory:NO];
+        NSURL *nested = [dir URLByAppendingPathComponent:@"nested" isDirectory:NO];
+        assert([fs createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:NULL]);
+        assert([@"file" writeToURL:file atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
+        assert([@"directory" writeToURL:nested atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
+
+        NSPasteboard *board = NSPasteboard.pasteboardWithUniqueName;
+        assert(board && ![board.name isEqualToString:NSPasteboardNameGeneral]);
+        assert(dragSelection(nil, NSDragOperationCopy) == nil);
+        assert(([board writeObjects:@[file, dir]]));
+        assert(dragSelection(board, NSDragOperationMove) == nil);
+        NSArray<NSURL *> *selection = dragSelection(board, NSDragOperationCopy | NSDragOperationMove);
+        assert(selection.count == 2);
+        assert([selection[0].lastPathComponent.precomposedStringWithCanonicalMapping isEqualToString:@"résumé.txt"]);
+        assert([selection[1].lastPathComponent isEqualToString:@"資料"]);
+        [board clearContents];
+        assert(([board writeObjects:@[file, @"not a file URL"]]));
+        assert(dragSelection(board, NSDragOperationCopy) == nil);
+        [board releaseGlobally];
+
+        UnionDragSource *source = [[UnionDragSource alloc] initWithStagedRoots:@[file, dir]];
+        assert(source.items.count == 2);
+        assert([source filePromiseProvider:source.items[0] fileNameForType:@"public.data"] &&
+               [[source filePromiseProvider:source.items[0] fileNameForType:@"public.data"] isEqualToString:@"résumé.txt"]);
+        assert([source operationForContext:NSDraggingContextOutsideApplication] == NSDragOperationCopy);
+        assert([source operationForContext:NSDraggingContextWithinApplication] == NSDragOperationNone);
+        NSURL *target = [temp URLByAppendingPathComponent:@"requested.txt"];
+        NSURL *folder = [temp URLByAppendingPathComponent:@"requested-directory"];
+        assert(!writePromise(source, source.items[0], target));
+        assert(!writePromise(source, source.items[1], folder));
+        assert([[NSString stringWithContentsOfURL:target encoding:NSUTF8StringEncoding error:NULL] isEqualToString:@"file"]);
+        assert([[NSString stringWithContentsOfURL:[folder URLByAppendingPathComponent:@"nested"] encoding:NSUTF8StringEncoding error:NULL] isEqualToString:@"directory"]);
+        assert(writePromise(source, source.items[1], target));
+        assert([[NSString stringWithContentsOfURL:target encoding:NSUTF8StringEncoding error:NULL] isEqualToString:@"file"]);
+        [source cancel];
+        NSURL *late = [temp URLByAppendingPathComponent:@"late"];
+        assert(writePromise(source, source.items[0], late));
+        assert(![fs fileExistsAtPath:late.path]);
+        assert([[NSString stringWithContentsOfURL:file encoding:NSUTF8StringEncoding error:NULL] isEqualToString:@"file"]);
+        assert([fs fileExistsAtPath:nested.path]);
+        assert([fs contentsOfDirectoryAtPath:temp.path error:NULL].count == 3);
+        assert([fs removeItemAtURL:temp error:NULL]);
+    }
+    return 0;
+}

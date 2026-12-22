@@ -4,6 +4,7 @@
 pub mod cadence;
 pub mod clipboard;
 pub mod codec_bench;
+pub mod drag;
 pub mod focus;
 pub mod geometry;
 pub mod hevc;

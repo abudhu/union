@@ -21,14 +21,21 @@ use super::{
 use crate::Role;
 
 #[cfg(test)]
+mod drag_tests;
+#[cfg(test)]
 mod tests;
 
 const STARTUP: Duration = Duration::from_secs(15);
 const TURN: Duration = Duration::from_secs(3);
 const IDLE: Duration = Duration::from_millis(40);
 const RESET: u32 = 0x112;
-const HELLO: [u8; 4] = [b'U', b'F', 1, 0x08];
 const HELLO_LEN: usize = 29;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Purpose {
+    Clipboard = 1,
+    DragCopy = 2,
+}
 
 /// Exactly one host-initiated bidi, granted by an opted-in client only.
 /// The DU/1 acceptor only receives client-initiated streams; neither this
@@ -39,6 +46,7 @@ pub struct FileLane {
     role: Role,
     info: SessionInfo,
     permissions: Directions,
+    purpose: Purpose,
     negotiated: Option<Directions>,
     stream: Option<Pipe>,
     turn: u64,
@@ -73,6 +81,7 @@ impl FileLane {
         role: Role,
         info: SessionInfo,
         permissions: Directions,
+        purpose: Purpose,
     ) -> Self {
         if role == Role::Client {
             link.set_max_concurrent_bi_streams(1u32.into());
@@ -83,6 +92,7 @@ impl FileLane {
             role,
             info,
             permissions,
+            purpose,
             negotiated: None,
             stream: None,
             turn: 0,
@@ -96,6 +106,15 @@ impl FileLane {
 
     pub fn permit(&self) -> FilePermit {
         FilePermit(self.link.clone(), self.valid.clone())
+    }
+
+    pub(super) fn drag_info(&self) -> Option<SessionInfo> {
+        matches!(self.purpose, Purpose::DragCopy).then_some(self.info)
+    }
+
+    pub(super) fn retire(&mut self) {
+        self.valid.store(false, Ordering::Release);
+        self.stream = None;
     }
 
     /// Establish version, exact session/generation and bilateral directions.
@@ -152,7 +171,7 @@ impl FileLane {
 
     fn hello(&self) -> [u8; HELLO_LEN] {
         let mut b = [0; HELLO_LEN];
-        b[..4].copy_from_slice(&HELLO);
+        b[..4].copy_from_slice(&[b'U', b'F', self.purpose as u8, 0x08]);
         b[4..20].copy_from_slice(&self.info.session);
         b[20..28].copy_from_slice(&self.info.generation.to_be_bytes());
         b[28] = u8::from(self.permissions.send) | (u8::from(self.permissions.receive) << 1);

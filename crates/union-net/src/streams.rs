@@ -23,7 +23,7 @@ use union_core::{
 
 use crate::{
     Role,
-    files::FileLane,
+    files::{FileLane, Purpose},
     session::{ClipboardLink, IO_LIMIT, TextOwner},
     tls::{INTERACTIVE_ALPN, STREAM_WINDOW, inbound_uni_limit},
     video::VideoFailure,
@@ -504,6 +504,17 @@ impl DataStreams {
     /// Claim the optional file extension on this paired interactive admission.
     /// Off by default; exactly one claim per side, never via bulk capability.
     pub fn file_sharing(&self, directions: Directions) -> Option<FileLane> {
+        self.claim_files(directions, Purpose::Clipboard)
+    }
+
+    /// Experimental drag-only use of the same optional file grant. A clipboard
+    /// peer cannot negotiate it; there is no fallback to clipboard permission.
+    /// A session can select at most one purpose, with neither selected by default.
+    pub fn drag_copy(&self, directions: Directions) -> Option<FileLane> {
+        self.claim_files(directions, Purpose::DragCopy)
+    }
+
+    fn claim_files(&self, directions: Directions, purpose: Purpose) -> Option<FileLane> {
         if !self.0.interactive || !directions.enabled() {
             return None;
         }
@@ -518,7 +529,14 @@ impl DataStreams {
         let link = state.live().ok()?.clone();
         let valid = Arc::new(AtomicBool::new(true));
         state.file_sharing = Some(valid.clone());
-        Some(FileLane::claim(link, valid, self.0.role, info, directions))
+        Some(FileLane::claim(
+            link,
+            valid,
+            self.0.role,
+            info,
+            directions,
+            purpose,
+        ))
     }
 
     pub(crate) fn fence_files(&self) {

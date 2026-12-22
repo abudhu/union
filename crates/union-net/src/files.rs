@@ -2,11 +2,13 @@
 //! selected sources and an explicitly authorized destination; clipboard and
 //! drag adapters own how those objects are obtained and presented.
 mod codec;
+pub mod drag;
 mod lane;
 pub mod operator;
 mod transfer;
 pub mod tree;
 
+pub(crate) use lane::Purpose;
 pub use lane::{FileLane, FilePermit};
 pub use transfer::{
     Destination, FileEngine, Offer, Phase, ReadSource, Snapshot, Source, WriteDestination,
