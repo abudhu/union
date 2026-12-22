@@ -1,30 +1,11 @@
 #![cfg(target_os = "macos")]
 
+#[path = "drag/build.rs"]
+mod native_probe;
+
 fn compile(source: &str, binary: &str) -> std::path::PathBuf {
     let executable = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(binary);
-    let build = std::process::Command::new("xcrun")
-        .args([
-            "clang",
-            "-fobjc-arc",
-            "-fobjc-arc-exceptions",
-            "-fblocks",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-mmacosx-version-min=14.4",
-            source,
-            "-framework",
-            "AppKit",
-            "-o",
-        ])
-        .arg(&executable)
-        .output()
-        .unwrap();
-    assert!(
-        build.status.success(),
-        "{}",
-        String::from_utf8_lossy(&build.stderr)
-    );
+    native_probe::compile(source, &executable);
     executable
 }
 

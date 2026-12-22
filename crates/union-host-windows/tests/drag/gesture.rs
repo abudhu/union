@@ -26,28 +26,46 @@ impl Press {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CancelReason {
+    Escape,
+    SourceClosed,
+    Deadline,
+    ConflictingInput,
+    NoCopyFeedback,
+    CopyFeedbackLost,
+    TargetUnavailable,
+    TargetChanged,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Continue {
     Tracking,
     Drop,
-    Cancel,
+    Cancel(CancelReason),
 }
 
 pub(super) fn continuation(
-    live: bool,
-    conflicting: bool,
+    interruption: Option<CancelReason>,
     held: bool,
-    same_copy_target: bool,
+    same_copy_target: Result<(), CancelReason>,
 ) -> Continue {
-    if !live || conflicting {
-        Continue::Cancel
+    if let Some(reason) = interruption {
+        Continue::Cancel(reason)
     } else if held {
         Continue::Tracking
-    } else if same_copy_target {
-        Continue::Drop
     } else {
-        Continue::Cancel
+        match same_copy_target {
+            Ok(()) => Continue::Drop,
+            Err(reason) => Continue::Cancel(reason),
+        }
     }
+}
+
+/// SCROLL is an orthogonal OLE hint. Never treat MOVE, LINK or unknown bits
+/// as COPY even if COPY is also present in the feedback.
+pub(super) fn copy_feedback(effect: u32, copy: u32, scroll: u32) -> bool {
+    effect & !scroll == copy
 }
 
 #[test]
@@ -68,10 +86,41 @@ fn requires_a_fresh_owned_press_after_lost_gesture() {
 
 #[test]
 fn release_never_drops_after_cancellation_or_change_of_copy_target() {
+    use CancelReason::*;
     use Continue::*;
-    assert_eq!(continuation(true, false, true, true), Tracking);
-    assert_eq!(continuation(true, false, false, true), Drop);
-    assert_eq!(continuation(true, false, false, false), Cancel);
-    assert_eq!(continuation(false, false, false, true), Cancel);
-    assert_eq!(continuation(true, true, false, true), Cancel);
+    assert_eq!(continuation(None, true, Err(NoCopyFeedback)), Tracking);
+    assert_eq!(continuation(None, false, Ok(())), Drop);
+    for reason in [
+        NoCopyFeedback,
+        CopyFeedbackLost,
+        TargetUnavailable,
+        TargetChanged,
+    ] {
+        assert_eq!(continuation(None, false, Err(reason)), Cancel(reason));
+    }
+    for reason in [Escape, SourceClosed, Deadline, ConflictingInput] {
+        assert_eq!(continuation(Some(reason), false, Ok(())), Cancel(reason));
+    }
+}
+
+#[test]
+fn scroll_feedback_preserves_only_an_unambiguous_copy() {
+    const COPY: u32 = 1;
+    const MOVE: u32 = 2;
+    const LINK: u32 = 4;
+    const SCROLL: u32 = 0x8000_0000;
+    for effect in [COPY, COPY | SCROLL] {
+        assert!(copy_feedback(effect, COPY, SCROLL));
+    }
+    for effect in [
+        0,
+        SCROLL,
+        MOVE,
+        LINK,
+        COPY | MOVE | SCROLL,
+        COPY | LINK,
+        COPY | 8,
+    ] {
+        assert!(!copy_feedback(effect, COPY, SCROLL));
+    }
 }

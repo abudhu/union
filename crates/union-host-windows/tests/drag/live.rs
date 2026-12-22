@@ -11,7 +11,7 @@ use std::{
 
 use crate::{
     drag,
-    gesture::{self, Continue, Edge, Press},
+    gesture::{self, CancelReason, Continue, Edge, Press},
 };
 use windows::Win32::{
     Foundation::*,
@@ -195,36 +195,97 @@ fn window_at_cursor() -> Option<HWND> {
     }
 }
 
+#[derive(Default)]
+struct Diagnostics {
+    queries: Cell<u32>,
+    feedbacks: Cell<u32>,
+    last_feedback: Cell<Option<u32>>,
+    any_copy: Cell<bool>,
+    drop_requested: Cell<bool>,
+    cancel: Cell<Option<CancelReason>>,
+}
+
 #[implement(IDropSource)]
 struct LocalProbeSource {
     window: HWND,
     deadline: Instant,
     data: drag::Intent,
     copy_target: Cell<Option<HWND>>,
+    diagnostics: Rc<Diagnostics>,
 }
+
+fn copy_feedback(effect: u32) -> bool {
+    gesture::copy_feedback(effect, DROPEFFECT_COPY.0, DROPEFFECT_SCROLL.0)
+}
+
+impl LocalProbeSource {
+    fn release_target(&self) -> Result<(), CancelReason> {
+        let got = self.diagnostics.last_feedback.get();
+        if !got.is_some_and(copy_feedback) {
+            return Err(if self.diagnostics.any_copy.get() {
+                CancelReason::CopyFeedbackLost
+            } else {
+                CancelReason::NoCopyFeedback
+            });
+        }
+        let before = self
+            .copy_target
+            .get()
+            .ok_or(CancelReason::TargetUnavailable)?;
+        let now = window_at_cursor().ok_or(CancelReason::TargetUnavailable)?;
+        if before == now {
+            Ok(())
+        } else {
+            Err(CancelReason::TargetChanged)
+        }
+    }
+}
+
 impl IDropSource_Impl for LocalProbeSource_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-        let live = !escape.as_bool() && !closing(self.window) && Instant::now() < self.deadline;
-        let conflicting = keys.0 & !MK_LBUTTON.0 != 0;
+        let d = &self.diagnostics;
+        d.queries.set(d.queries.get().saturating_add(1));
+        let interruption = if escape.as_bool() {
+            Some(CancelReason::Escape)
+        } else if closing(self.window) {
+            Some(CancelReason::SourceClosed)
+        } else if Instant::now() >= self.deadline {
+            Some(CancelReason::Deadline)
+        } else if keys.0 & !MK_LBUTTON.0 != 0 {
+            Some(CancelReason::ConflictingInput)
+        } else {
+            d.cancel.get()
+        };
         let held = keys.0 & MK_LBUTTON.0 != 0;
-        let same_target = live
-            && !conflicting
-            && !held
-            && self
-                .copy_target
-                .get()
-                .is_some_and(|target| window_at_cursor() == Some(target));
-        match gesture::continuation(live, conflicting, held, same_target) {
+        let target = if interruption.is_none() && !held {
+            self.release_target()
+        } else {
+            Ok(())
+        };
+        match gesture::continuation(interruption, held, target) {
             Continue::Tracking => S_OK,
-            Continue::Drop => DRAGDROP_S_DROP,
-            Continue::Cancel => {
+            Continue::Drop => {
+                d.drop_requested.set(true);
+                DRAGDROP_S_DROP
+            }
+            Continue::Cancel(reason) => {
+                if d.cancel.get().is_none() {
+                    d.cancel.set(Some(reason));
+                }
                 self.data.cancel();
                 DRAGDROP_S_CANCEL
             }
         }
     }
     fn GiveFeedback(&self, effect: DROPEFFECT) -> HRESULT {
-        self.copy_target.set(if effect.0 == DROPEFFECT_COPY.0 {
+        let d = &self.diagnostics;
+        d.feedbacks.set(d.feedbacks.get().saturating_add(1));
+        d.last_feedback.set(Some(effect.0));
+        let copy = copy_feedback(effect.0);
+        if copy {
+            d.any_copy.set(true);
+        }
+        self.copy_target.set(if copy {
             window_at_cursor().filter(|target| *target != self.window)
         } else {
             None
@@ -282,11 +343,13 @@ fn deliver(window: &ProbeWindow, fixture: &Fixture, deadline: Instant) {
             if press.observe(edge, xy, left_only) {
                 let authority = drag::Intent::new();
                 let object = drag::data(&fixture.paths(), &authority).unwrap();
+                let diagnostics = Rc::new(Diagnostics::default());
                 let source: IDropSource = LocalProbeSource {
                     window: window.handle,
                     deadline,
                     data: authority,
                     copy_target: Cell::new(None),
+                    diagnostics: diagnostics.clone(),
                 }
                 .into();
                 let mut effect = DROPEFFECT_NONE;
@@ -296,6 +359,22 @@ fn deliver(window: &ProbeWindow, fixture: &Fixture, deadline: Instant) {
                 println!(
                     "OLE_RECEIPT=0x{:08X} OLE_EFFECT={}",
                     receipt.0 as u32, effect.0
+                );
+                println!(
+                    "OLE_DIAGNOSTICS QUERY_CALLBACKS={} FEEDBACK_CALLBACKS={} LAST_FEEDBACK_EFFECT={:08X?} ANY_COPY_FEEDBACK={} DROP_REQUESTED={} CANCEL_REASON={}",
+                    diagnostics.queries.get(),
+                    diagnostics.feedbacks.get(),
+                    diagnostics.last_feedback.get(),
+                    diagnostics.any_copy.get(),
+                    diagnostics.drop_requested.get(),
+                    diagnostics.cancel.get().map_or_else(
+                        || if receipt == DRAGDROP_S_CANCEL {
+                            "NativeCancelled".to_owned()
+                        } else {
+                            "None".to_owned()
+                        },
+                        |reason| format!("{reason:?}"),
+                    ),
                 );
                 assert!(matches_files(&fixture.source), "source changed");
                 if receipt == DRAGDROP_S_CANCEL {

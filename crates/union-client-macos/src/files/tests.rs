@@ -1,10 +1,20 @@
 use super::*;
+
+#[path = "../../tests/drag/build.rs"]
+mod native_probe;
 use std::{
     fs,
+    io::{BufRead, BufReader, Write},
+    num::NonZeroU64,
     os::unix::fs::{PermissionsExt, symlink},
+    process::{Child, ChildStdout, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
 };
-use union_net::files::{Entry, tree};
+use union_core::drag::{Gesture, Outcome};
+use union_net::{
+    InputLab,
+    files::{Entry, Phase, drag::DragCopy, tree},
+};
 
 #[derive(Clone, Copy)]
 struct Scratch(u64);
@@ -91,4 +101,165 @@ fn file_clipboard_mac_native_no_follow_exclusive_create_and_mutation() {
     assert!(stage.create_file(&e).is_err());
     drop(stage);
     assert!(fs::read_dir(root.join("inbox")).unwrap().next().is_none());
+}
+
+struct PromiseProbe {
+    child: Child,
+    output: BufReader<ChildStdout>,
+}
+
+impl PromiseProbe {
+    fn start(executable: &Path, roots: &[PathBuf], target: &Path) -> Self {
+        let mut child = Command::new(executable)
+            .arg("--staged")
+            .args(roots)
+            .arg(target)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        let mut probe = Self { child, output };
+        probe.expect("prepared\n");
+        probe
+    }
+
+    fn expect(&mut self, receipt: &str) {
+        let mut line = String::new();
+        self.output.read_line(&mut line).unwrap();
+        assert_eq!(line, receipt);
+    }
+
+    fn resolve(mut self, commit: bool) {
+        self.child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(if commit { b"commit\n" } else { b"cancel\n" })
+            .unwrap();
+        self.expect(if commit { "copied\n" } else { "cancelled\n" });
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for PromiseProbe {
+    fn drop(&mut self) {
+        // If a test assertion interrupts the handshake, no native callback
+        // may outlive its private fixture.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn drag_copy_authenticated_lane_to_offscreen_appkit_promises() {
+    let t = Scratch::create();
+    let _cleanup = Clean(t);
+    let root = t.path();
+    fs::create_dir(root.join("inbox")).unwrap();
+    let file = root.join("file.txt");
+    let dir = root.join("folder");
+    let payload = vec![0x71; union_net::files::Limits::CHUNK + 1];
+    fs::create_dir(&dir).unwrap();
+    fs::write(&file, b"small file\n").unwrap();
+    fs::write(dir.join("entry.bin"), &payload).unwrap();
+    let binary = root.join("drag-promise-pipe");
+    native_probe::compile("tests/drag/offscreen.m", &binary);
+
+    for commit in [true, false] {
+        let target = root.join(if commit {
+            "target-copy"
+        } else {
+            "target-cancel"
+        });
+        fs::create_dir(&target).unwrap();
+        let lab = InputLab::new_interactive().unwrap();
+        let (host, viewer) = lab.pair().await.unwrap();
+        let info = host.info();
+        let source = Gesture {
+            session: info.session,
+            generation: info.generation,
+            serial: NonZeroU64::new(73).unwrap(),
+        };
+        let local = Gesture {
+            serial: NonZeroU64::MIN,
+            ..source
+        };
+        let (mut send, mut receive) = tokio::try_join!(
+            DragCopy::negotiate(
+                host.data()
+                    .drag_copy(union_core::clipboard::Directions {
+                        send: true,
+                        receive: false
+                    })
+                    .unwrap()
+            ),
+            DragCopy::negotiate(
+                viewer
+                    .data()
+                    .drag_copy(union_core::clipboard::Directions {
+                        send: false,
+                        receive: true
+                    })
+                    .unwrap()
+            ),
+        )
+        .unwrap();
+        let ticket = send
+            .offer_selection(
+                source,
+                tree::select(t, vec![file.clone(), dir.clone()]).unwrap(),
+            )
+            .unwrap();
+        for _ in 0..3 {
+            tokio::try_join!(send.exchange(|| true), receive.exchange(|| true)).unwrap();
+        }
+        let (binding, offer) = receive.pending().unwrap();
+        assert_eq!(binding.source, source);
+        assert_eq!(binding.offer, ticket.offer);
+        assert_eq!(offer.manifest.entries().len(), 3);
+        let accepted = receive.accept(local, binding, |_| tree::stage(t)).unwrap();
+        for _ in 0..20 {
+            tokio::try_join!(send.exchange(|| true), receive.exchange(|| true)).unwrap();
+            if send.progress().0.phase == Phase::Verified {
+                break;
+            }
+        }
+        assert_eq!(send.progress().0.phase, Phase::Verified);
+        assert!(!send.source_ready(ticket, source));
+        assert_eq!(send.take_outcome(ticket), None);
+        let native = PromiseProbe::start(
+            &binary,
+            receive.begin_native(accepted, local).unwrap(),
+            &target,
+        );
+        assert!(receive.native_ready(accepted, local));
+        assert!(!receive.request_drop(accepted, local));
+        assert!(fs::read_dir(&target).unwrap().next().is_none());
+        tokio::try_join!(send.exchange(|| true), receive.exchange(|| true)).unwrap();
+        assert!(send.source_ready(ticket, source));
+        assert!(send.release_source(ticket, source));
+        assert!(!receive.request_drop(accepted, local));
+        tokio::try_join!(send.exchange(|| true), receive.exchange(|| true)).unwrap();
+        if !commit {
+            send.cancel();
+            tokio::try_join!(send.exchange(|| true), receive.exchange(|| true)).unwrap();
+        }
+        assert_eq!(receive.request_drop(accepted, local), commit);
+        native.resolve(commit);
+        if commit {
+            assert_eq!(fs::read(target.join("file.txt")).unwrap(), b"small file\n");
+            assert_eq!(fs::read(target.join("folder/entry.bin")).unwrap(), payload);
+            assert!(receive.finish(accepted, local, Outcome::Copied));
+            tokio::try_join!(send.exchange(|| true), receive.exchange(|| true)).unwrap();
+            assert_eq!(send.take_outcome(ticket), Some(Outcome::Copied));
+        } else {
+            assert!(fs::read_dir(&target).unwrap().next().is_none());
+            assert_eq!(send.take_outcome(ticket), None);
+        }
+        assert_eq!(fs::read(&file).unwrap(), b"small file\n");
+        assert_eq!(fs::read(dir.join("entry.bin")).unwrap(), payload);
+        drop((host, viewer, send, receive));
+        lab.shutdown().await.unwrap();
+    }
 }

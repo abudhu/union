@@ -1,14 +1,14 @@
 # Experimental drag-copy feasibility
 
-**Not enabled in Union.** The experimental branch exercises the file-transfer and native adapter pieces in isolation. It does not expose a drag-copy toggle in the viewer or host. Dragging into the live picture or out of it behaves as before. File clipboard is unchanged.
+**Not enabled in Union.** The experimental branch exercises authenticated drag authority and native adapter pieces without wiring a handoff into the viewer or host. Dragging into the live picture or out of it behaves as before. File clipboard keeps its existing wire format and now bounds an approved copy by a 30-second progress timeout and a four-hour overall limit.
 
 ## What the isolated checks cover
 
 - Separate, directional drag consent on the existing optional paired file lane. Mixed clipboard/drag consent cannot start a transfer. The ordinary file clipboard uses its original wire format; there is still only one file lane per session.
 - Socket-free authenticated transfers of a temporary file and a directory with a nested file, in both directions. The engine does not create staging before approval. A premature release retires the drag lane and removes incomplete staging without changing the originals. The file-count, directory-depth and size limits are unchanged.
-- Ticket decisions scoped to the admission, displayed generation and original gesture. A wrong generation, mismatched offer or gesture, duplicate release, or late readiness after cancellation does not grant a drop.
-- The macOS adapter reads only a provided, isolated drag board and requires a copy operation. An offscreen AppKit check exercises file and directory promises to synthetic destination URLs, including collision refusal and cancellation without modifying the source.
-- The Windows ARM64 test cross-links OLE `IDataObject`, `IDropSource` and `IDropTarget` adapters and offscreen portal registration. It is not a Windows execution result.
+- The drag-only wire binds the authenticated admission, displayed generation, source gesture serial and offer. The receiver separately binds its own current local gesture. Readiness is distinct from verified staging and acknowledges the last applied position; later motion invalidates it. A wrong generation, mismatched offer or gesture, duplicate release, or late readiness after cancellation does not grant a drop.
+- Offscreen AppKit checks use only an isolated drag board and Copy. A combined Mac check passes verified staging paths from an authenticated, socket-free drag lane to the actual promise adapter, releases it only after the ordered source drop, and checks destination bytes and a cancelled run. It creates neither a Finder drag nor a native drag session.
+- **Windows ARM64 device evidence (coordinator, `3cd1610`):** the `drag-<hash>.exe --skip live:: --nocapture` adapter run on the Windows ARM64 union-baseline returned exit `0`; **4 passed, 0 failed, 1 filtered**. It exercised `drag_copy_offscreen_ole_objects`, both local gesture decision cases, and `file_drop`. The ignored real-Explorer test did not run. This is native execution of offscreen adapters on the earlier tip, not evidence of Explorer, Finder, native publication into either shell, or paired D1/D2.
 
 ## Operator-only local probes
 
@@ -31,6 +31,10 @@ $env:UNION_DRAG_PROBE = 'source'
 ```
 
 - **D1, local Windows half:** Open the printed `Destination` in Explorer and expose empty space in the folder beside the probe window. Press in the probe's client area, hold the primary button, drag into `Destination`, wait for the copy cursor, then release there. Do not hold modifiers. The probe starts from its own original press and calls `DoDragDrop` on an OLE STA with **only COPY**; release without the same last copy-capable window, Escape, conflicting button/modifier state, or an expired deadline cancels. `OLE_RECEIPT` and `OLE_EFFECT` report the API outcome, not proof of a copy. Require `DESTINATION_BYTES_MATCH SOURCE_BYTES_UNCHANGED`, and inspect the file and nested file in Explorer. On a separate invocation, repeat and press Escape over `Destination` before release: expect `CANCELLED_NO_DESTINATION_WRITE`, not a destination pass.
+
+**Operator evidence (`3cd1610`, Windows ARM64 union-baseline VM):** two targeted background source drags launched OLE and returned `OLE_RECEIPT=0x00040101 OLE_EFFECT=0 CANCELLED_NO_DESTINATION_WRITE`. The disposable destination stayed empty both times. These runs show cancellation, not a local D1 pass. They do not establish why OLE cancelled.
+
+For the diagnostic rerun, capture `OLE_RECEIPT` and the single `OLE_DIAGNOSTICS` line: saturated callback counts, last raw feedback effect, whether any Copy feedback was seen, whether the source asked OLE to drop, and the first cancellation reason. The diagnostic line contains no paths, coordinates, or window handles. Per the [OLE `DROPEFFECT` contract](https://learn.microsoft.com/en-us/windows/win32/com/dropeffect-constants), `SCROLL` is a feedback flag that can accompany Copy. The probe ignores only `SCROLL` when evaluating feedback; it still rejects Move, Link, mixed or unknown effects, rechecks the same target on release, and requires a final Copy receipt **and** matching destination bytes for a pass.
 
 ```powershell
 $env:UNION_DRAG_PROBE = 'portal'
@@ -66,7 +70,9 @@ target/drag-gate/union-drag-gate-macos promise
 
 The Mac `--test drag` selector compiles the runnable probe, checks its mapping without creating a window, and runs the isolated drag-board/file-promise test. The Windows package's `--test drag_gesture` selector runs the local gesture decisions without Windows UI. The Windows ARM64 `--test drag --no-run` selector cross-links the executable, including the ignored Explorer modes; it does not execute them. The real Finder/Explorer modes above were not run in this worktree.
 
-No local receipt authorizes a remote side effect. D1 still needs paired position-only authority tied to the currently displayed generation, plus a verified target and an explicit authenticated release. D2 still needs proof of portal ownership before ending the Windows gesture, and a live still-held Mac event to start the Finder drag without replay. The UF lane carries admission generation and offer ID, not either endpoint's native gesture serial. `DragCopy::release_source` reports verified staging only. These probes do not join the local halves or change the D1/D2 acceptance criteria.
+No local receipt authorizes a remote side effect. Drag-only `UD/1` carries the source serial, offer, normalized position, position-bound destination readiness, explicit release, cancellation, and native outcome on the existing optional paired file grant. The sender queues an explicit release only after a matching readiness receipt; `DragCopy::release_source` does not report staging or copying success. `progress()` distinguishes verified staging, and `take_outcome()` reports the destination's separately confirmed result. A live adapter must revoke the drag on leave, Escape, pause or disconnect and validate the still-owned gesture at the synchronous native effect boundary.
+
+D1 still needs to connect actual Finder drag callbacks and the displayed layout to a position-only Windows adapter, verify the live Explorer target, and apply the authenticated release without using ordinary input. D2 still needs to prove portal ownership before ending the Windows gesture and start AppKit with the still-held original Mac event, without replay. The local commands above remain the operator's next hardware checks; there is no paired acceptance command until those native adapters are wired. They do not join the local halves or change the D1/D2 acceptance criteria.
 
 ## Native gates still required
 

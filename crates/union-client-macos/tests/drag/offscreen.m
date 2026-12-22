@@ -1,5 +1,8 @@
 #import "../../native/drag.m"
 #include <assert.h>
+#include <dispatch/dispatch.h>
+#include <stdlib.h>
+#include <string.h>
 
 static NSError *writePromise(UnionDragSource *source, NSFilePromiseProvider *item, NSURL *destination) {
     __block unsigned completed = 0;
@@ -16,8 +19,37 @@ static NSError *writePromise(UnionDragSource *source, NSFilePromiseProvider *ite
     return result;
 }
 
+// Exercise the real promise adapter with roots verified by the Rust drag lane.
+// This helper has no NSApplication, window, drag session or pasteboard access.
+static int stagedProbe(const char *argv[]) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ _Exit(124); });
+    NSURL *file = [NSURL fileURLWithFileSystemRepresentation:argv[2] isDirectory:NO relativeToURL:nil];
+    NSURL *folder = [NSURL fileURLWithFileSystemRepresentation:argv[3] isDirectory:YES relativeToURL:nil];
+    NSURL *parent = [NSURL fileURLWithFileSystemRepresentation:argv[4] isDirectory:YES relativeToURL:nil];
+    UnionDragSource *source = [[UnionDragSource alloc] initWithStagedRoots:@[file, folder]];
+    assert(source.items.count == 2);
+    assert([source operationForContext:NSDraggingContextOutsideApplication] == NSDragOperationCopy);
+    puts("prepared");
+    fflush(stdout);
+    char command[16];
+    assert(fgets(command, sizeof(command), stdin));
+    BOOL commit = !strcmp(command, "commit\n");
+    assert(commit || !strcmp(command, "cancel\n"));
+    if (!commit) [source cancel];
+    for (NSFilePromiseProvider *item in source.items) {
+        NSString *name = [source filePromiseProvider:item fileNameForType:item.fileType];
+        NSURL *requested = [parent URLByAppendingPathComponent:name];
+        NSError *receipt = writePromise(source, item, requested);
+        assert(commit ? !receipt : receipt.code == ECANCELED);
+    }
+    puts(commit ? "copied" : "cancelled");
+    return 0;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
+        if (argc == 5 && !strcmp(argv[1], "--staged")) return stagedProbe(argv);
         assert(argc == 2);
         NSFileManager *fs = NSFileManager.defaultManager;
         NSURL *parent = [NSURL fileURLWithFileSystemRepresentation:argv[1] isDirectory:YES relativeToURL:nil];
