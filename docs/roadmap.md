@@ -81,51 +81,17 @@ rules out gaining access by simply elevating the viewer's host.
 is not a general remote-control entitlement. [Intune Remote Help's support matrix](https://learn.microsoft.com/en-us/intune/remote-help/plan#helper-and-client-modes)
 lists attended Windows elevation from a native Windows helper, not a Mac.
 
-**Companion trial:** A separately installed app is acceptable. Try the existing
-Moonlight/Sunshine pair first, where approved, because the operator has already
-used it for Windows consent. This is a manual switch between Mac apps, not
-embedded consent or a second transport in Union. Keep the companion independent:
-no shared credentials, automatic connection, prompt detection or automatic
-return. Neither program is required for ordinary Union sessions.
+**Union is the only Mac interface.** A separately installed Windows component
+is acceptable. Switching to another remote desktop app, starting a second
+stream or requiring a second sign-in is not. Any proposed component must
+support the existing Windows 11 ARM64 console session, direct LAN operation
+and personal consent under unchanged policy. No such integration is verified.
 
-First establish that the companion alone can reach the same desktop. Then
-pause Union input and text sharing, switch apps and verify that crossing Union
-does not regain control. After finishing in the companion, leave an ordinary
-app in front on Windows, end the companion stream and explicitly resume Union.
-Check both consent outcomes, input in each window, clipboard isolation, time
-away, and whether two streams contend for encoding or interrupt each other.
-A separate-app pass solves the lid workflow only, not in-viewer consent.
-
-**Other candidates:** Require a native Windows 11 ARM64 host, an Apple Silicon
-client, direct LAN operation, the existing console session and genuine consent
-under unchanged policy. Verify work-device approval and licensing first.
-
-- TeamViewer documents [native Windows ARM and macOS support](https://www.teamviewer.com/en/global/support/knowledge-base/teamviewer-remote/download-and-installation/supported-operating-systems-for-teamviewer-remote/),
-  [LAN operation](https://www.teamviewer.com/en/global/support/knowledge-base/teamviewer-remote/remote-control/use-teamviewer-remote-in-lan/)
-  and [UAC via Windows authentication](https://www.teamviewer.com/en/global/support/knowledge-base/teamviewer-remote/remote-control/control-uac-during-a-teamviewer-session/)
-  separately. That does not verify the combined workflow without an additional
-  administrator sign-in.
-
-- [AnyDesk documents installed Windows UAC interaction](https://support.anydesk.com/docs/administrative-privileges-and-elevation-uac).
-  Its [platform list](https://support.anydesk.com/docs/supported-operating-systems)
-  includes Windows 11 and macOS but does not establish native Windows ARM64
-  support or an embeddable Mac viewer. This is a comparison, not an integration.
-- [RealVNC's OEM SDK](https://www.realvnc.com/en/realvnc-oem-solutions/)
-  advertises embedding and offline connectivity. Its [desktop product matrix](https://help.realvnc.com/hc/en-us/articles/27017327188765-Supported-Platforms-for-RealVNC-Connect-v8)
-  does not establish the SDK's ARM64 host or consent support. Require explicit
-  vendor confirmation of both before selecting it.
-
-Test an approved candidate on the ARM64 VM with a human operator. The VM
-console is for observing the result, not answering the prompt. Reject any
-option that requires a second login, a policy change or automatic consent.
-Verify both outcomes, disconnect while paused and no stale input on return.
-Only a separate closed-lid Surface test can establish target hardware support.
-
-If a separate physical console is acceptable, a [USB/HDMI KVM with a Mac app](https://docs.openterface.com/products/minikvm/features/)
-does not need a Windows agent. It is not an in-Union solution: the standard
-Mini-KVM outputs at most 1080p30 and the additional display conflicts with
-Union's single-internal-panel check. Verify the closed-lid display route and
-device policy before considering hardware.
+Test on the ARM64 VM first. The operator must read and answer the genuine
+prompt in Union, not through the hypervisor console. Verify both outcomes,
+switching between ordinary and elevated apps, and disconnecting while paused
+without replaying input. Repeat on the Surface with its lid closed before
+claiming success.
 
 ## Evidence and next decision
 

@@ -55,8 +55,7 @@
 @end
 
 @interface PauseInput : HoverInput
-@property unsigned entries, launches;
-@property BOOL admitEntry;
+@property unsigned entries;
 @end
 @implementation PauseInput
 - (void)sample {
@@ -65,16 +64,7 @@
     if (self.inside && window.keyWindow)
         [self offerClickAt:shownAt stamp:(UnionFocusStamp){0} content:view.bounds];
 }
-- (void)openMoonlight { ++_launches; }
-- (BOOL)neutralRearm:(NSEventModifierFlags)flags { return !flags && [self keyboardIdle]; }
-- (void)enter {
-    ++_entries;
-    if (_admitEntry) {
-        focus.episode++;
-        focus.phase = ImageActivating;
-        focus.deadline = 1;
-    }
-}
+- (void)enter { ++_entries; } // Never activate a real application in this test.
 @end
 
 // Exercise the actual input owner and detached layers without NSApplication.
@@ -413,68 +403,6 @@ static void test_desktop_pause(void) {
     check(input->focus.phase == ImagePaused && !batch.owned && !app.yieldedTo,
           "the local escape chord wins over desktop recovery and an explicit click");
 
-    // A companion handoff is sticky even when another Mac app covers the
-    // viewer, the pointer crosses it, or Windows changes desktops again.
-    input->focus.phase = ImageOwned;
-    input->ready = input->focus.episode;
-    keyboard.acceptingKeys = YES;
-    [input append:(ImageEvent){.kind = 7}];
-    [input pauseForAnotherApp:nil];
-    check(!input->ready && !input->batch.count && !keyboard.acceptingKeys && input->batch.pauseCut,
-          "handoff drops pending clicks and cuts keyboard and clipboard authority");
-    [input observePauseAt:NSMakePoint(1, 2) outside:YES];
-    [input observePauseAt:NSMakePoint(2, 3) outside:YES];
-    turn(1, @[down, up, move]);
-    check(!batch.owned && input->focus.phase == ImagePaused && input.entries == 1 &&
-          input->handoffNotice.superlayer == keyboard.backing && batch.pauseCut,
-          "crossing and clicking during a handoff cannot take control back");
-    turn(4, @[]);
-    [input rearmControl:nil];
-    check(!input->rearmUntil && input->handoffNotice, "no companion rearm through the desktop mask");
-    turn(1, @[]);
-    reveal();
-    turn(1, @[move, down, up]);
-    check(!batch.owned && !input->awaitingDesktopEntry && input->focus.phase == ImagePaused &&
-          input->handoffNotice && !input->handoffNotice.hidden, "desktop reveal preserves explicit handoff");
-    [input rearmControl:nil];
-    move.timestamp = input->shownAt - 1;
-    turn(1, @[move]);
-    check(input->rearmUntil && input->handoffNotice && !batch.owned,
-          "a pre-menu move cannot consume a deliberate rearm");
-    [input invalidateMapping];
-    check(!input->rearmUntil && input->handoffNotice, "remapping cancels rearm, not the pause");
-    p.liveMenu = (id)[NSObject new];
-    app.active = YES;
-    [input pauseForMoonlight:nil];
-    turn(4, @[]);
-    check(batch.pauseCut && !input.launches, "return clipboard and input cut before opening the companion");
-    turn(4, @[]);
-    turn(4, @[]);
-    check(input.launches == 1 && !batch.owned, "one local request opens at most once during the mask");
-    turn(1, @[]);
-    reveal();
-    [input pauseForMoonlight:nil];
-    turn(1, @[]);
-    app.active = NO;
-    turn(1, @[]);
-    app.active = YES;
-    turn(1, @[]);
-    check(input.launches == 1 && input->handoffNotice, "lost focus cancels launch, not the pause");
-    [input rearmControl:nil];
-    move.timestamp = input->shownAt + 0.1;
-    move.deltaX = 0;
-    turn(1, @[move]);
-    check(input->handoffNotice && input->rearmUntil && !batch.owned, "stationary move does not arm control");
-    move.deltaX = 2;
-    turn(1, @[move]);
-    check(input->handoffNotice && !input->rearmUntil && !batch.owned, "failed activation stays paused");
-    input.admitEntry = YES;
-    [input rearmControl:nil];
-    move.timestamp = input->shownAt + 0.1;
-    turn(1, @[move]);
-    check(batch.owned == 10 && !input->handoffNotice && !batch.count && !batch.resumed,
-          "only a deliberate fresh move requests a new grant without sending the motion");
-    [input pauseForAnotherApp:nil];
     FocusTestEvent *close = focus_test_event(p.window, NSEventTypeKeyDown, NSEventModifierFlagCommand, NO);
     close.physicalKey = kVK_ANSI_W;
     app.duringSend = ^(NSEvent *event) { if (event == (id)close) window.visible = NO; };

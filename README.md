@@ -151,17 +151,14 @@ not Windows grants.
 stops accepting input (for example, when a UAC prompt appears), the
 interactive host suspends capture and input. The matched Mac viewer covers
 the picture with a pause message, even when the pointer is outside the
-window. Handle the prompt on the Surface or use a separately approved
-console. **Display → Pause for Another App** keeps Union input and text
-sharing paused across the return. Union does not display or control the
-secure desktop. Leave UAC enabled.
+window. Handle the prompt **on the Surface**. Union
+does not display or control the secure desktop. Leave UAC enabled.
 
 The trial clock keeps running. Once the original desktop returns and a
 fresh picture appears, move the mouse inside the already focused picture
 or click once to request control. A stationary pointer never resumes input.
-If focus changed, move out and back in. If you paused for another app,
-choose **Display → Resume Control on Next Move** first. Wait for green
-before clicking or typing. The old grant cannot resume automatically. Test with an ordinary
+If focus changed, move out and back in. Wait for green before clicking or
+typing. The old grant cannot resume automatically. Test with an ordinary
 window such as Notepad; an elevated app can reject ordinary Windows input.
 The trial report separates requests, grants and input frames sent after
 the last desktop pause. Compare with Windows `inserted_after_return`;
@@ -360,15 +357,6 @@ Fit, Command–2 for Pixel Perfect and Command–3 for Sharper Fit):
   mouse movement. After Control–Option–Escape,
   leave and re-enter or choose **Resume Control on Next Move** and move over
   the picture within five seconds with all buttons and modifiers released.
-- **Display → Pause for Another App** keeps the video session open but
-  stops Union input and clipboard sharing, even if you cross the picture
-  again. With Moonlight installed in `/Applications`, **Pause and Open
-  Moonlight** also opens that app locally. Connect separately if authorized.
-  Union does not send it an address, credentials or input, and cannot
-  display or answer Windows consent prompts. End the other stream with an
-  ordinary Windows app in front. With live video back, focus Union, choose
-  **Display → Resume Control on Next Move**, move inside the picture within
-  five seconds and wait for green. Make a fresh copy to share text.
 - **Union → Toggle Window Chrome** changes between bordered and borderless.
   In the interactive viewer, Fit and Sharper Fit trim unused space from
   the selected half once the desktop size is known. Toggling the title
