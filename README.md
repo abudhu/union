@@ -260,8 +260,9 @@ Windows or policy blocks it, stop. Do not change protections to continue.
    IPv4) and `pin` (64 hex digits). It grants no permissions.
    The verified public certificate and connection are saved locally. Subsequent
    launches do not need Downloads or the share. **Connection details** shows
-   the pin and report destination; **Forget this Mac** clears the cached peer
-   and video settings, not your original certificates or reports.
+   the pin and report destination. **Forget this Mac** on the connection card
+   clears the cached peer and video settings, not your original certificates
+   or reports.
 3. With only the built-in panel active and no sensitive content visible,
    choose H.264 or HEVC (H.265 Main), 12/16/24 Mbps and 30/60 fps. The
    launcher defaults to H.264, 24 Mbps, 60 fps. These settings stay fixed
@@ -275,7 +276,12 @@ Windows or policy blocks it, stop. Do not change protections to continue.
    Wait for **Waiting for Mac**
    before connecting in Union.app. A paired Mac can control the entire desktop.
 4. **Stop sharing** or close the Windows window to end the group. Minimizing is not
-   stopping. Click the Union notification icon to restore the window. Each
+   stopping. The title bar and notification-area tooltip distinguish waiting,
+   sharing, saving and stopping. Click the Union notification icon, or focus it
+   with **Windows–B** and press Enter, to restore the window. In Union, press Alt
+   to show access keys: **S** reviews or stops sharing, **P** chooses a profile,
+   **D** opens connection details and **F** reviews forgetting the saved Mac.
+   Forget is available only when sharing is off and there are saved files. Each
    clean Mac disconnect permits another connection within two minutes, up to
    eight sessions per Windows approval. Each needs fresh approval on the Mac.
    A failed session or report save stops the group. Check any unconfirmed exit
@@ -308,6 +314,15 @@ packaged Windows fingerprint pinned. Changes are remembered only after
 admission; resetting returns to the packaged peer. The toolbar includes session
 details and report location. On macOS 26 and later, AppKit supplies Liquid
 Glass for session controls, never over the remote picture.
+
+The macOS menu bar shows Union's connection state and Windows address.
+Choose **Connect…** (or **Reconnect…** for a previously used pairing) to
+open the same confirmation as the launcher; nothing connects until you
+confirm. **Disconnect** also works while Union is connecting. The launcher
+steps aside when a viewer is admitted. Use **Open Launcher** from the menu
+bar, or click Union in the Dock, to see it again. Closing the launcher does
+not close the viewer or quit Union. Choose **Quit Union** from the menu bar
+to quit the launcher and disconnect its viewer.
 
 ### Supervised desktop sessions
 
@@ -467,7 +482,11 @@ opening a viewer or capturing a desktop, run
 `cargo test --offline --locked --manifest-path crates/union-client-macos/Cargo.toml --test native_exception_cleanup -- --ignored --exact metal_sharper_fit --nocapture`.
 This checks offscreen rendering, not window presentation or input latency.
 
-`apps/macos/package.sh check` checks launcher logic without opening a viewer.
+`apps/macos/package.sh check` checks the launcher with offscreen AppKit and
+an offline child process; it does not open the remote viewer.
+`dotnet run --project apps/windows/checks/LauncherChecks.csproj` checks
+Windows launcher state and tray callback decoding without starting WinUI
+or the host. Set `DOTNET_ROLL_FORWARD=Major` if only a newer runtime is installed.
 `apps/macos/package.sh build PATH/union-client-macos EXPECTED_SHA256 OUTPUT_DIRECTORY`
 packages a verified Apple Silicon release in a new `Union.app`.
 For a **local test build only**, append `--interactive-test PEER_JSON`.

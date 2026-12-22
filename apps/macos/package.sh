@@ -11,7 +11,7 @@ Usage:
   apps/macos/package.sh check
   apps/macos/package.sh build PATH/union-client-macos EXPECTED_SHA256 OUTPUT_DIRECTORY [--interactive-test PEER_JSON | --interactive-desktop PEER_JSON]
 
-check: lint the script/plist, type-check AppKit and run offline logic and child IPC checks.
+check: lint the script/plist, type-check AppKit and run offline launcher and child IPC checks.
 build: package an already validated Apple Silicon client, preserving its ad-hoc signature.
        Supply the lowercase SHA-256 from validation. OUTPUT_DIRECTORY/Union.app must not exist.
        Both interactive options embed public peer settings from a JSON file. Keep this app local.
@@ -46,7 +46,7 @@ if [ "$1" = check ]; then
     trap 'rm -rf "$stage"' EXIT
     compile -typecheck "$src/Union.swift"
     xcrun --sdk macosx swiftc -typecheck "$src/../icon.swift"
-    compile "$src/Checks.swift" -o "$stage/checks"
+    compile -D LAUNCHER_CHECKS "$src/Union.swift" "$src/Checks.swift" -o "$stage/checks"
     "$stage/checks"
     exit 0
 fi

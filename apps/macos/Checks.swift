@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-// Standalone checks. No preferences domain, app, Keychain or LAN access.
+// Standalone checks. AppKit launcher surfaces stay offscreen; no real preferences, Keychain or LAN access.
 @main
 @MainActor
 struct Checks {
@@ -311,7 +311,7 @@ struct Checks {
         }
 
         let run = try Lifecycle(peer)
-        withExtendedLifetime(run) { dispatchMain() }
+        withExtendedLifetime(run) { RunLoop.main.run() }
     }
 
     static func checkSelection(_ peer: Peer, packaged: Peer, desktop: LauncherPreset, trial: LauncherPreset) {
@@ -410,10 +410,12 @@ struct Checks {
 
     @MainActor
     final class Lifecycle {
+        private let launcher: Union
         private var viewer: Viewer?
         private var admitted = false
 
         init(_ peer: Peer) throws {
+            launcher = Union.checkOfflineLauncher(peer)
             try start(peer, build: .trial, request: Checks.both)
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { fatalError("Child IPC timeout") }
         }
@@ -426,21 +428,24 @@ struct Checks {
                 case .admitted:
                     precondition(!admitted)
                     admitted = true
-                    viewer?.stop()
-                    viewer?.stop()
-                case .ended(.disconnected(let summary)):
+                    launcher.checkOfflineAdmission(peer, request, quit: build == .desktop)
+                    viewer?.stop() // A second stop must remain harmless.
+                case .ended(let outcome):
+                    guard case .disconnected(let summary) = outcome else { fatalError("Expected clean disconnect: \(outcome)") }
                     precondition(admitted && viewer?.stopping == true)
+                    launcher.checkOfflineEnd(outcome)
                     if build == .trial {
                         precondition(summary == Checks.shared + "\n1 enqueued")
                         try! start(peer, build: .desktop, request: SessionRequest(.control))
                         return
                     }
                     precondition(summary == "1 enqueued")
-                    print("Union offline launcher checks passed")
+                    print("Union offline launcher checks passed (offscreen AppKit and child IPC)")
                     exit(0)
                 default: fatalError("Unexpected viewer lifecycle")
                 }
             }
+            launcher.checkOfflineConnecting(viewer!)
         }
     }
 }

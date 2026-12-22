@@ -1,5 +1,6 @@
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media;
@@ -19,7 +20,8 @@ internal sealed partial class DesktopWindow : Window
     private readonly ToggleSwitch clipboard;
     private readonly Expander details, video;
     private Snapshot? current;
-    private bool waiting, closed;
+    private SavedPeer peer = SavedPeer.Empty;
+    private bool waiting, stopRequested, closed;
     private ContentDialog? dialog;
     private static readonly int[] Rates = [12, 16, 24];
 
@@ -40,11 +42,19 @@ internal sealed partial class DesktopWindow : Window
         video = Find<Expander>("Video");
         // Expanding fires before the new controls contribute to the scroll extent.
         foreach (var section in new[] { details, video })
+        {
             section.SizeChanged += (_, e) =>
             {
                 if (section.IsExpanded && e.NewSize.Height > e.PreviousSize.Height)
                     section.StartBringIntoView();
             };
+            section.AccessKeyInvoked += (_, e) =>
+            {
+                if (!section.IsEnabled) return;
+                section.IsExpanded = !section.IsExpanded;
+                e.Handled = true;
+            };
+        }
         codec = Find<ComboBox>("Codec");
         bitrate = Find<ComboBox>("Rate");
         frames = Find<ComboBox>("Fps");
@@ -53,15 +63,20 @@ internal sealed partial class DesktopWindow : Window
         import.Click += async (_, _) => await ChooseProfile();
         forget.Click += async (_, _) =>
         {
-            if (await Confirm("Forget this Mac?", "Remove the saved connection, cached public certificate and video preferences on this PC. Original certificates and reports stay in place.", "Forget"))
+            var before = current;
+            if (before?.State != "idle" || waiting || !peer.HasFiles) return;
+            var (title, accept) = peer.Verified ? ("Forget this Mac?", "Forget") : ("Clear saved files?", "Clear files");
+            if (await Confirm(title, "Remove the saved connection, cached public certificate and video preferences on this PC. Original certificates and reports stay in place.", accept)
+                && ReferenceEquals(current, before))
                 await Send(new { op = "forget" });
         };
         action.Click += async (_, _) =>
         {
+            if (!action.IsEnabled) return;
             if (current?.State == "idle")
                 await Send(new { op = "review", codec = codec.SelectedIndex == 0 ? "h264" : "hevc",
                     mbps = Rates[bitrate.SelectedIndex], fps = frames.SelectedIndex == 0 ? 30 : 60, clipboard = clipboard.IsOn });
-            else await Send(new { op = "stop" });
+            else await Send(new { op = "stop" }, stop: true);
         };
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
         tray = new Tray(hwnd, icon, () =>
@@ -80,7 +95,7 @@ internal sealed partial class DesktopWindow : Window
             controller.Dispose();
             tray.Dispose();
         };
-        EnableActions();
+        DisplayStatus(SharingStatus.From(null));
         root.Loaded += Loaded;
     }
 
@@ -103,7 +118,7 @@ internal sealed partial class DesktopWindow : Window
     {
         if (waiting || current?.State != "idle") return;
         waiting = true;
-        EnableActions();
+        EnableActions(SharingStatus.From(current));
         string? path = null;
         try
         {
@@ -115,7 +130,7 @@ internal sealed partial class DesktopWindow : Window
         waiting = false;
         if (closed || current?.State != "idle") return;
         if (path != null) await Send(new { op = "import", path });
-        else EnableActions();
+        else EnableActions(SharingStatus.From(current));
     }
 
     private async Task<bool> Confirm(string title, string text, string accept)
@@ -142,20 +157,40 @@ internal sealed partial class DesktopWindow : Window
             await Send(new { op = approved ? (pairing ? "accept" : "start") : "cancel" });
     }
 
-    private async Task Send(object command)
+    private async Task Send(object command, bool stop = false)
     {
         if (closed || current == null || waiting) return;
         waiting = true;
-        EnableActions();
+        stopRequested = stop;
+        DisplayStatus(stop ? SharingStatus.Stopping : SharingStatus.From(current));
         if (!await controller.Send(command) && !closed && current != null)
             Lost("Could not send the request. Close Union and reopen it.");
     }
 
-    private void EnableActions()
+    private void EnableActions(SharingStatus status)
     {
-        bool idle = !waiting && current?.State == "idle";
-        import.IsEnabled = forget.IsEnabled = clipboard.IsEnabled = video.IsEnabled = idle;
-        action.IsEnabled = idle && current!.Mac.Length > 0 || !waiting && current?.State is "ready" or "starting" or "connected" or "saving";
+        bool editable = !waiting && status.CanEdit;
+        import.IsEnabled = editable;
+        forget.IsEnabled = editable && peer.HasFiles;
+        clipboard.IsEnabled = video.IsEnabled = editable && peer.Verified;
+        action.IsEnabled = !waiting && (status.CanStop || editable && peer.Verified);
+    }
+
+    private void DisplayStatus(SharingStatus status)
+    {
+        var headline = Find<TextBlock>("Status");
+        if (headline.Text != status.Title)
+        {
+            headline.Text = status.Title;
+            if (AutomationPeer.ListenerExists(AutomationEvents.LiveRegionChanged))
+                FrameworkElementAutomationPeer.CreatePeerForElement(headline)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+        }
+        Title = status.WindowTitle;
+        tray.Update(Title);
+        Find<FontIcon>("StatusIcon").Glyph = status.Glyph;
+        Label("Scope", status.CanStop ? $"{status.Scope}. Sessions left: {current!.Remaining}." : status.Scope);
+        action.Content = status.Action;
+        EnableActions(status);
     }
 
     private void Lost(string message)
@@ -163,59 +198,46 @@ internal sealed partial class DesktopWindow : Window
         bool mayBeSharing = current?.State is "starting" or "ready" or "connected" or "saving" or "stopping"
             || (waiting && current?.State == "review");
         current = null;
+        stopRequested = false;
         dialog?.Hide();
         controller.Dispose();
-        EnableActions();
+        DisplayStatus(SharingStatus.Unavailable(mayBeSharing));
         details.IsExpanded = video.IsExpanded = clipboard.IsOn = false;
-        details.Visibility = Visibility.Collapsed;
+        details.Visibility = forget.Visibility = Visibility.Collapsed;
         Find<Border>("ClipboardCard").Visibility = Visibility.Collapsed;
         Label("Peer", "Connection unavailable");
         Label("Address", "");
         Label("Pin", "");
         Label("Reports", "");
-        Label("Scope", mayBeSharing ? "Host shutdown not confirmed" : "Controller unavailable");
         import.Content = "Choose profile";
-        action.Content = "Unavailable";
-        Label("Status", "Controller unavailable");
         Label("DetailText", mayBeSharing
             ? "Check Task Manager for union-host.exe and check the keyboard and mouse before reopening Union."
             : message);
         Find<ScrollViewer>("Page").ChangeView(null, 0, null, true);
-        tray.Update("Controller unavailable");
     }
 
     private void Render(Snapshot snapshot)
     {
         if (snapshot.State == "fatal") { Lost(snapshot.Message); return; }
         current = snapshot;
-        waiting = false;
-        var idle = snapshot.State == "idle";
-        var paired = snapshot.Mac.Length > 0;
-        var status = snapshot.State switch
-        {
-            "import" => "Confirm Mac", "review" => "Review sharing", "starting" => "Starting…", "ready" => "Waiting for Mac",
-            "connected" => "Sharing with Mac", "saving" => "Saving report…", "stopping" => "Stopping…",
-            _ => "Sharing is off"
-        };
-        Label("Status", status);
-        tray.Update(status);
+        stopRequested = SharingStatus.StopPending(snapshot, stopRequested);
+        waiting = stopRequested;
+        peer = peer.Update(snapshot);
         bool reviewing = snapshot.State is "import" or "review";
-        Label("DetailText", reviewing ? "Sharing is off." : snapshot.Message);
-        Label("Peer", paired ? $"Mac  ·  {snapshot.Mac}" : "Connect a Mac");
-        Label("Address", paired ? $"This PC: {snapshot.Bind}" : "Use the Mac certificate in Downloads.");
-        Label("Pin", paired ? snapshot.Pin : "No verified Mac. Clear the saved files or import a profile.");
-        Label("Reports", snapshot.Reports.Length == 0 ? "Local only" : snapshot.Reports);
-        Label("Scope", idle || reviewing ? "This display, keyboard and mouse" : $"{snapshot.Remaining} sessions including this one");
-        details.Visibility = snapshot.Saved ? Visibility.Visible : Visibility.Collapsed;
-        if (!snapshot.Saved) details.IsExpanded = false;
-        forget.Content = paired ? "Forget this Mac" : "Clear saved files";
-        import.Content = paired ? "Change" : "Choose profile";
-        action.Content = idle || reviewing ? "Review sharing" : "Stop sharing";
+        Label("DetailText", reviewing ? "Confirm or cancel in the dialog." : snapshot.Message);
+        Label("Peer", peer.Title);
+        Label("Address", peer.Address);
+        Label("Pin", peer.Fingerprint);
+        Label("Reports", peer.Reports);
+        details.Visibility = forget.Visibility = peer.HasFiles ? Visibility.Visible : Visibility.Collapsed;
+        if (!peer.HasFiles) details.IsExpanded = false;
+        forget.Content = peer.Forget;
+        import.Content = peer.Import;
         clipboard.IsOn = snapshot.Clipboard;
         codec.SelectedIndex = snapshot.Codec == "hevc" ? 1 : 0;
         bitrate.SelectedIndex = Array.IndexOf(Rates, snapshot.Mbps);
         frames.SelectedIndex = snapshot.Fps == 30 ? 0 : 1;
-        EnableActions();
+        DisplayStatus(stopRequested ? SharingStatus.Stopping : SharingStatus.From(snapshot));
         if (reviewing) _ = Review(snapshot);
     }
 }
