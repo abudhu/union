@@ -289,19 +289,23 @@ Windows or policy blocks it, stop. Do not change protections to continue.
    apps**. Per-user files and existing pairing credentials are not removed.
 
 To package on a build machine, use the [ARM64 cross-build environment](docs/validation/windows-cross-build.md#rebuild-from-reviewed-source)
-with `--bins`. Put `union-desktop.exe` and `union-host.exe` in a fresh
-`PAYLOAD_DIR`. On macOS with Xcode, a .NET 10 or newer SDK and NuGet access,
-run from the repo root:
+with `--bins`. When cross-building from macOS, add
+`--config 'profile.release.build-override.strip="none"'` to keep the host
+procedural macros loadable. Put `union-desktop.exe` and `union-host.exe` in a
+fresh `PAYLOAD_DIR`. On macOS with Xcode, a .NET 10 or newer SDK and NuGet
+access, run from the repo root:
 
 ```sh
 xcrun --sdk macosx swift apps/icon.swift target/branding
 dotnet publish apps/windows/Union.csproj --artifacts-path target/windows-dotnet -c Release -o PAYLOAD_DIR/UI
 cargo test --locked --manifest-path tools/union-msi/Cargo.toml --test package
-cargo run --locked --manifest-path tools/union-msi/Cargo.toml -- PAYLOAD_DIR Union-Setup-arm64.msi
+cargo run --locked --release --manifest-path tools/union-msi/Cargo.toml -- PAYLOAD_DIR Union-Setup-arm64.msi
 ```
 
-Use a new output file. Increment the three-part package version for each
-released upgrade. Keep the profile separate from the MSI.
+Use a new output file. This command builds an unsigned development MSI, not
+an approved release. Keep the profile separate from the MSI. See
+[Package and verify Union releases](docs/packaging.md) for signing, ARM64
+MSI upgrade checks and the manual update workflow.
 
 On the Mac, **Change…** opens the pairing editor. A desktop build keeps its
 packaged Windows fingerprint pinned. Changes are remembered only after
@@ -469,7 +473,9 @@ This checks offscreen rendering, not window presentation or input latency.
 
 `apps/macos/package.sh check` checks launcher logic without opening a viewer.
 `apps/macos/package.sh build PATH/union-client-macos EXPECTED_SHA256 OUTPUT_DIRECTORY`
-packages a verified Apple Silicon release in a new `Union.app`.
+packages a validated Apple Silicon client into an **ad-hoc development app**.
+For Developer ID signing, notarization requirements and manual updates, see
+[Package and verify Union releases](docs/packaging.md).
 For a **local test build only**, append `--interactive-test PEER_JSON`.
 The JSON file contains string fields `host`, `port`, `local`, `certificate`
 (absolute path to the Windows public certificate), `pin` (independently
