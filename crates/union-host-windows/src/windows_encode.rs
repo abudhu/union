@@ -362,7 +362,7 @@ fn aligned_buffer(size: u32, alignment: u32) -> Result<IMFMediaBuffer> {
 }
 
 enum InputPixels<'a> {
-    Nv12(&'a [u8]),
+    Packed(&'a [u8]),
     Capture(&'a MappedBgraRows<'a>),
 }
 
@@ -373,7 +373,7 @@ fn input_info(transform: &IMFTransform, id: u32, length: usize) -> Result<MFT_IN
     })?;
     if info.cbSize as usize > length {
         return Err(unexpected(
-            "MFT requires larger input layout than tightly packed NV12; probe does not invent padding pixels",
+            "MFT requires larger input layout than the packed input; probe does not invent padding pixels",
         ));
     }
     Ok(info)
@@ -388,7 +388,7 @@ fn input_sample(
     errors: &mut Vec<String>,
 ) -> Result<IMFSample> {
     let length = match &pixels {
-        InputPixels::Nv12(bytes) => bytes.len(),
+        InputPixels::Packed(bytes) => bytes.len(),
         InputPixels::Capture(rows) => rows.layout.nv12_len(),
     };
     let info = input_info(transform, id, length)?;
@@ -411,7 +411,7 @@ fn input_sample(
         // at least `length` writable bytes. No read of uninitialized bytes;
         // expose a current length only after full initialization and Unlock.
         match pixels {
-            InputPixels::Nv12(bytes) => {
+            InputPixels::Packed(bytes) => {
                 unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), data, length) };
                 Ok(())
             }
@@ -886,7 +886,7 @@ fn encode_one(
     let sample = input_sample(
         transform,
         input_id,
-        InputPixels::Nv12(pixels),
+        InputPixels::Packed(pixels),
         (0, 10_000_000 / 30),
         false,
         &mut report.cleanup_errors,

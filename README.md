@@ -360,7 +360,13 @@ Use a new directory on a fixed local drive each time, not a share or
 redirected folder. The hardware-only encoder trials run in
 separate processes with a 45-second watchdog each. `windows.jsonl` records
 success or a reason per case. A failed case gives a nonzero final exit
-without discarding the others. Copy the **whole** results folder to the Mac
+without discarding the others. Both 16 Mbps HEVC rows also include a
+`system_memory_check`: a separate, single synthetic frame from CPU-packed
+NV12 or P010 into the hardware encoder, without the D3D manager. A nonempty
+output here is diagnostic only, not a successful GPU trial or a decoded
+picture. These checks never change the nine-case result. The two known
+Qualcomm encoders must retain CameraRecord through format negotiation.
+Copy the **whole** results folder to the Mac
 after the tool exits. Only synthesized pictures are encoded: no
 desktop capture, clipboard, pairing, input or Union network session.
 

@@ -202,10 +202,10 @@ fn enumerate_hardware_encoders<'owner>(
 
 #[cfg(target_arch = "aarch64")]
 pub(crate) fn benchmark(
-    codec: union_core::codec_bench::Codec,
-    mbps: u32,
+    trial: crate::codec_benchmark::Trial,
 ) -> std::result::Result<union_core::codec_bench::Encoded, String> {
     use union_core::codec_bench::{Codec, RATES};
+    let union_core::codec_bench::Case { codec, mbps } = trial.case();
 
     if !RATES.contains(&mbps) {
         return Err("unsupported benchmark bitrate".into());
@@ -224,7 +224,7 @@ pub(crate) fn benchmark(
             if list.count == 0 {
                 return Err(format!("no hardware {} encoder registered", codec.name()));
             }
-            encoder::stream_encoder::benchmark(&list, codec, output, mbps * 1_000_000)
+            encoder::stream_encoder::benchmark(&list, trial, output)
         });
     match (result, mf.close()) {
         (result, Ok(())) => result,

@@ -7,6 +7,7 @@ use super::{
     input_info, output_event, preflight_output_sample, prepare_transform, set_camera_record,
     unexpected, unsupported, verify_camera_record, wait,
 };
+use crate::codec_benchmark::{Trial, expand_p010, sample_size};
 use std::time::Instant;
 use union_core::codec_bench::{
     Codec, Encoded, FPS, FRAMES, Frame, HEIGHT, MAX_CASE, MAX_FRAME, MAX_HEADER, WIDTH, render,
@@ -28,10 +29,10 @@ const _: () = assert!(VIDEO.rate as usize == FPS && codec::MAX_CONFIG_BYTES == M
 
 pub(in crate::windows_probe) fn run(
     activations: &Activations<'_>,
-    codec: Codec,
+    trial: Trial,
     output: GUID,
-    bitrate: u32,
 ) -> std::result::Result<Encoded, String> {
+    let codec = trial.case().codec;
     let mut evidence = EncoderEvidence::default();
     let mut active = ActiveEncoder::activate(activations, &mut evidence.clsid)
         .map_err(|error| format!("activate hardware MFT: {error}"))?;
@@ -47,11 +48,15 @@ pub(in crate::windows_probe) fn run(
             Codec::Hevc => eAVEncH265VProfile_Main_420_8.0,
             Codec::Main10 => eAVEncH265VProfile_Main_420_10.0,
         } as u32,
-        bitrate,
+        bitrate: trial.case().mbps * 1_000_000,
     };
     // Drop the event reader and every sample before flushing and detaching.
-    let result = encode(&mut active, format, &mut evidence)
-        .map_err(|error| format!("hardware MFT {:?}: {error}", active.clsid));
+    let result = encode(&mut active, format, trial, &mut evidence).map_err(|error| {
+        format!(
+            "hardware MFT {:?}, camera_record_verified={}: {error}",
+            active.clsid, evidence.camera_record_verified
+        )
+    });
     active.close(&mut evidence.cleanup_errors);
     if evidence.cleanup_errors.is_empty() {
         result
@@ -112,11 +117,21 @@ impl Format {
         VIDEO.check(&current, &self.input)?;
         // As in the live GPU path, linear stride and size are not the pitch
         // of a DXGI surface. Validate each allocator texture in GpuInput.
-        active
-            .gpu
-            .as_mut()
-            .expect("attached GPU")
-            .initialize(&current)
+        if let Some(gpu) = &mut active.gpu {
+            gpu.initialize(&current)?;
+        } else {
+            let stride = api("system memory MF_MT_DEFAULT_STRIDE", unsafe {
+                current.GetUINT32(&MF_MT_DEFAULT_STRIDE)
+            })?;
+            let size = match unsafe { current.GetUINT32(&MF_MT_SAMPLE_SIZE) } {
+                Ok(size) => Some(size),
+                Err(e) if e.code() == MF_E_ATTRIBUTENOTFOUND => None,
+                Err(e) => return api("system memory MF_MT_SAMPLE_SIZE", Err(e)),
+            };
+            crate::codec_benchmark::check_packed_layout(stride, size, self.stride(), self.length())
+                .map_err(|message| unsupported(&message))?;
+        }
+        Ok(())
     }
 
     fn verify_output(&self, transform: &IMFTransform, id: u32) -> Result<IMFMediaType> {
@@ -139,9 +154,13 @@ impl Format {
     }
 }
 
-struct Pipeline {
+struct Upload {
     context: ID3D11DeviceContext,
     texture: ID3D11Texture2D,
+}
+
+struct Pipeline {
+    upload: Option<Upload>,
     events: IMFMediaEventGenerator,
     input: u32,
     output: u32,
@@ -149,8 +168,8 @@ struct Pipeline {
     flow: Flow,
 }
 
-impl Pipeline {
-    fn new(active: &mut ActiveEncoder, format: Format) -> Result<Self> {
+impl Upload {
+    fn new(active: &mut ActiveEncoder, format: &Format) -> Result<Self> {
         let mut device = None;
         let mut context = None;
         api("D3D11CreateDevice(HARDWARE)", unsafe {
@@ -200,10 +219,19 @@ impl Pipeline {
             VIDEO.rate,
             dxgi,
         )?);
+        Ok(Self { context, texture })
+    }
+}
+
+impl Pipeline {
+    fn new(active: &mut ActiveEncoder, format: Format, trial: Trial) -> Result<Self> {
+        let upload = match trial {
+            Trial::Dxgi(_) => Some(Upload::new(active, &format)?),
+            Trial::MemoryCheck(_) => None,
+        };
         let (events, input, output) = stream_ids(&active.transform)?;
         Ok(Self {
-            context,
-            texture,
+            upload,
             events,
             input,
             output,
@@ -240,26 +268,48 @@ impl Pipeline {
         let length = self.format.length();
         let start = Instant::now();
         let deadline = phase(start);
-        // SAFETY: render initialized all WIDTH * HEIGHT packed BGRA pixels;
-        // UpdateSubresource snapshots them before returning. The protected
-        // immediate context orders this upload and the subsequent GPU blit.
-        unsafe {
-            self.context.UpdateSubresource(
-                &self.texture,
-                0,
-                None,
-                bgra.as_ptr().cast(),
-                VIDEO.width * 4,
-                0,
-            );
-        }
-        input_info(&active.transform, self.input, length as usize)?;
-        let sample =
-            active
-                .gpu
-                .as_mut()
-                .expect("attached GPU")
-                .sample(&self.texture, length, timing)?;
+        let (sample, operation) = if let Some(upload) = &self.upload {
+            // SAFETY: render initialized all packed pixels. The protected
+            // immediate context orders this upload before the GPU blit.
+            unsafe {
+                upload.context.UpdateSubresource(
+                    &upload.texture,
+                    0,
+                    None,
+                    bgra.as_ptr().cast(),
+                    VIDEO.width * 4,
+                    0,
+                );
+            }
+            input_info(&active.transform, self.input, length as usize)?;
+            let gpu = active.gpu.as_mut().expect("attached GPU");
+            (
+                gpu.sample(&upload.texture, length, timing)?,
+                "ProcessInput(DXGI)",
+            )
+        } else {
+            // A separate hardware activation without a DXGI manager or
+            // allocator. Only this one-picture diagnostic uses CPU packing.
+            let layout =
+                codec::BgraLayout::packed(VIDEO.width, VIDEO.height).map_err(unexpected)?;
+            let mut pixels = codec::bgra_rows_to_nv12(layout, |i| bgra.get(layout.active_row(i)?))
+                .map_err(unexpected)?;
+            if self.format.input == MFVideoFormat_P010 {
+                expand_p010(&mut pixels);
+            }
+            if pixels.len() != length as usize {
+                return Err(unexpected("invalid memory input extent"));
+            }
+            let sample = super::input_sample(
+                &active.transform,
+                self.input,
+                super::InputPixels::Packed(&pixels),
+                timing,
+                false,
+                &mut evidence.cleanup_errors,
+            )?;
+            (sample, "ProcessInput(system memory)")
+        };
         let prepared = Instant::now();
         let mut budget = MAX_EVENTS_PER_PHASE;
         let output_id = self.output;
@@ -278,7 +328,7 @@ impl Pipeline {
         }
         pump.flow.submit(stamp).map_err(unsupported)?;
         let transform = &active.transform;
-        exact("ProcessInput(DXGI)", unsafe {
+        exact(operation, unsafe {
             (transform.vtable().ProcessInput)(transform.as_raw(), pump.input, sample.as_raw(), 0)
         })?;
         drop(sample);
@@ -315,10 +365,7 @@ impl Pipeline {
             Err(error) => return api("read output DTS", Err(error)),
         }
         let len = preflight_output_sample(sample, |bytes| {
-            if bytes > MAX_FRAME || bytes > remaining {
-                return Err(unsupported("compressed frame or case byte limit exceeded"));
-            }
-            Ok(())
+            sample_size(bytes, remaining).map_err(|message| unsupported(&message))
         })?;
         let data = copy_output_sample(sample, len, &mut evidence.cleanup_errors)?;
         pump.flow.complete_output();
@@ -339,6 +386,7 @@ fn phase(now: Instant) -> Deadline {
 fn encode(
     active: &mut ActiveEncoder,
     format: Format,
+    trial: Trial,
     evidence: &mut EncoderEvidence,
 ) -> Result<Encoded> {
     prepare_transform(&active.transform, &mut evidence.async_runtime)?;
@@ -346,13 +394,14 @@ fn encode(
     api("set MF_LOW_LATENCY", unsafe {
         attributes.SetUINT32(&MF_LOW_LATENCY, 1)
     })?;
-    let mut pipeline = Pipeline::new(active, format)?;
+    let mut pipeline = Pipeline::new(active, format, trial)?;
     let mut header = None;
     let clsid = active.clsid.to_u128();
-    // Mirror the live H.264 baseline's verified Qualcomm scenario only.
+    // Use the same verified scenario for the two known Qualcomm MFTs.
+    // Memory controls differ in input delivery, never in scenario policy.
     codec::start_stream_encoder(
         active,
-        pipeline.format.output == MFVideoFormat_H264,
+        codec::Scenario::Benchmark(trial.case().codec),
         clsid,
         |active| set_camera_record(&active.transform),
         |active| {
@@ -372,12 +421,19 @@ fn encode(
             Ok(())
         },
         |_, camera| verify_camera_record(camera, &mut evidence.cleanup_errors),
-        |active, _| active.start(),
+        |active, verified| {
+            evidence.camera_record_verified = verified;
+            active.start()
+        },
     )?;
     let mut bgra = vec![0; WIDTH * HEIGHT * 4];
-    let mut frames = Vec::with_capacity(FRAMES);
+    let count = match trial {
+        Trial::Dxgi(_) => FRAMES,
+        Trial::MemoryCheck(_) => 1,
+    };
+    let mut frames = Vec::with_capacity(count);
     let mut remaining = MAX_CASE - header.as_ref().map_or(0, Vec::len);
-    for index in 0..FRAMES {
+    for index in 0..count {
         render(index, &mut bgra);
         let (frame, current) = pipeline
             .frame(active, evidence, index, &bgra, remaining)
@@ -385,7 +441,7 @@ fn encode(
         remaining -= frame.data.len();
         // Some MFTs publish the sequence header only after the first output.
         // Strict ProcessOutput rejects stream changes or fragmented samples.
-        if (index == 0 || index + 1 == FRAMES)
+        if (index == 0 || index + 1 == count)
             && let Some(observed) = raw_header(&current)?
         {
             match &header {

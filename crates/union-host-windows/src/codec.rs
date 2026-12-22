@@ -460,6 +460,7 @@ impl EncodeState {
 }
 
 const SURFACE_QUALCOMM_H264_CLSID: u128 = 0x7790_EE16_08E3_426D_AADA_F967_7430_8EA1;
+const SURFACE_QUALCOMM_HEVC_CLSID: u128 = 0x5AAF_FE75_4EA4_424C_89E3_4A1E_3F9A_570D;
 
 pub fn validate_need_input_stream(
     encoder_clsid: u128,
@@ -507,18 +508,36 @@ pub fn validate_camera_record_readback(value: CameraRecordReadback) -> Result<()
     ))
 }
 
-/// Called after async unlock. Only the exact live candidate sets a property
-/// before media types and must verify it (including cleanup) before streaming.
+#[derive(Clone, Copy)]
+pub enum Scenario {
+    Default,
+    LiveH264,
+    Benchmark(union_core::codec_bench::Codec),
+}
+
+impl Scenario {
+    pub fn camera_record(self, clsid: u128) -> bool {
+        use union_core::codec_bench::Codec;
+        match self {
+            Self::Default => false,
+            Self::LiveH264 | Self::Benchmark(Codec::H264) => clsid == SURFACE_QUALCOMM_H264_CLSID,
+            Self::Benchmark(Codec::Hevc | Codec::Main10) => clsid == SURFACE_QUALCOMM_HEVC_CLSID,
+        }
+    }
+}
+
+/// Called after async unlock. Require exact, typed readback and cleanup
+/// after negotiating media types, before starting a targeted encoder.
 pub fn start_stream_encoder<T, P, E>(
     encoder: &mut T,
-    live: bool,
+    scenario: Scenario,
     activated_clsid: u128,
     set_camera: impl FnOnce(&mut T) -> Result<P, E>,
     set_types: impl FnOnce(&mut T) -> Result<(), E>,
     verify_camera: impl FnOnce(&mut T, P) -> Result<(), E>,
     start: impl FnOnce(&mut T, bool) -> Result<(), E>,
 ) -> Result<(), E> {
-    let camera = if live && activated_clsid == SURFACE_QUALCOMM_H264_CLSID {
+    let camera = if scenario.camera_record(activated_clsid) {
         Some(set_camera(encoder)?)
     } else {
         None
@@ -593,10 +612,10 @@ mod tests {
             require_camera_s_ok(step, status)
         }
 
-        fn start(&mut self, live: bool, clsid: u128) -> Result<(), String> {
+        fn start(&mut self, scenario: Scenario, clsid: u128) -> Result<(), String> {
             start_stream_encoder(
                 self,
-                live,
+                scenario,
                 clsid,
                 |encoder| {
                     for step in [
@@ -632,14 +651,18 @@ mod tests {
 
     #[test]
     fn camera_record_only_targets_live_exact_surface_and_verifies_before_streaming() {
-        for (live, clsid) in [(false, EXACT_SURFACE), (true, EXACT_SURFACE ^ 1)] {
+        for (mode, clsid) in [
+            (Scenario::Default, EXACT_SURFACE),
+            (Scenario::LiveH264, EXACT_SURFACE ^ 1),
+            (Scenario::LiveH264, SURFACE_QUALCOMM_HEVC_CLSID),
+        ] {
             let mut other = CameraRecordDouble::default();
-            assert_eq!(other.start(live, clsid), Ok(()));
+            assert_eq!(other.start(mode, clsid), Ok(()));
             assert_eq!(other.steps, ["media types", "streaming"]);
             assert_eq!(other.streaming, Some(false));
         }
         let mut surface = CameraRecordDouble::default();
-        assert_eq!(surface.start(true, EXACT_SURFACE), Ok(()));
+        assert_eq!(surface.start(Scenario::LiveH264, EXACT_SURFACE), Ok(()));
         assert_eq!(
             surface.steps,
             [
@@ -654,6 +677,33 @@ mod tests {
             ]
         );
         assert_eq!(surface.streaming, Some(true));
+    }
+
+    #[test]
+    fn benchmark_uses_verified_camera_record_for_matching_qualcomm_encoders_only() {
+        use union_core::codec_bench::Codec;
+        let hevc = 0x5AAF_FE75_4EA4_424C_89E3_4A1E_3F9A_570D;
+        for (codec, matching, wrong) in [
+            (Codec::H264, EXACT_SURFACE, hevc),
+            (Codec::Hevc, hevc, EXACT_SURFACE),
+            (Codec::Main10, hevc, EXACT_SURFACE),
+        ] {
+            let scenario = Scenario::Benchmark(codec);
+            for id in [wrong, matching ^ 1] {
+                let mut other = CameraRecordDouble::default();
+                other.start(scenario, id).unwrap();
+                assert_eq!(other.streaming, Some(false));
+            }
+            let mut surface = CameraRecordDouble::default();
+            surface.start(scenario, matching).unwrap();
+            assert_eq!(surface.streaming, Some(true));
+            let mut mismatch = CameraRecordDouble {
+                value: Some(CameraRecordReadback::Ui4(0)),
+                ..Default::default()
+            };
+            assert!(mismatch.start(scenario, matching).is_err());
+            assert_eq!(mismatch.streaming, None);
+        }
     }
 
     #[test]
@@ -681,7 +731,9 @@ mod tests {
                     fail_at: Some((step, status)),
                     ..Default::default()
                 };
-                let error = surface.start(true, EXACT_SURFACE).unwrap_err();
+                let error = surface
+                    .start(Scenario::LiveH264, EXACT_SURFACE)
+                    .unwrap_err();
                 assert!(error.contains(step), "{error}");
                 assert!(
                     error.contains(&format!("0x{:08X}", status as u32)),
@@ -707,7 +759,9 @@ mod tests {
                 value: Some(value),
                 ..Default::default()
             };
-            let error = surface.start(true, EXACT_SURFACE).unwrap_err();
+            let error = surface
+                .start(Scenario::LiveH264, EXACT_SURFACE)
+                .unwrap_err();
             assert!(error.contains("GetValue"), "{error}");
             assert!(error.contains(rejected), "{error}");
             assert!(surface.steps.ends_with(&["GetValue", "VariantClear"]));

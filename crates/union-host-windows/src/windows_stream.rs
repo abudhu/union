@@ -222,7 +222,11 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
             let verified = &mut evidence.camera_record_verified;
             codec::start_stream_encoder(
                 &mut this,
-                live.is_some(),
+                if live.is_some() {
+                    codec::Scenario::LiveH264
+                } else {
+                    codec::Scenario::Default
+                },
                 clsid,
                 |this| set_camera_record(&this.active.transform),
                 |this| this.negotiate_types(w, h),
@@ -556,7 +560,7 @@ impl HardwareEncoder<'_, '_> {
                 let sequence = self.flow.submit(stamp).map_err(unsupported)?;
                 let input = {
                     let _permit = admit_submission()?;
-                    self.make_input(InputPixels::Nv12(nv12), stamp, evidence)?
+                    self.make_input(InputPixels::Packed(nv12), stamp, evidence)?
                 };
                 deadline.remaining(Instant::now()).map_err(unexpected)?;
                 (input, stamp, sequence, budget)
