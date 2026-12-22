@@ -4,7 +4,9 @@
 
 Union is a lean native remote desktop: Windows 11 ARM64 host, Apple Silicon macOS client. The selected design and acceptance gates are in `.hermes/plans/2026-12-14_102846-lean-native-remote-desktop.md`.
 
-The runtime must not require Sunshine, RustDesk, RDP, a browser, a cloud service, FFmpeg, a game-streaming framework, a privileged Windows service, or a virtual display driver. Use native OS capture/codecs/UI. Development-only synthetic fixture generation is not a runtime dependency.
+The runtime must not require Sunshine, RustDesk, RDP, a browser, a cloud service, FFmpeg, a game-streaming framework, or a virtual display driver. Use native OS capture/codecs/UI. Development-only synthetic fixture generation is not a runtime dependency.
+
+An optional privileged Windows service is a design choice, not a product requirement. Keep ordinary streaming independent of it. The goal is for the operator to review and answer the genuine Windows consent prompt from the paired Mac with the Surface closed. See `docs/roadmap.md` for the acceptance criteria and what remains unverified.
 
 ## Current execution boundary
 
@@ -20,7 +22,7 @@ Phase A is capability validation, not a shipping remote-desktop application. Do 
 
 ## Safety
 
-- Ordinary user-session execution only. No driver installs, elevation, UAC bypass, security exclusions, firewall/power-policy changes, autostart, or deployment without separate authorization.
+- Run development checks unelevated by default. Require separate authorization for service installation, elevation, driver installs, security exclusions, firewall/power-policy changes, autostart or deployment. Keep UAC and the secure desktop enabled. Never bypass or automate consent.
 - Capture and native UI tests are opt-in. Do not silently capture the live desktop, access the live clipboard, inject input into arbitrary foreground apps, or send work data to another device.
 - Do not start network listeners or contact the work laptop just to validate local portable code.
 - Native callbacks must not unwind through FFI. Keep COM apartments and AppKit main-thread ownership correct; teardown must wait until callbacks are quiescent.

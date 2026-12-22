@@ -32,8 +32,15 @@ Teams runs on the Surface with the camera and microphone connected directly to i
 
 ### Top priority · genuine Windows consent with the Surface closed
 
-Separate three capabilities. A successful install, a visible elevated window, and
-control of that window are different results. [Windows restricts input across
+**Host decision:** An optional Windows service is in scope. Keep the current
+fast path for ordinary work. Do not run the whole network-facing host as
+SYSTEM. A separately installed, signed service may manage local session
+lifetime and revocation; it has no network listener, clipboard or permission
+to approve prompts. Installing it does not itself provide secure-desktop UI.
+[Windows isolates services from the interactive desktop](https://learn.microsoft.com/en-us/windows/win32/services/interactive-services).
+
+Validate three capabilities separately. A successful install, a visible elevated
+window and control of that window are different results. [Windows restricts input across
 integrity levels](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput);
 a returned count isn't proof the target processed an event.
 
@@ -73,10 +80,32 @@ rules out gaining access by simply elevating the viewer's host.
 [UIAccess](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-securityoverview)
 is not a general remote-control entitlement. [Intune Remote Help's support matrix](https://learn.microsoft.com/en-us/intune/remote-help/plan#helper-and-client-modes)
 lists attended Windows elevation from a native Windows helper, not a Mac.
-No supported path through Union's current ordinary Windows process is established.
-A separate organization-approved physical console would need its own display
-validation: the current Windows launcher requires a single internal panel and
-rejects a changed display topology.
+
+**Next decision: qualify a supported remote console before building a service.**
+Require a native Windows 11 ARM64 host, an Apple Silicon client, direct LAN
+operation, the existing console session, and personal interaction with genuine
+consent prompts under unchanged policy. No candidate is a runtime dependency.
+
+- [AnyDesk documents installed Windows UAC interaction](https://support.anydesk.com/docs/administrative-privileges-and-elevation-uac).
+  Its [platform list](https://support.anydesk.com/docs/supported-operating-systems)
+  includes Windows 11 and macOS but does not establish native Windows ARM64
+  support or an embeddable Mac viewer. This is a comparison, not an integration.
+- [RealVNC's OEM SDK](https://www.realvnc.com/en/realvnc-oem-solutions/)
+  advertises embedding and offline connectivity. Its [desktop product matrix](https://help.realvnc.com/hc/en-us/articles/27017327188765-Supported-Platforms-for-RealVNC-Connect-v8)
+  does not establish the SDK's ARM64 host or consent support. Require explicit
+  vendor confirmation of both before selecting it.
+
+Test an approved candidate on the ARM64 VM with a human operator. The VM
+console is for observing the result, not answering the prompt. Reject any
+option that requires a second login, a policy change or automatic consent.
+Verify both outcomes, disconnect while paused and no stale input on return.
+Only a separate closed-lid Surface test can establish target hardware support.
+
+If a separate physical console is acceptable, a [USB/HDMI KVM with a Mac app](https://docs.openterface.com/products/minikvm/features/)
+does not need a Windows agent. It is not an in-Union solution: the standard
+Mini-KVM outputs at most 1080p30 and the additional display conflicts with
+Union's single-internal-panel check. Verify the closed-lid display route and
+device policy before considering hardware.
 
 ## Evidence and next decision
 
