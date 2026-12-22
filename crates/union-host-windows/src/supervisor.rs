@@ -194,6 +194,15 @@ fn launch(args: &Args) -> Result<Report, String> {
             if let Some(mode) = view.clipboard_argument() {
                 command.args(["--clipboard", mode]);
             }
+            if let Some(mode) = view.files_argument() {
+                command.args(["--file-clipboard", mode]);
+            }
+            if let Some(mode) = view.image_clipboard_argument() {
+                command.args(["--image-clipboard", mode]);
+            }
+            if view.playback_audio {
+                command.arg("--playback-audio");
+            }
             match view.seconds {
                 Some(seconds) => {
                     command.args(["--seconds", &seconds.to_string()]);

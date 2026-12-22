@@ -221,6 +221,77 @@ application consumed the clipboard. No clipboard activity renews an input
 lease. Session teardown retires the text stream without clearing clipboard
 contents. DU/1 uses no B2 `ClipboardOffer`, bulk or file-transfer records.
 
+### Optional interactive image stream (DI/1)
+
+Image consent offers `union-control/2+image/1`; playback consent offers
+`union-control/2+audio/1`. An endpoint consenting to both prefers
+`union-control/2+image/1+audio/1`, then the image-only, audio-only and base
+interactive profiles in that order. A standalone offer advertises only its
+exact extension and `union-control/2`. Transport lanes use the negotiated
+profile, not the offer. Pinned TLS, Open/Welcome, video and input authority
+are unchanged; there is no fallback to another session mode. Without bilateral ALPN
+selection, DI/1 has no stream or credit. Matching directions are negotiated
+again using the DI/1 Hello, independently of text. An empty intersection has
+no clipboard authority.
+
+After authenticated Open/Welcome, client-initiated bidi index 1 is reserved
+for DI/1 and DU/1 uses index 2 if separately opted into. Routing uses QUIC
+stream indices, not a blocking preamble read. Without DI/1 negotiation DU/1
+retains index 1 and the original flow limits. No host-initiated bidi or video
+uni stream is consumed. DI/1 uses priority −1 and an additional 640 KiB in
+the interactive host-to-client connection window, leaving existing video,
+control and text headroom even when the image stream is unread.
+
+DI/1 uses the same 56-byte field layout and commit byte as DU/1, with magic
+`DI` and version 1. It uses tag 1 for Hello, 2/3 for pause/active, and 8 for
+baseline. A metadata-only tag 5 offers a fresh ID; tag 4 grants one body for
+that ID at the receiver's current native counter. Tag 9 carries 1–524,288
+bytes of PNG bound to that credit. Duplicate, stale and unsolicited bodies
+have no allocation or clipboard authority. Tags 6/7 reject or acknowledge
+the ID; tag 10 withdraws it. Only one requested body is outstanding each
+way. Generation, peer and native activity cuts discard queued bodies and
+require fresh baselines. Neither lane reuses file or audio records.
+
+Receivers require 8-bit, noninterlaced RGBA PNG with only IHDR, IDAT and IEND;
+no ancillary chunks, animation, or trailing bytes. The zlib stream must
+end with a valid checksum and expand to exactly the declared raster.
+Dimensions are at most 4,096 on each side and 4,194,304 pixels total.
+Acknowledgement requires a
+successful native replacement, not a paste. Union cannot recall data already
+committed before it observed a copy, pause or close on the other device.
+
+### Optional playback PCM datagrams
+
+For interactive sessions only, playback activates on the negotiated audio-only
+or combined profile. Neither side activates playback on another profile.
+Open/Welcome still require exactly video +
+input. Audio adds no permitted bidi or uni streams, no stream flow credit,
+and no control or clipboard authority.
+
+The host alone sends Audio (`Kind=4`) frames, one per QUIC datagram. Each has
+its usual generation and nonzero sequence, then session ID (16 bytes),
+nonzero endpoint episode (`u32`), capture time in microseconds since the
+host's authenticated session opened (`u64`), sample rate (`u32`), layout
+(`u8`: 1 mono, 2 stereo), sample type (`u8`: 1 signed 16-bit, 2 float32), two
+zero bytes and the interleaved little-endian samples. All metadata integers
+are big-endian. Rates are 8–48 kHz. A block is `floor(rate / 400)` frames. A
+metadata-only record denotes exactly one silent block; otherwise the PCM
+length must exactly match the declared format. A format change uses a new
+endpoint episode. No samples, endpoint IDs or credentials go in logs.
+
+The host retains at most eight blocks and only one outstanding datagram;
+it drops audio when a video write owns the writer or the lane is rebinding.
+Datagrams share the path's congestion budget but cannot hold or expand
+stream credit. Quinn can put an already-queued audio datagram ahead of
+stream bytes; the one-packet bound prevents an audio backlog from taking
+priority over video. Audio never retries a lost block. The viewer schedules
+about 45 ms of playout delay by comparing the session clocks, steers the
+output cursor gradually for drift, and discards stale, duplicate, and
+wrong-scope blocks. Metadata-only silence during idle keeps clock tracking
+active without sending sample data. Missing data plays as silence. No exact A/V sync or
+physical latency guarantee. Desktop loss or disconnect retires audio;
+new video alone cannot authorize it again.
+
 ### Video and bulk streams
 
 Video (host to client, once per generation) and bulk (one active lane per
@@ -253,8 +324,8 @@ retain their own limits. This
 does not change the 16 KiB record body, control body cap, application
 deadlines or wire encoding. Local write completion is not peer delivery.
 
-Datagrams and audio are disabled. Priority schedules buffered data; it does
-not reserve bandwidth. Host retirement clears the published lease and drops
+Datagrams are disabled except in the optional playback profile. Priority
+schedules buffered data; it does not reserve bandwidth. Host retirement clears the published lease and drops
 application-owned I/O before readmission. Quinn connection draining is distinct
 from application resource retirement. The native input and codec paths remain
 unwired in B2.
@@ -342,14 +413,26 @@ cleanup vectors are `must_use`; the caller owns them and must retain/retry any
 native release failures. Draining a ledger is not proof of actual native key
 release, and no native release behavior has been tested in B2.
 
-## Deferred manifest protocol (C4)
+## Optional file clipboard extension
 
-Before any authorization/open of destination files: receive declared bounded
-totals, pages of complete encoded control payload **at most 48 KiB**, then an
-end marker/digest; validate the complete manifest, hierarchy, IDs, totals and
-digest. Limits are **1024 entries**, **1 GiB per offer**, **depth 32**, checked
-before authorizing transfer. Reject incomplete pages, duplicates, missing
-parents and conflicting totals. No silent truncation. These are future C4
-requirements, **not implemented** by this subset; do not introduce an unbounded
-postcard `Vec` when adding manifest pages. File/media framing bounds above do
-not implement file authorization, chunks, clipboard, codecs, audio or drag.
+File clipboard requires an interactive session and separate opt-in on both
+endpoints. A client grants one host-initiated bidirectional stream only when
+opted in. The preface is `UF`, extension version `1`, extension identifier
+`0x08`, session ID (16 bytes), generation (u64 big endian) and a local direction
+mask (1 = send, 2 = receive). The peers intersect opposite permissions before
+sending any offers. This is separate from the base capabilities, DU/1 text,
+and the unidirectional video lane. View-only and ordinary sessions are unchanged.
+
+The File (`3`) header scopes every turn to the generation and exact sequence.
+Each client record permits one host response; peers do not pipeline turns.
+Records contain bounded manifest/transfer data, a decision, acknowledgement or
+idle marker. `OfferBegin` declares count and bytes, `OfferEntries` carries
+complete entries (pages no larger than 8 KiB), and `OfferEnd` carries SHA-256.
+The receiver validates the whole manifest, including names, parent hierarchy and
+totals (1,024 entries, 1 GiB, depth 32), before offering local approval. No
+absolute path crosses the wire. Only the authorized transfer can open staging.
+A chunk contains an offer ID, file ID and at most 8 KiB; completion requires
+exact byte count and SHA-256 per file, durable close, and a verified tree.
+Cancel, a stalled turn or a retired session/generation discards incomplete
+staging. There is no retry or resume across sessions. Clipboard publication of
+verified local copies remains a separate local action.

@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-// Standalone checks. No preferences domain, app, Keychain or LAN access.
+// Standalone checks. AppKit launcher surfaces stay offscreen; no real preferences, Keychain or LAN access.
 @main
 @MainActor
 struct Checks {
@@ -62,7 +62,7 @@ struct Checks {
         trial["pin"] = ""
         precondition(LauncherPreset(info: ["UnionInteractiveTestPeer": trial]).restore(peer.preferences) == nil)
         precondition(Set(peer.preferences.keys) == ["host", "port", "local", "certificate", "pin", "placement"])
-        let view = SessionRequest(.view, toMac: true, toWindows: true)
+        let view = SessionRequest(.view, toMac: true, toWindows: true, imagesToMac: true, imagesToWindows: true)
         precondition(peer.arguments(for: view) == ["--connect-view", "172.16.0.9", "192.168.1.2:54321",
                                                   path, fingerprint.lowercased(), "--placement", "left-half", "--json"])
         for (request, option, direction) in [
@@ -80,12 +80,33 @@ struct Checks {
             precondition(connected.contains("unconfirmed") && connected.contains("still sent"))
             precondition(consent.contains("2 minutes") && connected.contains("2 minutes"))
         }
+        let images = SessionRequest(.control, imagesToMac: true)
+        precondition(Array(peer.arguments(for: images).suffix(3)) == ["--image-clipboard", "to-mac", "--json"])
+        precondition(!peer.arguments(for: images).contains("--clipboard"))
+        precondition(images.confirmation(for: .desktop).contains("Windows → Mac") && images.confirmation(for: .desktop).contains("screenshots"))
+        precondition(images.admitted(for: .desktop).contains("Images requested"))
+        let audio = SessionRequest(.control, playbackAudio: true)
+        precondition(peer.arguments(for: audio).suffix(2) == ["--playback-audio", "--json"])
+        precondition(audio.confirmation(for: .desktop).contains("No microphones"))
+        precondition(!peer.arguments(for: SessionRequest(.view, playbackAudio: true)).contains("--playback-audio"))
+        let mixed = SessionRequest(.control, toWindows: true, filesToMac: true,
+                                   imagesToMac: true, imagesToWindows: true, playbackAudio: true)
+        precondition(Array(peer.arguments(for: mixed).suffix(8)) == ["--clipboard", "to-windows", "--file-clipboard", "to-mac", "--image-clipboard", "both", "--playback-audio", "--json"])
         trial = packaged.preferences
         trial["clipboard"] = "both"
+        trial["images"] = "both"
         let restored = LauncherPreset(info: ["UnionInteractiveTestPeer": trial])
         let reconnect = SessionRequest(restored.access(for: restored.restore(nil)!))
         precondition(!packaged.arguments(for: reconnect).contains("--clipboard"))
-        precondition(reconnect.admitted(for: .trial).contains("Clipboard off"))
+        precondition(reconnect.admitted(for: .trial).contains("Plain text off"))
+        for flag in ["--file-clipboard", "--image-clipboard", "--playback-audio"] {
+            precondition(!packaged.arguments(for: reconnect).contains(flag))
+        }
+        let files = SessionRequest(.control, filesToMac: true)
+        precondition(peer.arguments(for: files).suffix(3) == ["--file-clipboard", "to-mac", "--json"])
+        precondition(!peer.arguments(for: files).contains("--clipboard"))
+        precondition(files.confirmation(for: .desktop).contains("Files are never shared automatically"))
+        precondition(!peer.arguments(for: SessionRequest(.view, filesToWindows: true)).contains("--file-clipboard"))
         precondition(!reconnect.confirmation(for: .trial).contains("2 minutes"))
         for (key, value) in [("host", "172.32.0.1"), ("host", "172.16.0.9"), ("local", "127.0.0.1"),
                              ("host", "192.168.001.1"), ("port", "0"), ("port", "65536"), ("pin", "abcd"),
@@ -311,7 +332,7 @@ struct Checks {
         }
 
         let run = try Lifecycle(peer)
-        withExtendedLifetime(run) { dispatchMain() }
+        withExtendedLifetime(run) { RunLoop.main.run() }
     }
 
     static func checkSelection(_ peer: Peer, packaged: Peer, desktop: LauncherPreset, trial: LauncherPreset) {
@@ -387,7 +408,7 @@ struct Checks {
         precondition(state.confirmation(canceled) == nil)
         let fresh = state.confirmation(current)!
         precondition(fresh.access == .control && !peer.arguments(for: fresh).contains("--clipboard"))
-        precondition(fresh.confirmation(for: .desktop).contains("Clipboard off"))
+        precondition(fresh.confirmation(for: .desktop).contains("Plain text off"))
         precondition(state.confirmation(current) == nil && state.ended(clean) == nil)
     }
 
@@ -410,10 +431,12 @@ struct Checks {
 
     @MainActor
     final class Lifecycle {
+        private let launcher: Union
         private var viewer: Viewer?
         private var admitted = false
 
         init(_ peer: Peer) throws {
+            launcher = Union.checkOfflineLauncher(peer)
             try start(peer, build: .trial, request: Checks.both)
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { fatalError("Child IPC timeout") }
         }
@@ -426,21 +449,24 @@ struct Checks {
                 case .admitted:
                     precondition(!admitted)
                     admitted = true
-                    viewer?.stop()
-                    viewer?.stop()
-                case .ended(.disconnected(let summary)):
+                    launcher.checkOfflineAdmission(peer, request, quit: build == .desktop)
+                    viewer?.stop() // A second stop must remain harmless.
+                case .ended(let outcome):
+                    guard case .disconnected(let summary) = outcome else { fatalError("Expected clean disconnect: \(outcome)") }
                     precondition(admitted && viewer?.stopping == true)
+                    launcher.checkOfflineEnd(outcome)
                     if build == .trial {
                         precondition(summary == Checks.shared + "\n1 enqueued")
                         try! start(peer, build: .desktop, request: SessionRequest(.control))
                         return
                     }
                     precondition(summary == "1 enqueued")
-                    print("Union offline launcher checks passed")
+                    print("Union offline launcher checks passed (offscreen AppKit and child IPC)")
                     exit(0)
                 default: fatalError("Unexpected viewer lifecycle")
                 }
             }
+            launcher.checkOfflineConnecting(viewer!)
         }
     }
 }

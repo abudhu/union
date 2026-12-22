@@ -72,6 +72,8 @@ pub struct StreamReport {
     pub completed: usize,
     pub keyframes: usize,
     pub following_reference_pictures: usize,
+    /// Decoded after the renderer pinned the prior image, before its enqueue acknowledgment.
+    pub decoded_ahead_of_enqueue: usize,
     pub replaced_images: usize,
     pub clean_eof: bool,
     pub native: NativeStats,

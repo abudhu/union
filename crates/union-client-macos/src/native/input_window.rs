@@ -223,6 +223,7 @@ struct Routing<R> {
     returning: Option<(LocalFocusEpisode, u64)>,
     handoff: HandoffReport,
     sharing: Option<Sharing>,
+    files: Option<crate::files::Panel>,
 }
 
 impl<R: ReleaseEvidence> Routing<R> {
@@ -238,6 +239,7 @@ impl<R: ReleaseEvidence> Routing<R> {
             returning: None,
             handoff: HandoffReport::default(),
             sharing: None,
+            files: None,
         }
     }
 
@@ -625,6 +627,17 @@ impl<R: ReleaseEvidence> Routing<R> {
         // SAFETY: success initialized every integer, including unused slots.
         let batch = unsafe { batch.assume_init_ref() };
         self.handoff.key_window_losses = batch.key_window_losses;
+        if let Some(files) = &mut self.files {
+            if batch.pause_cut != 0 || !connected() {
+                files.stop();
+            }
+            files.tick(
+                connected()
+                    && self.desktop_pause.is_none()
+                    && self.retired_enqueued.is_none()
+                    && window.0.owned_image(),
+            );
+        }
         if let Some(sharing) = &mut self.sharing {
             // Observe after the full native drain (including a local pause),
             // before accepting any paste. A pointer exit loses only focus.
@@ -760,12 +773,36 @@ impl PairedInput {
         }
     }
 
+    pub fn enable_file_clipboard(&mut self, client: &ClientConnection, directions: Directions) {
+        if self.0.files.is_none()
+            && self.0.desktop_pause.is_none()
+            && self.0.input.belongs_to(client)
+            && let Some(lane) = client.data().file_sharing(directions)
+        {
+            self.0.files = crate::files::Panel::start(lane);
+        }
+    }
+
+    pub fn enable_clipboard_images(&mut self, client: &ClientConnection, directions: Directions) {
+        if self.0.input.belongs_to(client)
+            && let Some(link) = client.clipboard_images(directions)
+        {
+            self.0
+                .sharing
+                .get_or_insert_with(Sharing::without_text)
+                .enable_images(link);
+        }
+    }
+
     pub fn clipboard_stats(&self) -> Option<TextStats> {
-        self.0.sharing.as_ref().map(Sharing::stats)
+        self.0.sharing.as_ref().and_then(Sharing::stats)
     }
 
     fn pause(&mut self, at: Instant, through: u64) {
         self.0.disarm();
+        if let Some(files) = &self.0.files {
+            files.stop();
+        }
         if let Some(sharing) = &mut self.0.sharing {
             sharing.suspend();
         }
@@ -800,6 +837,9 @@ impl PairedInput {
     /// retiring. No permission to resume until the new scope owns a picture.
     pub fn retire_video(&mut self, window: &WindowPresentation, lane: VideoScope) {
         self.0.retire_video(lane, window.report().enqueued);
+        if let Some(files) = &self.0.files {
+            files.stop();
+        }
         if let Some(sharing) = &mut self.0.sharing {
             sharing.suspend();
         }

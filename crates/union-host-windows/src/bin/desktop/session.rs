@@ -51,20 +51,88 @@ impl fmt::Display for Video {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum ClipboardDirections {
+    ToMac,
+    ToWindows,
+    Both,
+}
+
+impl ClipboardDirections {
+    fn argument(self) -> &'static str {
+        match self {
+            Self::ToMac => "to-mac",
+            Self::ToWindows => "to-windows",
+            Self::Both => "both",
+        }
+    }
+
+    pub(super) fn description(self) -> &'static str {
+        match self {
+            Self::ToMac => "Windows → Mac",
+            Self::ToWindows => "Mac → Windows",
+            Self::Both => "Mac ↔ Windows",
+        }
+    }
+}
+
 // Grant one immutable set of permissions. Neither a file nor a subsequent
 // command can change it between listeners. Only Video is serializable.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Group {
     pub video: Video,
-    pub clipboard: bool,
+    pub clipboard: Option<ClipboardDirections>,
+    pub files: Option<ClipboardDirections>,
+    pub images: Option<ClipboardDirections>,
+    pub playback_audio: bool,
     pub remaining: u8,
 }
 
+#[cfg(test)]
+#[test]
+fn file_clipboard_requires_new_windows_approval_after_disconnect() {
+    let group = Group::review(
+        Video::default(),
+        Some(ClipboardDirections::Both),
+        Some(ClipboardDirections::Both),
+        None,
+        false,
+    )
+    .unwrap();
+    let setup = store::tests::Setup::new("file-clipboard-listener");
+    let profile = store::Import::read(&setup.profile(), &setup.0)
+        .unwrap()
+        .profile;
+    let first = group.command(
+        Path::new("union-host.exe"),
+        &profile,
+        Path::new("mac.union-peer"),
+    );
+    let first: Vec<_> = first.get_args().collect();
+    assert!(
+        first
+            .windows(2)
+            .any(|args| args == ["--file-clipboard", "both"])
+    );
+    let reconnected = group.reconnect(End::Disconnected, false).unwrap();
+    assert!(reconnected.files.is_none());
+    assert!(reconnected.clipboard.is_some());
+}
 impl Group {
-    pub fn review(video: Video, clipboard: bool) -> Result<Self, &'static str> {
+    pub fn review(
+        video: Video,
+        clipboard: Option<ClipboardDirections>,
+        files: Option<ClipboardDirections>,
+        images: Option<ClipboardDirections>,
+        playback_audio: bool,
+    ) -> Result<Self, &'static str> {
         Ok(Self {
             video: video.validate()?,
             clipboard,
+            files,
+            images,
+            playback_audio,
             remaining: LIMIT,
         })
     }
@@ -72,6 +140,9 @@ impl Group {
     pub fn reconnect(self, end: End, stopped: bool) -> Option<Self> {
         (end == End::Disconnected && !stopped && self.remaining > 1).then(|| Self {
             remaining: self.remaining - 1,
+            files: None,
+            images: None,
+            playback_audio: false,
             ..self
         })
     }
@@ -96,8 +167,17 @@ impl Group {
                 &self.video.mbps.to_string(),
                 "--local-cursor",
             ]);
-        if self.clipboard {
-            cmd.args(["--clipboard", "both"]);
+        if let Some(text) = self.clipboard {
+            cmd.args(["--clipboard", text.argument()]);
+        }
+        if let Some(files) = self.files {
+            cmd.args(["--file-clipboard", files.argument()]);
+        }
+        if let Some(images) = self.images {
+            cmd.args(["--image-clipboard", images.argument()]);
+        }
+        if self.playback_audio {
+            cmd.arg("--playback-audio");
         }
         cmd.args(["--until-disconnect", "--json"]);
         cmd
@@ -368,9 +448,18 @@ mod tests {
         for codec in [VideoCodec::H264, VideoCodec::Hevc] {
             for mbps in [12, 16, 24] {
                 for fps in [30, 60] {
-                    for clipboard in [false, true] {
+                    for (clipboard, images) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
                         let video = Video { codec, mbps, fps };
-                        let mut group = Group::review(video, clipboard).unwrap();
+                        let mut group = Group::review(
+                            video,
+                            clipboard.then_some(ClipboardDirections::ToWindows),
+                            Some(ClipboardDirections::Both),
+                            images.then_some(ClipboardDirections::ToMac),
+                            true,
+                        )
+                        .unwrap();
                         let rate = fps.to_string();
                         let bitrate = mbps.to_string();
                         let mut args = vec![
@@ -386,7 +475,7 @@ mod tests {
                             "--local-cursor",
                         ];
                         if clipboard {
-                            args.extend(["--clipboard", "both"]);
+                            args.extend(["--clipboard", "to-windows"]);
                         }
                         args.extend(["--until-disconnect", "--json"]);
                         for remaining in (1..=LIMIT).rev() {
@@ -397,7 +486,17 @@ mod tests {
                                 Path::new("a b/mac.union-peer"),
                             );
                             assert_eq!(cmd.get_args().nth(4).unwrap(), "a b/mac.union-peer");
-                            assert!(cmd.get_args().skip(6).eq(args.iter().copied()));
+                            let mut expected = args.clone();
+                            if remaining == LIMIT {
+                                let insert = expected.len() - 2;
+                                let mut flags = vec!["--file-clipboard", "both"];
+                                if images {
+                                    flags.extend(["--image-clipboard", "to-mac"]);
+                                }
+                                flags.push("--playback-audio");
+                                expected.splice(insert..insert, flags);
+                            }
+                            assert!(cmd.get_args().skip(6).eq(expected.iter().copied()));
                             assert!(group.reconnect(End::Disconnected, true).is_none());
                             assert!(group.reconnect(End::ListenerInterrupted, false).is_none());
                             assert!(group.reconnect(End::Failed("save failed"), false).is_none());

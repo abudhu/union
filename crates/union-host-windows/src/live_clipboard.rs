@@ -15,9 +15,10 @@ use std::{
     thread::{self, Scope, ScopedJoinHandle},
     time::{Duration, Instant},
 };
-use union_core::clipboard::Directions;
+use union_core::{clipboard::Directions, clipboard_image::Pixels};
 use union_net::{
     ClipboardLink,
+    image::{ImageLink, ImageSync, NativeImage},
     text::{NativeText, TextStats, TextSync},
 };
 
@@ -66,6 +67,84 @@ pub(crate) fn spawn<'s>(
         stats.failed |= native.failed;
         stats
     })
+}
+
+pub(crate) fn spawn_images<'s>(
+    scope: &'s Scope<'s, '_>,
+    live: &'s Admission,
+    link: ImageLink,
+) -> std::io::Result<ScopedJoinHandle<'s, ()>> {
+    native::spawn(scope, move || {
+        let mut sync = ImageSync::new(link);
+        let mut native = WindowsImages(WindowsText {
+            gate: Gate { live, epoch: None },
+            owner: None,
+            directions: Directions::default(),
+            rebaseline: Cell::new(false),
+            failed: false,
+        });
+        while live.is_live() && !control_stop::requested() && !sync.failed() && !native.0.failed {
+            native.0.gate.epoch = if native.0.rebaseline.take() {
+                None
+            } else {
+                live.clipboard_epoch(Instant::now())
+            };
+            sync.tick(native.0.gate.epoch, &mut native);
+            if native.0.rebaseline.get() {
+                continue;
+            }
+            if let Some(clip) = &mut native.0.owner {
+                if clip.wait_for_update(POLL).is_err() {
+                    native.0.failed = true;
+                }
+            } else {
+                thread::sleep(POLL);
+            }
+        }
+        native.stop();
+    })
+}
+
+struct WindowsImages<'a>(WindowsText<'a>);
+
+impl NativeImage for WindowsImages<'_> {
+    fn active(&self) -> bool {
+        self.0.active()
+    }
+    fn begin(&mut self, directions: Directions) -> Option<u64> {
+        self.0.begin(directions)
+    }
+    fn stop(&mut self) {
+        self.0.stop();
+    }
+    fn counter(&self) -> Option<u64> {
+        self.0.counter()
+    }
+
+    fn snapshot(&mut self) -> Option<(u64, Option<Vec<u8>>)> {
+        let gate = self.0.gate;
+        let result = self.0.owner.as_mut()?.snapshot_image(|| gate.allowed());
+        let sample = self.0.finish(result)?;
+        gate.current().then_some(sample)
+    }
+
+    fn write(
+        &mut self,
+        expected: u64,
+        png: &[u8],
+        pixels: Pixels,
+        allowed: &dyn Fn() -> bool,
+    ) -> Option<u64> {
+        let gate = self.0.gate;
+        let result = self
+            .0
+            .owner
+            .as_mut()?
+            .write_image(expected, png, pixels, || {
+                gate.allowed() && allowed() && gate.current()
+            });
+        self.0.finish(result)
+    }
 }
 
 #[derive(Clone, Copy)]

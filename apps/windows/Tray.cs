@@ -7,11 +7,15 @@ namespace Union;
 internal sealed class Tray : IDisposable
 {
     private const uint Callback = 0x8001;
+    private const uint Add = 0, Modify = 1, Delete = 2, SetVersion = 4, Version4 = 4;
+    private const uint NotifyMessage = 1, NotifyIconHandle = 2, NotifyTip = 4, ShowTip = 0x80;
+    private const uint LeftButtonUp = 0x202, RightButtonUp = 0x205, ContextMenu = 0x7B;
+    private const uint Select = 0x400, KeySelect = 0x401;
     private readonly uint taskbarCreated = RegisterWindowMessageW("TaskbarCreated");
     private readonly SubclassProc proc;
     private readonly Action restore;
     private NotifyIcon icon;
-    private bool added;
+    private bool added, version4, subclassed;
 
     internal Tray(nint hwnd, string path, Action restore)
     {
@@ -21,40 +25,56 @@ internal sealed class Tray : IDisposable
         icon = new NotifyIcon
         {
             Size = (uint)Marshal.SizeOf<NotifyIcon>(), Window = hwnd, Id = 1,
-            Flags = 1 | 2 | 4, Message = Callback, Icon = LoadImageW(0, path, 1, size, size, 0x10),
-            Tip = "Union", Info = "", Title = ""
+            Flags = NotifyMessage | NotifyIconHandle | NotifyTip | ShowTip,
+            Message = Callback, Icon = LoadImageW(0, path, 1, size, size, 0x10),
+            Tip = "Union", Info = "", Title = "", Version = Version4
         };
-        if (icon.Icon != 0 && SetWindowSubclass(hwnd, proc, 1, 0))
-            added = Shell_NotifyIconW(0, ref icon);
+        subclassed = icon.Icon != 0 && SetWindowSubclass(hwnd, proc, 1, 0);
+        if (subclassed) RegisterIcon();
     }
 
-    internal void Update(string status)
+    private void RegisterIcon()
     {
-        icon.Tip = "Union — " + status;
-        if (added) Shell_NotifyIconW(1, ref icon);
+        added = Shell_NotifyIconW(Add, ref icon);
+        version4 = added && Shell_NotifyIconW(SetVersion, ref icon);
+    }
+
+    internal void Update(string title)
+    {
+        if (icon.Tip == title) return;
+        icon.Tip = title;
+        if (added) Shell_NotifyIconW(Modify, ref icon);
     }
 
     private nint OnMessage(nint hwnd, uint message, nuint w, nint l, nuint id, nuint data)
     {
         try
         {
-            if (message == Callback && w == icon.Id && l is 514 or 517)
+            if (message == Callback && IsActivation(version4, icon.Id, w, l))
             {
                 restore();
                 return 0;
             }
-            if (taskbarCreated != 0 && message == taskbarCreated && icon.Icon != 0)
-                added = Shell_NotifyIconW(0, ref icon);
+            if (taskbarCreated != 0 && message == taskbarCreated)
+                RegisterIcon();
         }
         catch (COMException) { /* Window is closing. */ }
         return DefSubclassProc(hwnd, message, w, l);
     }
 
+    internal static bool IsActivation(bool version4, uint id, nuint w, nint l)
+    {
+        var packed = (uint)l;
+        return version4
+            ? (packed >> 16) == id && (packed & 0xFFFF) is LeftButtonUp or Select or KeySelect or ContextMenu
+            : w == id && packed is LeftButtonUp or RightButtonUp;
+    }
+
     public void Dispose()
     {
         if (icon.Icon == 0) return;
-        RemoveWindowSubclass(icon.Window, proc, 1);
-        if (added) Shell_NotifyIconW(2, ref icon);
+        if (subclassed) RemoveWindowSubclass(icon.Window, proc, 1);
+        if (added) Shell_NotifyIconW(Delete, ref icon);
         DestroyIcon(icon.Icon);
         icon.Icon = 0;
     }

@@ -390,6 +390,12 @@ pub struct LiveView {
     pub input: Option<InputReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clipboard: Option<ClipboardReport>,
+    #[serde(default)]
+    pub image_clipboard_requested: bool,
+    #[serde(default)]
+    pub file_clipboard_requested: bool,
+    #[serde(default)]
+    pub playback_audio_requested: bool,
     pub session: Stage,
     pub transfer: Stage,
     pub video_lane_opened: bool,
@@ -574,6 +580,9 @@ impl LiveView {
         Self {
             input: None,
             clipboard: None,
+            image_clipboard_requested: false,
+            file_clipboard_requested: false,
+            playback_audio_requested: false,
             pipeline_prefetches: 0,
             codec: VideoCodec::H264,
             pictures: LivePictures::default(),
@@ -876,6 +885,9 @@ impl Report {
                     until_disconnect: view.seconds.is_none(),
                     local_cursor: view.local_cursor,
                     clipboard: view.clipboard.enabled().then(ClipboardReport::default),
+                    image_clipboard_requested: view.images.enabled(),
+                    file_clipboard_requested: view.files.enabled(),
+                    playback_audio_requested: view.playback_audio,
                     gpu_input_requested: view.gpu_input,
                     ..LiveView::new()
                 }),
@@ -1906,6 +1918,9 @@ mod tests {
                         bitrate: crate::cli::Bitrate::BASELINE,
                         local_cursor: false,
                         clipboard: Default::default(),
+                        files: Default::default(),
+                        images: Default::default(),
+                        playback_audio: false,
                         client_pin: "0".repeat(64).parse().unwrap(),
                         seconds: Some(1),
                         monitor_index: 0,

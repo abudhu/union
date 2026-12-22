@@ -49,6 +49,7 @@
              Exclude="$(SdkRoot)winui/$(WinUI)/$(Native)/Microsoft.UI.Xaml/Assets/map.html" Link="%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="$(ApplicationIcon)" Link="Union.ico" CopyToOutputDirectory="PreserveNewest" />
     <EmbeddedResource Include="Desktop.xaml" LogicalName="Union.Desktop.xaml" />
+    <Compile Remove="checks/**/*.cs" />
     <AppFragment Include="$(SdkRoot)foundation/$(Foundation)/runtimes-framework/package.appxfragment;$(SdkRoot)interactiveexperiences/$(Interactions)/runtimes-framework/package.appxfragment;$(SdkRoot)winui/$(WinUI)/runtimes-framework/package.appxfragment" />
   </ItemGroup>
   <!-- Take the SDK's merged theme index rather than running makepri.exe.

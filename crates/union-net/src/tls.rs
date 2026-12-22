@@ -37,6 +37,68 @@ pub const UNION_ALPN: &[u8] = b"union/1";
 // Revision 2 requires request-scoped host refusals. Reject a mixed pair
 // during admission, not on the first picture gap during a live session.
 pub(crate) const INTERACTIVE_ALPN: &[u8] = b"union-control/2";
+pub(crate) const INTERACTIVE_IMAGE_ALPN: &[u8] = b"union-control/2+image/1";
+pub(crate) const PLAYBACK_AUDIO_ALPN: &[u8] = b"union-control/2+audio/1";
+const IMAGE_AUDIO_ALPN: &[u8] = b"union-control/2+image/1+audio/1";
+
+/// Which optional interactive protocols this endpoint offers. Content still
+/// needs the owning lane's local permission and, for clipboard, peer direction.
+#[derive(Clone, Copy, Default)]
+pub struct InteractiveExtensions {
+    pub images: bool,
+    pub playback_audio: bool,
+}
+
+impl InteractiveExtensions {
+    pub(crate) fn alpn(self) -> &'static [u8] {
+        match (self.images, self.playback_audio) {
+            (true, true) => IMAGE_AUDIO_ALPN,
+            (true, false) => INTERACTIVE_IMAGE_ALPN,
+            (false, true) => PLAYBACK_AUDIO_ALPN,
+            (false, false) => INTERACTIVE_ALPN,
+        }
+    }
+
+    fn includes_audio(alpn: &[u8]) -> bool {
+        matches!(alpn, PLAYBACK_AUDIO_ALPN | IMAGE_AUDIO_ALPN)
+    }
+
+    pub(crate) fn negotiated(link: &Connection) -> Self {
+        let data = link
+            .handshake_data()
+            .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok());
+        let alpn = data
+            .as_ref()
+            .and_then(|data| data.protocol.as_deref())
+            .unwrap_or_default();
+        Self {
+            images: matches!(alpn, INTERACTIVE_IMAGE_ALPN | IMAGE_AUDIO_ALPN),
+            playback_audio: Self::includes_audio(alpn),
+        }
+    }
+}
+
+pub(crate) fn is_interactive_alpn(alpn: &[u8]) -> bool {
+    matches!(
+        alpn,
+        INTERACTIVE_ALPN | INTERACTIVE_IMAGE_ALPN | PLAYBACK_AUDIO_ALPN | IMAGE_AUDIO_ALPN
+    )
+}
+
+fn alpn_protocols(preferred: &[u8]) -> Vec<Vec<u8>> {
+    let protocols: &[&[u8]] = match preferred {
+        IMAGE_AUDIO_ALPN => &[
+            IMAGE_AUDIO_ALPN,
+            INTERACTIVE_IMAGE_ALPN,
+            PLAYBACK_AUDIO_ALPN,
+            INTERACTIVE_ALPN,
+        ],
+        INTERACTIVE_IMAGE_ALPN => &[INTERACTIVE_IMAGE_ALPN, INTERACTIVE_ALPN],
+        PLAYBACK_AUDIO_ALPN => &[PLAYBACK_AUDIO_ALPN, INTERACTIVE_ALPN],
+        _ => return vec![preferred.to_vec()],
+    };
+    protocols.iter().map(|p| p.to_vec()).collect()
+}
 
 // B1 explicitly selects one provider. rustls deprecates ring's constructor for its
 // lack of post-quantum algorithms, not for failure to provide TLS 1.3.
@@ -236,6 +298,22 @@ pub(crate) const VIEW_STREAM_WINDOW: u32 = 64 * 1024;
 // MAX_STREAM_DATA round trip. An established 1.77 MB IDR still needs a
 // draining reader. Bound the entire interactive connection to 2 MiB.
 const INTERACTIVE_STREAM_WINDOW: u32 = 640 * 1024;
+const INTERACTIVE_WINDOW: u32 = 3 * INTERACTIVE_STREAM_WINDOW + VIEW_STREAM_WINDOW;
+
+// Retain both video grants, the text grant and their control headroom even
+// if the image stream consumes its full QUIC stream grant without being read.
+// Upgrade only after authenticated admission and successful ALPN negotiation.
+pub(crate) fn enable_image_credit(link: &Connection, role: Role) {
+    match role {
+        Role::Host => {
+            link.set_send_window(u64::from(INTERACTIVE_WINDOW + INTERACTIVE_STREAM_WINDOW));
+            link.set_max_concurrent_bi_streams(2u32.into());
+        }
+        Role::Client => {
+            link.set_receive_window((INTERACTIVE_WINDOW + INTERACTIVE_STREAM_WINDOW).into())
+        }
+    }
+}
 
 pub(crate) const STREAM_WINDOW: u32 = 16 * 1024;
 
@@ -269,7 +347,8 @@ pub(crate) const VIEW_IDLE_MS: u32 = 10_000;
 
 pub(crate) fn view_transport(role: Role, alpn: &[u8]) -> Arc<quinn::TransportConfig> {
     let mut config = transport(role, inbound_uni_limit(role), VIEW_IDLE_MS);
-    let stream = if alpn == INTERACTIVE_ALPN {
+    let interactive = is_interactive_alpn(alpn);
+    let stream = if interactive {
         // Transport PINGs keep a quiet desktop connected, never renew input
         // leases, and still require peer traffic within the finite idle limit.
         config.keep_alive_interval(Some(Duration::from_secs(3)));
@@ -280,8 +359,8 @@ pub(crate) fn view_transport(role: Role, alpn: &[u8]) -> Arc<quinn::TransportCon
     // An opted-in interactive host may grant a second client bidi. Even a
     // completely unread text lane must leave both video grants and control
     // headroom intact. No extra per-stream or video credit.
-    let connection = if alpn == INTERACTIVE_ALPN {
-        3 * stream + VIEW_STREAM_WINDOW
+    let connection = if interactive {
+        INTERACTIVE_WINDOW
     } else {
         2 * stream + VIEW_STREAM_WINDOW
     };
@@ -293,6 +372,17 @@ pub(crate) fn view_transport(role: Role, alpn: &[u8]) -> Arc<quinn::TransportCon
             .stream_receive_window(stream.into())
             .receive_window(connection.into()),
     };
+    if InteractiveExtensions::includes_audio(alpn) {
+        use union_core::audio::MAX_PACKET;
+        match role {
+            // Quinn requires the local feature on even for send-only use.
+            // Advertise zero reverse DATAGRAM credit; reserve framing metadata.
+            Role::Host => config
+                .datagram_receive_buffer_size(Some(0))
+                .datagram_send_buffer_size(MAX_PACKET + 64),
+            Role::Client => config.datagram_receive_buffer_size(Some(8 * MAX_PACKET)),
+        };
+    }
     Arc::new(config)
 }
 
@@ -328,7 +418,7 @@ fn client_tls(
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(pinned))
         .with_client_cert_resolver(Arc::new(SingleCertAndKey::from(client.certified())));
-    tls.alpn_protocols = vec![alpn.to_vec()];
+    tls.alpn_protocols = alpn_protocols(alpn);
     tls.enable_early_data = false;
     tls.resumption = Resumption::disabled();
     Ok(tls)
@@ -346,7 +436,7 @@ fn server_tls(
         .with_protocol_versions(&[&TLS13])?
         .with_client_cert_verifier(Arc::new(pinned))
         .with_cert_resolver(Arc::new(SingleCertAndKey::from(host.certified())));
-    tls.alpn_protocols = vec![alpn.to_vec()];
+    tls.alpn_protocols = alpn_protocols(alpn);
     tls.send_tls13_tickets = 0;
     tls.max_tls13_tickets = 0;
     tls.session_storage = Arc::new(NoServerSessionStorage {});
@@ -515,6 +605,9 @@ impl ClientCertVerifier for PinnedClient {
 #[cfg(test)]
 #[path = "view_flight_tests.rs"]
 mod flight;
+#[cfg(test)]
+#[path = "audio_tests.rs"]
+mod playback_tests;
 
 #[cfg(test)]
 mod tests {

@@ -12,7 +12,9 @@
 //! ```
 #![forbid(unsafe_code)]
 
+pub mod files;
 mod identity;
+pub mod image;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native_store;
 mod session;
@@ -38,11 +40,15 @@ pub use session::{
     ShiftTapListener, ShiftTapPair, ShiftTapTeardown,
 };
 pub use session::{ClipboardLink, PasteCheck, TextError, TextFrame};
+pub use streams::audio::{PlaybackReader, PlaybackWriter};
 pub use streams::{
     DATA_PREAMBLE_LEN, DataFrame, DataKind, DataReader, DataStreams, DataWriter, MAX_DATA_BODY,
     PresentationAuthority, STREAM_RECEIVE_WINDOW, StreamFailure,
 };
-pub use tls::{ListenerBindError, PairedListener, TlsConfigError, UNION_ALPN, client_config};
+pub use tls::{
+    InteractiveExtensions, ListenerBindError, PairedListener, TlsConfigError, UNION_ALPN,
+    client_config,
+};
 pub use union_core::wire::InputReceipt;
 pub use video::{
     ReceivedVideo, VideoAuProgress, VideoClock, VideoFailure, VideoReader, VideoWriteAgeEdge,

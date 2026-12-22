@@ -1,9 +1,10 @@
-use super::{Clipboard, Error, Port, Text, decode};
+use super::{Clipboard, Error, Port, Text, decode, dib};
 use std::{
     mem,
     thread::{self, Scope, ScopedJoinHandle},
     time::{Duration, Instant},
 };
+use union_core::clipboard_image::{self, Pixels};
 use windows::{
     Win32::{
         Foundation::{
@@ -18,7 +19,7 @@ use windows::{
                 SetClipboardData,
             },
             Memory::{GHND, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-            Ole::{CF_HDROP, CF_UNICODETEXT},
+            Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT},
             RemoteDesktop::ProcessIdToSessionId,
             StationsAndDesktops::{GetThreadDesktop, GetUserObjectInformationW, UOI_IO},
             Threading::{GetCurrentProcessId, GetCurrentThreadId},
@@ -55,6 +56,7 @@ pub(crate) fn spawn<'s, T: Send + 's>(
 pub(crate) struct Windows {
     window: HWND,
     exclude: u32,
+    png: Option<u32>,
 }
 
 fn require_input_desktop() -> Result<(), Error> {
@@ -113,8 +115,25 @@ impl Windows {
                 let _ = DestroyWindow(window);
                 return Err(error.into());
             }
-            Ok(Self { window, exclude })
+            Ok(Self {
+                window,
+                exclude,
+                png: None,
+            })
         }
+    }
+
+    fn png_format(&mut self) -> Result<u32, Error> {
+        if let Some(png) = self.png {
+            return Ok(png);
+        }
+        // SAFETY: constant, NUL-terminated registered clipboard format name.
+        let png = unsafe { RegisterClipboardFormatW(w!("PNG")) };
+        if png == 0 {
+            return Err(windows::core::Error::from_win32().into());
+        }
+        self.png = Some(png);
+        Ok(png)
     }
 
     pub(crate) fn shutdown(&mut self) -> Result<(), Error> {
@@ -139,6 +158,114 @@ impl Drop for Windows {
 }
 
 impl Clipboard<Windows> {
+    pub fn snapshot_image(
+        &mut self,
+        allowed: impl Fn() -> bool,
+    ) -> Result<(u64, Option<Vec<u8>>), Error> {
+        self.ready()?;
+        let (counter, raw) = self.opened(&allowed, |clip| {
+            let counter = clip.sequence()?;
+            if !allowed() {
+                return Err(Error::Unavailable);
+            }
+            let raw = if clip.port.owns_clipboard() || clip.port.excluded()? {
+                None
+            } else {
+                let png = clip.port.png_format()?;
+                let dibv5 = u32::from(CF_DIBV5.0);
+                let dib = u32::from(CF_DIB.0);
+                // Prefer a native pixels format when present; PNG is also a
+                // common registered interchange format on Windows.
+                if available(dibv5)? {
+                    read_image(dibv5, dib::MAX_BYTES)?.map(|data| (false, data))
+                } else if available(dib)? {
+                    read_image(dib, dib::MAX_BYTES)?.map(|data| (false, data))
+                } else if available(png)? {
+                    read_image(png, clipboard_image::MAX_BYTES)?.map(|data| (true, data))
+                } else {
+                    None
+                }
+            };
+            if !allowed() {
+                return Err(Error::Unavailable);
+            }
+            if clip.sequence()? != counter {
+                return Err(Error::Changed);
+            }
+            Ok((counter, raw))
+        })?;
+        // No codec or conversion under OpenClipboard.
+        let png = raw
+            .and_then(|(png, raw)| {
+                if png {
+                    clipboard_image::decode_local_png(&raw)
+                } else {
+                    dib::decode(&raw)
+                }
+            })
+            .and_then(|pixels| clipboard_image::encode(&pixels));
+        if !allowed() {
+            return Err(Error::Unavailable);
+        }
+        if self.sequence()? != counter {
+            return Err(Error::Changed);
+        }
+        Ok((counter, png))
+    }
+
+    pub fn write_image(
+        &mut self,
+        expected: u64,
+        png: &[u8],
+        pixels: Pixels,
+        allowed: impl Fn() -> bool,
+    ) -> Result<u64, Error> {
+        self.ready()?;
+        if !allowed() {
+            return Err(Error::Unavailable);
+        }
+        let format = self.port.png_format()?;
+        let marker = allocate(size_of::<u32>())?;
+        let png_block = prepare_image(png.len(), |out| out.copy_from_slice(png))?;
+        let bitmap = prepare_image(dib::buffer_size(&pixels), |out| dib::write(&pixels, out))?;
+        self.opened(&allowed, |clip| {
+            if clip.sequence()? != expected {
+                return Err(Error::Changed);
+            }
+            if !allowed() {
+                return Err(Error::Unavailable);
+            }
+            clip.uncertain = true;
+            clip.port.empty()?;
+            if !allowed() {
+                return Err(Error::Unavailable);
+            }
+            publish(clip.port.exclude, marker)?;
+            if !allowed() {
+                return Err(Error::Unavailable);
+            }
+            // A PNG receipt also requires the native bitmap for apps that
+            // do not request the registered PNG format.
+            publish(format, png_block)?;
+            if !allowed() {
+                return Err(Error::Unavailable);
+            }
+            publish(u32::from(CF_DIBV5.0), bitmap)
+        })?;
+        let written = self.opened(&allowed, |clip| {
+            if !clip.port.owns_clipboard() {
+                return Err(Error::Changed);
+            }
+            let written = clip.sequence()?;
+            if written == expected || !allowed() {
+                return Err(Error::Unavailable);
+            }
+            Ok(written)
+        })?;
+        self.uncertain = false;
+        Ok(written)
+    }
+
     /// Pump this private thread's queue with a finite deadline. Only the
     /// notification matters; no data, counter or Rust callbacks ride messages.
     pub fn wait_for_update(&mut self, timeout: Duration) -> Result<bool, Error> {
@@ -213,6 +340,31 @@ fn locked<T>(handle: HGLOBAL, f: impl FnOnce(*mut u16) -> Result<T, Error>) -> R
     result
 }
 
+fn read_image(format: u32, max: usize) -> Result<Option<Vec<u8>>, Error> {
+    // SAFETY: these formats use HGLOBAL; the caller holds OpenClipboard.
+    let handle = HGLOBAL(unsafe { GetClipboardData(format)? }.0);
+    let len = unsafe { GlobalSize(handle) };
+    if len == 0 || len > max {
+        return Ok(None);
+    }
+    locked(handle, |ptr| {
+        // SAFETY: GlobalSize bounds this borrowed region under the lock.
+        Ok(Some(
+            unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) }.to_vec(),
+        ))
+    })
+}
+
+fn prepare_image(len: usize, fill: impl FnOnce(&mut [u8])) -> Result<Owned<HGLOBAL>, Error> {
+    let data = allocate(len)?;
+    locked(*data, |ptr| {
+        // SAFETY: newly allocated, zero-initialized and exclusively owned.
+        fill(unsafe { std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len) });
+        Ok(())
+    })?;
+    Ok(data)
+}
+
 fn publish(format: u32, block: Owned<HGLOBAL>) -> Result<(), Error> {
     // SAFETY: clipboard open and emptied by this window; movable memory is
     // initialized and unlocked. Only a successful call transfers ownership.
@@ -273,7 +425,13 @@ impl Port for Windows {
     }
 
     fn read(&mut self) -> Result<Option<String>, Error> {
-        if !available(UNICODE)? {
+        // The shared filter already rejects file selections and Union writes.
+        // A clip with image formats belongs only to DI/1, not its alternate text.
+        if !available(UNICODE)?
+            || available(u32::from(CF_DIBV5.0))?
+            || available(u32::from(CF_DIB.0))?
+            || available(self.png_format()?)?
+        {
             return Ok(None);
         }
         // SAFETY: CF_UNICODETEXT uses HGLOBAL. Borrow it only while open.

@@ -202,9 +202,11 @@ private final class LauncherDocument: NSView {
     override var isFlipped: Bool { true }
 }
 
+#if !LAUNCHER_CHECKS
 @main
+#endif
 @MainActor
-final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate {
+final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, NSMenuDelegate {
     static func main() {
         let app = NSApplication.shared
         let delegate = Union()
@@ -212,7 +214,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         withExtendedLifetime(delegate) { app.run() }
     }
 
-    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 570, height: 452),
+    private let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 570, height: 560),
                                   styleMask: [.titled, .closable, .miniaturizable, .resizable],
                                   backing: .buffered, defer: false)
     private let destination = label("", .title1)
@@ -225,6 +227,13 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
     private let explanation = label("", .callout, secondary: true)
     private let toMac = NSButton(checkboxWithTitle: SessionRequest.Clipboard.toMac.direction, target: nil, action: nil)
     private let toWindows = NSButton(checkboxWithTitle: SessionRequest.Clipboard.toWindows.direction, target: nil, action: nil)
+    private let filesToMac = NSButton(checkboxWithTitle: SessionRequest.Clipboard.toMac.direction, target: nil, action: nil)
+    private let filesToWindows = NSButton(checkboxWithTitle: SessionRequest.Clipboard.toWindows.direction, target: nil, action: nil)
+    private let imagesToMac = NSButton(checkboxWithTitle: SessionRequest.Clipboard.toMac.direction, target: nil, action: nil)
+    private let imagesToWindows = NSButton(checkboxWithTitle: SessionRequest.Clipboard.toWindows.direction, target: nil, action: nil)
+    private let playbackAudio = NSButton(checkboxWithTitle: "Play Windows audio on this Mac", target: nil, action: nil)
+    private let muteAudio = NSButton(checkboxWithTitle: "Mute Windows audio", target: nil, action: #selector(changePlaybackMute))
+    private let playbackVolume = NSSlider(value: 100, minValue: 0, maxValue: 100, target: nil, action: #selector(changePlaybackVolume))
     private let action = NSButton(title: "Connect…", target: nil, action: #selector(sessionAction))
     private let reconnectButton = NSButton(title: "Reconnect…", target: nil, action: #selector(reconnectSession))
     private let menuAction = NSMenuItem(title: "Connect…", action: #selector(sessionAction), keyEquivalent: "")
@@ -232,6 +241,12 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
     private let menuPairing = NSMenuItem(title: "Windows Pairing…", action: #selector(editPairing), keyEquivalent: ",")
     private let menuReport = NSMenuItem(title: "Session Details…", action: #selector(showReport), keyEquivalent: "d")
     private let menuFinder = NSMenuItem(title: "Show in Finder", action: #selector(showTrialFile), keyEquivalent: "")
+    private let menuStatus = NSMenuItem(title: "Not connected", action: nil, keyEquivalent: "")
+    private let menuDestination = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let quickAction = NSMenuItem(title: "Connect…", action: #selector(sessionAction), keyEquivalent: "")
+    private let quickQuit = NSMenuItem(title: "Quit Union", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+    private lazy var statusMenu = makeStatusMenu()
+    private var statusItem: NSStatusItem?
     private let stateIcon = symbol("circle")
     private let headline = label("", .headline)
     private let notice = label("", .body, secondary: true)
@@ -255,6 +270,8 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
             trialURL = url
         }
         installMenu()
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem?.menu = statusMenu
         layoutWindow()
         displaySelection()
         if selection.peer == nil, saved != nil || build.recordsResults {
@@ -263,8 +280,47 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
                                                        : "Enter the Windows pairing details again.", error: true)
         }
         window.center()
+        showLauncher()
+    }
+
+    @objc private func showLauncher() {
+        guard !quitting else { return }
+        if NSApp.isHidden { NSApp.unhide(nil) }
+        if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
-        NSApp.activate()
+        if NSApp.activationPolicy() == .regular { NSApp.activate() }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showLauncher()
+        return false
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    private func makeStatusMenu() -> NSMenu {
+        let menu = NSMenu(title: "Union")
+        menu.autoenablesItems = false
+        menu.delegate = self
+        for item in [menuStatus, menuDestination] {
+            item.isEnabled = false
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        menu.addItem(quickAction)
+        quickAction.target = self
+        menu.addItem(withTitle: "Open Launcher", action: #selector(showLauncher), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(quickQuit)
+        quickQuit.target = NSApp
+        return menu
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) { updateStatusActions() }
+
+    private func updateStatusActions() {
+        quickAction.isEnabled = action.isEnabled && window.attachedSheet == nil
+        quickQuit.isEnabled = !quitting
     }
 
     private func installMenu() {
@@ -296,6 +352,9 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         let windows = menu("Window")
+        let launcher = windows.addItem(withTitle: "Open Launcher", action: #selector(showLauncher), keyEquivalent: "l")
+        launcher.keyEquivalentModifierMask = [.command, .shift]
+        launcher.target = self
         windows.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         windows.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         NSApp.mainMenu = bar
@@ -358,17 +417,31 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         placement.widthAnchor.constraint(equalTo: access.widthAnchor).isActive = true
         toMac.setAccessibilityLabel("Share plain text from Windows to this Mac for this session")
         toWindows.setAccessibilityLabel("Share plain text from this Mac to Windows for this session")
-        let clipboard = group([row([symbol("doc.on.clipboard"), label("Clipboard", .headline), NSView(),
-                                    toWindows, toMac], gap: 12)])
-        return column([settings, column([clipboard, label("Plain text only. Sharing ends with this session.", .callout,
-                                                         secondary: true)], gap: 7)], gap: 16)
+        filesToMac.setAccessibilityLabel("Allow file clipboard from Windows to this Mac for this session")
+        filesToWindows.setAccessibilityLabel("Allow file clipboard from this Mac to Windows for this session")
+        imagesToMac.setAccessibilityLabel("Share images from Windows to this Mac for this session")
+        imagesToWindows.setAccessibilityLabel("Share images from this Mac to Windows for this session")
+        let clipboard = group([
+            row([symbol("doc.on.clipboard"), label("Plain text", .headline), NSView(), toWindows, toMac], gap: 12),
+            row([symbol("photo"), label("Images", .headline), NSView(), imagesToWindows, imagesToMac], gap: 12),
+            row([symbol("folder"), label("File clipboard", .headline), NSView(), filesToWindows, filesToMac], gap: 12)
+        ])
+        muteAudio.target = self
+        playbackVolume.target = self
+        playbackVolume.isContinuous = false
+        playbackVolume.setAccessibilityLabel("Windows playback volume in Union")
+        playbackVolume.widthAnchor.constraint(greaterThanOrEqualToConstant: 100).isActive = true
+        let audio = group([row([symbol("speaker.wave.2"), playbackAudio, NSView()]),
+                           row([muteAudio, NSView(), label("Volume", .callout), playbackVolume])])
+        return column([settings, column([clipboard, label("File copies need approval in the File Clipboard panel.", .callout,
+                                                         secondary: true)], gap: 7), audio], gap: 16)
     }
 
     private func sessionBar() -> NSView {
         action.controlSize = .large
         action.widthAnchor.constraint(greaterThanOrEqualToConstant: 132).isActive = true
         reconnectButton.controlSize = .large
-        reconnectButton.toolTip = "Disconnect, then confirm a new interactive session with clipboard off."
+        reconnectButton.toolTip = "Disconnect, then confirm a new interactive session with clipboard and audio off."
         let controls = row([stateIcon, headline, NSView(), reconnectButton, action], gap: 8)
         controls.edgeInsets = NSEdgeInsets(top: 0, left: 16, bottom: 0, right: 12)
         let bar: NSView
@@ -457,6 +530,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
             destination.stringValue = "Add a Windows desktop"
             route.stringValue = "Use an existing Union pairing."
         }
+        menuDestination.title = selection.peer.map { "Windows · \($0.host):\($0.port)" } ?? "No Windows pairing"
         change.isHidden = selection.peer == nil
         placement.selectedSegment = selection.peer?.placement == .left ? 0 : 1
         access.selectedSegment = selection.access == .control ? 1 : 0
@@ -477,7 +551,22 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         let icon = error ? "exclamationmark.triangle.fill" : active ? "checkmark.circle.fill" : viewer != nil ? "clock" : "circle"
         stateIcon.image = NSImage(systemSymbolName: icon, accessibilityDescription: nil)
         stateIcon.contentTintColor = error ? .systemOrange : active ? .systemGreen : .secondaryLabelColor
-        if window.isVisible { announce(error ? "\(title). \(text)" : title) }
+        let menuIcon = error || active ? icon : (viewer != nil || reconnect.pending ? "ellipsis.circle" : "desktopcomputer")
+        updateStatusIndicator(title, symbol: menuIcon)
+        if NSApp.isActive && window.isVisible { announce(error ? "\(title). \(text)" : title) }
+    }
+
+    private func updateStatusIndicator(_ title: String, symbol: String) {
+        menuStatus.title = title
+        let description = "Union — \(title)"
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: description)
+        image?.isTemplate = true
+        menuStatus.image = image
+        if let button = statusItem?.button {
+            button.image = image
+            button.toolTip = description
+            button.setAccessibilityLabel(description)
+        }
     }
 
     private var editing: Bool { viewer == nil && !reconnect.pending && !quitting }
@@ -490,6 +579,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
     @objc private func editPairing() {
         guard editing, window.attachedSheet == nil, menuPairing.isEnabled else { return }
         let editor = PairingEditor(selection, build: build, placement: position)
+        showLauncher()
         editor.present(on: window) { [weak self] editor in
             guard let self else { return }
             if selection.peer != editor.selection.peer || editor.reset { report = nil }
@@ -525,6 +615,7 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         alert.accessoryView = scroll
         alert.addButton(withTitle: "Done")
         if trialURL != nil { alert.addButton(withTitle: "Show in Finder") }
+        showLauncher()
         alert.beginSheetModal(for: window) { [weak self] response in
             if response == .alertSecondButtonReturn { self?.showTrialFile() }
         }
@@ -546,22 +637,27 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
                 message += " Could not save the report."
             }
             lastTrial = result
-            // Save even when Quit requested the disconnect, but don't reopen the window.
-            if !quitting {
-                if NSApp.isHidden { NSApp.unhide(nil) }
-                if window.isMiniaturized { window.deminiaturize(nil) }
-                window.makeKeyAndOrderFront(nil)
-                NSApp.activate()
-            }
+            // Trial builds still surface results; desktop sessions leave focus alone.
+            if build == .trial { showLauncher() }
         }
-        status(failed ? failureTitle : "Disconnected", message, error: failed)
+        status(failed ? failureTitle : reconnect.pending ? "Reconnect pending…" : "Disconnected", message, error: failed)
         updateAction()
     }
 
     private func resetSharing() {
         toMac.state = .off
         toWindows.state = .off
+        filesToMac.state = .off
+        filesToWindows.state = .off
+        imagesToMac.state = .off
+        imagesToWindows.state = .off
+        playbackAudio.state = .off
+                    playbackAudio.state = .off
     }
+
+    @objc private func changePlaybackMute() { viewer?.playbackControl(muteAudio.state == .on ? 101 : 102) }
+
+    @objc private func changePlaybackVolume() { viewer?.playbackControl(UInt8(playbackVolume.integerValue)) }
 
     @objc private func changeAccess() {
         resetSharing()
@@ -580,12 +676,14 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         else if selection.peer == nil { action.title = "Set Up Pairing…" }
         else { action.title = selection.isReconnect ? "Reconnect…" : "Connect…" }
         action.keyEquivalent = editing ? "\r" : ""
-        action.isEnabled = !invalidPreset && (!stopping || reconnect.pending)
+        action.isEnabled = !quitting && !invalidPreset && (!stopping || reconnect.pending)
         action.hasDestructiveAction = viewer != nil && !stopping
         reconnectButton.isHidden = reconnect != .available
         menuReconnect.isHidden = reconnectButton.isHidden
         menuAction.title = action.title
         menuAction.isEnabled = action.isEnabled
+        quickAction.title = action.title
+        updateStatusActions()
         menuPairing.isEnabled = editing && !invalidPreset
         change.isEnabled = menuPairing.isEnabled
         let configured = editing && selection.peer != nil
@@ -594,6 +692,13 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         let canShare = configured && access.selectedSegment == 1
         toMac.isEnabled = canShare
         toWindows.isEnabled = canShare
+        filesToMac.isEnabled = canShare
+        filesToWindows.isEnabled = canShare
+        imagesToMac.isEnabled = canShare
+        imagesToWindows.isEnabled = canShare
+        playbackAudio.isEnabled = canShare
+        muteAudio.isEnabled = viewer?.playbackAudio == true && !stopping
+        playbackVolume.isEnabled = muteAudio.isEnabled
         menuReport.isEnabled = editing && report != nil
         menuFinder.isEnabled = trialURL != nil
         reportButton.isHidden = !menuReport.isEnabled
@@ -609,14 +714,33 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         guard var peer = selection.peer else { editPairing(); return }
         peer.placement = position
         let mode: Access = access.selectedSegment == 1 ? .control : .view
-        let request = SessionRequest(mode, toMac: toMac.state == .on, toWindows: toWindows.state == .on)
+        let request = SessionRequest(mode, toMac: toMac.state == .on, toWindows: toWindows.state == .on,
+                                     filesToMac: filesToMac.state == .on, filesToWindows: filesToWindows.state == .on,
+                                     imagesToMac: imagesToMac.state == .on, imagesToWindows: imagesToWindows.state == .on,
+                                     playbackAudio: playbackAudio.state == .on)
         confirm(peer, request)
     }
 
     private func confirm(_ peer: Peer, _ request: SessionRequest) {
+        showLauncher()
         let alert = NSAlert()
         alert.messageText = "\(request.access == .control ? "Control" : "View") \(peer.host):\(peer.port)?"
-        alert.informativeText = request.confirmation(for: build)
+        let consent = request.confirmation(for: build)
+        if request.access == .control {
+            let scroll = NSTextView.scrollableTextView()
+            scroll.frame.size = NSSize(width: 440, height: 228)
+            let text = scroll.documentView as! NSTextView
+            text.isRichText = false
+            text.isEditable = false
+            text.isSelectable = true
+            text.font = .preferredFont(forTextStyle: .body)
+            text.textContainerInset = NSSize(width: 8, height: 8)
+            text.string = consent
+            text.setAccessibilityLabel("Review session permissions")
+            alert.accessoryView = scroll
+        } else {
+            alert.informativeText = consent
+        }
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: request.access == .control ? "Start Interactive Session" : "Start View Only")
         alert.beginSheetModal(for: window) { [weak self] answer in
@@ -628,24 +752,21 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
     private func connect(_ peer: Peer, _ request: SessionRequest) {
         guard viewer == nil, !quitting else { return }
         do {
+            muteAudio.state = .off
+            playbackVolume.integerValue = 100
             viewer = try Viewer(executable: bundledViewer(), peer: peer, request: request,
                                 build: build) { [weak self] event in
                 guard let self else { return }
                 switch event {
                 case .admitted:
-                    if let value = selection.admitted(peer), let key = preset.preferenceKey {
-                        UserDefaults.standard.set(value, forKey: key)
-                    }
-                    reconnect.admitted(request.access, build: build)
-                    status(request.access == .control ? "Connected · Interactive" : "Connected · View only",
-                           request.admitted(for: build), active: true)
-                    updateAction()
+                    showAdmission(peer, request)
                 case .reportError:
                     reconnect = .idle
                     status("Disconnecting", "The viewer returned an unreadable report.", error: true)
                     updateAction()
                 case .ended(let outcome):
                     viewer = nil
+                    playbackAudio.state = .off
                     let next = reconnect.ended(outcome)
                     showResult(outcome)
                     if case .failed = outcome, !quitting, !NSApp.isActive {
@@ -655,14 +776,29 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
                     else if let next { offerReconnect(peer, token: next) }
                 }
             }
-            status("Connecting…", "Waiting for Windows to authenticate and admit this session.")
-            updateAction()
+            showConnecting()
         } catch let error as ValidationError {
             showResult(.failed(error.message), failureTitle: "Viewer unavailable")
         } catch {
             showResult(.failed("macOS could not start the bundled Union viewer. Check the app signature and permissions."),
                        failureTitle: "Viewer unavailable")
         }
+    }
+
+    private func showConnecting() {
+        status("Connecting…", "Waiting for Windows to authenticate and admit this session.")
+        updateAction()
+    }
+
+    private func showAdmission(_ peer: Peer, _ request: SessionRequest) {
+        if let value = selection.admitted(peer), let key = preset.preferenceKey {
+            UserDefaults.standard.set(value, forKey: key)
+        }
+        reconnect.admitted(request.access, build: build)
+        window.orderOut(nil)
+        status(request.access == .control ? "Connected · Interactive" : "Connected · View only",
+               request.admitted(for: build), active: true)
+        updateAction()
     }
 
     @objc private func reconnectSession() {
@@ -675,8 +811,10 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
         if let viewer {
             viewer.stop()
             status("Disconnecting…", reconnect.pending
-                   ? "Closing the viewer before asking for fresh approval. Clipboard will be off."
+                   ? "Closing the viewer before asking for fresh approval. Clipboard and playback audio will be off."
                    : "Waiting for the viewer to close.")
+        } else {
+            status("Disconnected", notice.stringValue)
         }
         updateAction()
     }
@@ -687,22 +825,88 @@ final class Union: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarD
                   let request = self.reconnect.confirmation(token) else { return }
             access.selectedSegment = 1
             changeAccess()
+            status("Disconnected", notice.stringValue)
             confirm(peer, request)
         }
     }
 
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
-        NSApp.terminate(nil)
-        return false
-    }
+    func windowShouldClose(_ sender: NSWindow) -> Bool { sender.attachedSheet == nil }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         quitting = true
         guard viewer != nil else {
             reconnect = .idle
+            updateAction()
             return .terminateNow
         }
         disconnect()
         return .terminateLater
     }
 }
+
+#if LAUNCHER_CHECKS
+extension Union {
+    static func checkOfflineLauncher(_ peer: Peer) -> Union {
+        precondition(NSApplication.shared.setActivationPolicy(.accessory))
+        let launcher = Union()
+        let menu = launcher.statusMenu
+        launcher.layoutWindow()
+        launcher.window.setFrameOrigin(NSPoint(x: -8000, y: -8000))
+        launcher.window.alphaValue = 0
+        launcher.window.ignoresMouseEvents = true
+        launcher.window.animationBehavior = .none
+        launcher.displaySelection()
+        precondition(launcher.menuStatus.title == "Not connected" && launcher.quickAction.title == "Set Up Pairing…")
+        precondition(launcher.menuStatus.image?.isTemplate == true)
+        launcher.selection.change(to: peer, remember: false) // Never touch actual launcher preferences.
+        launcher.displaySelection()
+        precondition(launcher.menuDestination.title == "Windows · \(peer.host):\(peer.port)")
+        precondition(launcher.quickAction.isEnabled && launcher.quickAction.title == "Connect…")
+        launcher.performQuickAction()
+        guard let sheet = launcher.window.attachedSheet else { fatalError("Quick Connect bypassed confirmation") }
+        launcher.menuNeedsUpdate(menu)
+        precondition(!launcher.quickAction.isEnabled && launcher.viewer == nil)
+        launcher.window.endSheet(sheet, returnCode: .alertFirstButtonReturn)
+        precondition(launcher.viewer == nil)
+        precondition(!launcher.applicationShouldTerminateAfterLastWindowClosed(NSApp))
+        let closeOnly = launcher.windowShouldClose(launcher.window)
+        precondition(closeOnly && !launcher.quitting)
+        launcher.window.close()
+        precondition(!launcher.window.isVisible)
+        let idleQuit = Union()
+        precondition(launcher.quickQuit.target === NSApp && idleQuit.applicationShouldTerminate(NSApp) == .terminateNow)
+        return launcher
+    }
+
+    func checkOfflineConnecting(_ viewer: Viewer) {
+        self.viewer = viewer
+        showConnecting()
+        precondition(menuStatus.title == "Connecting…" && quickAction.isEnabled && quickAction.title == "Disconnect",
+                     "Busy menu: \(menuStatus.title), \(quickAction.title), enabled=\(quickAction.isEnabled), sheet=\(window.attachedSheet != nil)")
+        showLauncher()
+        precondition(window.isVisible)
+    }
+
+    func checkOfflineAdmission(_ peer: Peer, _ request: SessionRequest, quit: Bool) {
+        showAdmission(peer, request)
+        precondition(!window.isVisible && menuStatus.title == "Connected · Interactive")
+        precondition(stateIcon.contentTintColor == .systemGreen && quickAction.title == "Disconnect")
+        precondition(menuStatus.image?.accessibilityDescription == "Union — Connected · Interactive")
+        if quit { precondition(applicationShouldTerminate(NSApp) == .terminateLater) }
+        else { performQuickAction() }
+        precondition(viewer?.stopping == true && !quickAction.isEnabled && menuStatus.title == "Disconnecting…")
+        precondition(quickQuit.isEnabled != quit && !reconnect.pending)
+    }
+
+    func checkOfflineEnd(_ outcome: SessionEnd) {
+        viewer = nil
+        showResult(outcome)
+        precondition(!window.isVisible && menuStatus.title == "Disconnected")
+        precondition(quickAction.isEnabled != quitting && quickAction.title == "Reconnect…")
+    }
+
+    private func performQuickAction() {
+        statusMenu.performActionForItem(at: statusMenu.index(of: quickAction))
+    }
+}
+#endif

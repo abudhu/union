@@ -7,7 +7,8 @@ using System.Text.Json.Serialization;
 namespace Union;
 
 internal sealed record Snapshot(string State, string Message, string Mac, string Pin, string Bind,
-    string Codec, int Mbps, int Fps, bool Clipboard, int Remaining, string Reports, bool Saved);
+    string Codec, int Mbps, int Fps, string? Clipboard, int Remaining, string Reports, bool Saved,
+    string? Files, string? Images, [property: JsonPropertyName("playback_audio")] bool PlaybackAudio);
 
 // Only the Rust controller owns the reviewed group and the host's stop handle.
 // The window owns its stdin; closing it revokes the group even during startup.

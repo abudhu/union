@@ -23,46 +23,65 @@ struct SessionRequest {
 
     let access: Access
     let clipboard: Clipboard?
+    let files: Clipboard?
+    let images: Clipboard?
+    let playbackAudio: Bool
 
-    init(_ access: Access, toMac: Bool = false, toWindows: Bool = false) {
+    init(_ access: Access, toMac: Bool = false, toWindows: Bool = false,
+         filesToMac: Bool = false, filesToWindows: Bool = false,
+         imagesToMac: Bool = false, imagesToWindows: Bool = false, playbackAudio: Bool = false) {
         self.access = access
-        switch (access, toMac, toWindows) {
-        case (.control, true, true): clipboard = .both
-        case (.control, true, false): clipboard = .toMac
-        case (.control, false, true): clipboard = .toWindows
-        default: clipboard = nil
+        func selected(_ mac: Bool, _ windows: Bool) -> Clipboard? {
+            switch (access, mac, windows) {
+            case (.control, true, true): .both
+            case (.control, true, false): .toMac
+            case (.control, false, true): .toWindows
+            default: nil
+            }
         }
+        self.clipboard = selected(toMac, toWindows)
+        self.files = selected(filesToMac, filesToWindows)
+        self.images = selected(imagesToMac, imagesToWindows)
+        self.playbackAudio = access == .control && playbackAudio
     }
 
     func confirmation(for build: LauncherBuild) -> String {
         guard access == .control else {
-            return "View only sends no keyboard or mouse input and shares no clipboard. Windows must be listening in view-only mode."
+            return "View only sends no keyboard or mouse input and shares no clipboard or audio. Windows must be listening in view-only mode."
         }
-        let input = "Keyboard and mouse input can reach the entire Windows desktop, including the foreground app. Wait for green in the viewer before typing."
-        guard let clipboard else {
-            return input + " Control–Option–Escape pauses input. Clipboard off." + build.reconnectNotice
+        var lines = ["Keyboard and mouse input can reach the entire Windows desktop, including the foreground app. Wait for green in the viewer before typing."]
+        if let clipboard {
+            lines.append("Plain text: \(clipboard.direction), if Windows allows it. Newly copied plain text (up to 32 KiB) from any app, including passwords, can replace the receiving clipboard.")
+        } else {
+            lines.append("Plain text off.")
         }
-        return """
-        \(input)
-
-        Clipboard: \(clipboard.direction) for this session only, if Windows allows it. Newly copied plain text (up to 32 KiB) from any app is shared automatically and replaces the receiving clipboard. This can include passwords.
-
-        Leaving the picture does not pause sharing. Control–Option–Escape pauses input and sharing.\(build.reconnectNotice)
-        """
+        if let images {
+            lines.append("Images: \(images.direction), if Windows allows it. New supported images from any app, including screenshots, can replace the receiving clipboard.")
+        }
+        if let files {
+            lines.append("File clipboard: \(files.direction), if Windows allows it. Files are never shared automatically. Accept copies into Union Received Files before putting them on your clipboard.")
+        }
+        if playbackAudio {
+            lines.append("Playback audio: hear the Windows default output if Windows allows it, including calls and notifications. No microphones are shared. Desktop loss or disconnect ends audio.")
+        }
+        lines.append("Control–Option–Escape pauses input and clipboard sharing. Leaving the picture does not pause sharing.\(build.reconnectNotice)")
+        return lines.joined(separator: "\n\n")
     }
 
     func admitted(for build: LauncherBuild) -> String {
         guard access == .control else {
-            return "Windows admitted this session. Keyboard and mouse input stay on this Mac. Clipboard off."
+            return "Windows admitted this session. Keyboard and mouse input stay on this Mac. Clipboard and playback off."
         }
         var input = "Wait for green in the viewer. It means Windows granted control, not that an app received input. If an elevated app blocks input, select a regular window on Windows."
         if build == .desktop {
             input += "\nRed border: Windows pointer position is unconfirmed. Input is still sent. Stop typing and check the Surface."
         }
-        guard let clipboard else {
-            return input + "\nClipboard off. Control–Option–Escape pauses input." + build.reconnectNotice
-        }
-        return input + "\nPlain text requested: \(clipboard.direction), even outside the picture. Control–Option–Escape pauses input and sharing." + build.reconnectNotice
+        if let clipboard { input += "\nPlain text requested: \(clipboard.direction), even outside the picture." }
+        else { input += "\nPlain text off." }
+        if let images { input += "\nImages requested: \(images.direction), if Windows also allows it." }
+        if let files { input += "\nFile clipboard requested: \(files.direction). Use the File Clipboard panel to approve copies." }
+        if playbackAudio { input += "\nWindows playback requested. Mute and volume only affect Union on this Mac." }
+        return input + " Control–Option–Escape pauses input and clipboard sharing." + build.reconnectNotice
     }
 }
 
@@ -147,6 +166,9 @@ struct Peer: Equatable {
         if let clipboard = request.clipboard {
             arguments += ["--clipboard", clipboard.rawValue]
         }
+        if let files = request.files { arguments += ["--file-clipboard", files.rawValue] }
+        if let images = request.images { arguments += ["--image-clipboard", images.rawValue] }
+        if request.playbackAudio { arguments.append("--playback-audio") }
         arguments.append("--json")
         return arguments
     }
@@ -159,7 +181,7 @@ enum LauncherBuild {
 
     var reconnectNotice: String {
         self == .desktop
-            ? "\n\nAfter a clean disconnect, Windows waits up to 2 minutes. Reconnect asks for fresh approval with clipboard off."
+            ? "\n\nAfter a clean disconnect, Windows waits up to 2 minutes. Reconnect asks for fresh approval with clipboard and playback audio off."
             : ""
     }
 }
@@ -762,11 +784,19 @@ final class Viewer {
     private let process = Process()
     private let input = Pipe()
     private(set) var stopping = false
+    let playbackAudio: Bool
     private var forced = false
 
     init(executable: URL, peer: Peer, request: SessionRequest, build: LauncherBuild,
          notify: @escaping @MainActor (Event) -> Void) throws {
         let output = Pipe()
+        playbackAudio = request.playbackAudio
+        if playbackAudio {
+            let fd = input.fileHandleForWriting.fileDescriptor
+            guard fcntl(fd, F_SETNOSIGPIPE, 1) != -1, fcntl(fd, F_SETFL, O_NONBLOCK) != -1 else {
+                throw ValidationError("Could not initialize playback controls.")
+            }
+        }
         process.executableURL = executable
         process.arguments = peer.arguments(for: request)
         var environment = ["UNION_DESKTOP": "1"]
@@ -812,6 +842,12 @@ final class Viewer {
                                          forced: self.forced, testBuild: build.recordsResults)))
             }
         }
+    }
+
+    func playbackControl(_ command: UInt8) {
+        guard playbackAudio && !stopping && process.isRunning else { return }
+        var byte = command
+        _ = Darwin.write(input.fileHandleForWriting.fileDescriptor, &byte, 1)
     }
 
     func stop() {

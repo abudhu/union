@@ -4,6 +4,7 @@ use std::{env, path::PathBuf, process::Command};
 fn main() {
     println!("cargo:rerun-if-changed=native/probe.m");
     println!("cargo:rerun-if-changed=native/clipboard.m");
+    println!("cargo:rerun-if-changed=native/files.m");
     println!("cargo:rerun-if-changed=native/keyboard.h");
     println!("cargo:rerun-if-changed=native/image_input.h");
     println!("cargo:rerun-if-changed=native/display.h");
@@ -52,7 +53,7 @@ fn main() {
             "native bridge archive failed"
         );
     };
-    archive("union_probe", &["probe", "clipboard"], &[]);
+    archive("union_probe", &["probe", "clipboard", "files"], &[]);
     if arch == "arm64" {
         // Only the offline benchmark's decoder module requests this archive.
         println!("cargo:rerun-if-changed=native/codec_bench.m");
@@ -69,6 +70,7 @@ fn main() {
         "CoreMedia",
         "CoreVideo",
         "CoreGraphics",
+        "ImageIO",
         "Metal",
         "CoreFoundation",
         "VideoToolbox",

@@ -44,7 +44,7 @@ extern "C" fn copy_text(output: *mut c_void, bytes: *const u8, length: usize) ->
     .is_ok()
 }
 
-extern "C" fn permitted(context: *const c_void) -> bool {
+pub(crate) extern "C" fn permitted(context: *const c_void) -> bool {
     std::panic::catch_unwind(|| {
         // SAFETY: write lends the predicate synchronously on the same thread.
         let allowed = unsafe { *context.cast::<&dyn Fn() -> bool>() };

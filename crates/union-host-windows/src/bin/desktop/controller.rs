@@ -1,5 +1,5 @@
 use super::{
-    session::{End, Group, LIMIT, Receipt, Session, Stage, Video},
+    session::{ClipboardDirections, End, Group, LIMIT, Receipt, Session, Stage, Video},
     store::{self, Import, Profile, Store},
 };
 use serde::{Deserialize, Serialize};
@@ -31,7 +31,11 @@ enum Request {
         codec: VideoCodec,
         mbps: u8,
         fps: u8,
-        clipboard: bool,
+        clipboard: Option<ClipboardDirections>,
+        files: Option<ClipboardDirections>,
+        images: Option<ClipboardDirections>,
+        #[serde(default)]
+        playback_audio: bool,
     },
     Start {},
     Cancel {},
@@ -69,7 +73,10 @@ struct Snapshot<'a> {
     reports: &'a str,
     #[serde(flatten)]
     video: Video,
-    clipboard: bool,
+    clipboard: Option<ClipboardDirections>,
+    files: Option<ClipboardDirections>,
+    images: Option<ClipboardDirections>,
+    playback_audio: bool,
     remaining: u8,
     saved: bool,
 }
@@ -91,7 +98,10 @@ impl<'a> Snapshot<'a> {
             pin: profile.map_or("", |p| &p.pin),
             reports: folder.and_then(Path::to_str).unwrap_or_default(),
             video: group.map_or(video, |g| g.video),
-            clipboard: group.is_some_and(|g| g.clipboard),
+            clipboard: group.and_then(|g| g.clipboard),
+            files: group.and_then(|g| g.files),
+            images: group.and_then(|g| g.images),
+            playback_audio: group.is_some_and(|g| g.playback_audio),
             remaining: group.map_or(LIMIT, |g| g.remaining),
             saved: profile.is_some(),
         }
@@ -258,23 +268,38 @@ impl Controller {
         Ok(message)
     }
 
-    fn review(&mut self, video: Video, clipboard: bool) -> Result<String, &'static str> {
+    fn review(
+        &mut self,
+        video: Video,
+        clipboard: Option<ClipboardDirections>,
+        files: Option<ClipboardDirections>,
+        images: Option<ClipboardDirections>,
+        playback_audio: bool,
+    ) -> Result<String, &'static str> {
         let p = self.profile.as_ref().ok_or(NO_MAC)?;
         self.store.peer(p)?;
-        let group = Group::review(video, clipboard)?;
-        let text = if clipboard {
-            "New plain text copied in ANY app, including passwords, can replace either clipboard. The Mac must opt in each time."
+        let group = Group::review(video, clipboard, files, images, playback_audio)?;
+        let audio = if playback_audio {
+            "The Mac can hear playback from any app on the Windows default output, including calls and notifications. This is not microphone sharing. Windows playback continues locally. The Mac must opt in; reconnects are silent."
         } else {
-            "Clipboard sharing is off."
+            "Windows playback sharing is off."
         };
+        let text = clipboard.map_or_else(|| "Plain-text sharing is off.".into(), |d| format!(
+            "Plain text ({}): new copies from ANY app, including passwords, replace the receiving clipboard. The Mac must opt in each time.", d.description()));
+        let image = images.map_or_else(|| "Image sharing is off.".into(), |d| format!(
+            "Images ({}, first connection only): new supported images from ANY app, including screenshots, replace the receiving clipboard. The Mac must separately opt in.", d.description()));
         let mut message = format!(
-            "Allow this Mac to view your entire built-in display and control the keyboard and mouse?\n\nThis PC: {}\nMac: {}\nVerify the full Mac fingerprint independently:\n{}\n{}\n\nVideo: {video}\n{text}\n\nStay present. Up to {LIMIT} sessions, including reconnects after clean disconnects. The Mac must approve each session and connect within {CONTROL_ADMISSION_SECONDS} seconds each time. Stop or close Union to end access.\n\nSave diagnostics locally in:\n{}",
+            "Allow this Mac to view your entire built-in display and control the keyboard and mouse?\n\nThis PC: {}\nMac: {}\nVerify the full Mac fingerprint independently:\n{}\n{}\n\nVideo: {video}\n{text}\n{image}\n{audio}\n\nStay present. Up to {LIMIT} sessions, including reconnects after clean disconnects. The Mac must approve each session and connect within {CONTROL_ADMISSION_SECONDS} seconds each time. Stop or close Union to end access.\n\nSave diagnostics locally in:\n{}",
             p.bind,
             p.mac,
             &p.pin[..32],
             &p.pin[32..],
             self.store.local.display()
         );
+        if let Some(files) = files {
+            use std::fmt::Write;
+            write!(message, "\n\nFile clipboard: {} for the first connection only, if the Mac opts in. Copy deliberately in each direction. Accept incoming files into this account's Union Received Files, then separately put them on the clipboard.", files.description()).unwrap();
+        }
         if let Some(dir) = &self.shared {
             use std::fmt::Write;
             write!(
@@ -351,9 +376,18 @@ impl Controller {
                     mbps,
                     fps,
                     clipboard,
+                    files,
+                    images,
+                    playback_audio,
                 },
                 Phase::Idle,
-            ) => self.review(Video { codec, mbps, fps }, clipboard),
+            ) => self.review(
+                Video { codec, mbps, fps },
+                clipboard,
+                files,
+                images,
+                playback_audio,
+            ),
             (Request::Start {}, Phase::Review(group)) => self.next(group),
             (Request::Cancel {} | Request::Stop {}, _) => {
                 Ok(if self.profile.is_some() { OFF } else { NO_MAC }.into())
@@ -664,7 +698,7 @@ mod tests {
     #[test]
     fn only_confirmed_video_is_remembered_and_start_cannot_replay() {
         let setup = Setup::new("review-confirmation");
-        let review = json!({"op":"review","codec":"hevc","mbps":16,"fps":30,"clipboard":true});
+        let review = json!({"op":"review","codec":"hevc","mbps":16,"fps":30,"clipboard":"to-windows","files":"both","images":"to-mac","playback_audio":true});
         let start = json!({"op":"start"});
         let results = transcript(
             &setup,
@@ -679,23 +713,31 @@ mod tests {
         assert_eq!(results[3]["state"], "review");
         let consent = results[3]["message"].as_str().unwrap();
         assert!(consent.contains("passwords"));
+        assert!(consent.contains("default output"));
         assert!(consent.contains("Windows Trial.txt"));
         assert!(consent.contains("HEVC · 16 Mbps · 30 fps"));
-        assert_eq!(results[4]["clipboard"], false);
+        assert!(results[4]["clipboard"].is_null());
+        assert_eq!(results[4]["playback_audio"], false);
         assert_eq!(results[5]["state"], "idle");
         assert_eq!(setup.store().video().unwrap(), Video::default());
 
         let approved = transcript(&setup, &[review, start.clone(), start]);
         assert_eq!(approved[1]["reports"], "");
-        assert_eq!(approved[1]["clipboard"], true);
+        assert_eq!(approved[1]["clipboard"], "to-windows");
+        assert_eq!(approved[1]["images"], "to-mac");
+        assert_eq!(approved[1]["files"], "both");
+        assert_eq!(approved[1]["playback_audio"], true);
         assert_eq!(approved[2]["state"], "idle");
-        assert_eq!(approved[2]["clipboard"], false);
+        assert!(approved[2]["clipboard"].is_null());
         assert_ne!(approved[2]["message"], approved[3]["message"]);
         let reopened = transcript(&setup, &[json!({"op":"forget"})]);
         assert_eq!(reopened[0]["codec"], "hevc");
         assert_eq!(reopened[0]["mbps"], 16);
         assert_eq!(reopened[0]["fps"], 30);
-        assert_eq!(reopened[0]["clipboard"], false);
+        assert!(reopened[0]["clipboard"].is_null());
+        assert!(reopened[0]["images"].is_null());
+        assert!(reopened[0]["files"].is_null());
+        assert_eq!(reopened[0]["playback_audio"], false);
         assert_eq!(reopened[1]["mac"], "");
         let store = setup.store();
         assert_eq!(store.video().unwrap(), Video::default());
@@ -707,7 +749,7 @@ mod tests {
         for invalid in [
             br#"{"op":"start"}"#.as_slice(),
             b"{\"op\":\"start\",\"clipboard\":true}\n",
-            b"{\"op\":\"review\",\"codec\":\"h264\",\"mbps\":24,\"fps\":60}\n",
+            b"{\"op\":\"review\",\"codec\":\"h264\",\"mbps\":24,\"fps\":60,\"clipboard\":true}\n",
         ] {
             let (tx, rx) = mpsc::sync_channel(1);
             requests(invalid, tx);
@@ -720,7 +762,14 @@ mod tests {
         let setup = Setup::new("bad-copy");
         let (mut controller, _) = Controller::open(setup.store(), None, || false);
         controller.shared = Some(setup.profile()); // A file, never a directory.
-        let group = Group::review(Video::default(), true).unwrap();
+        let group = Group::review(
+            Video::default(),
+            Some(ClipboardDirections::ToMac),
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         controller
             .save_copy(
                 group,
@@ -735,7 +784,7 @@ mod tests {
         let result = controller.request(Ok(Request::Stop {})).unwrap();
         let snapshot = controller.snapshot(&result);
         assert_eq!(snapshot.state, "idle");
-        assert!(!snapshot.clipboard);
+        assert!(snapshot.clipboard.is_none());
         assert_eq!(snapshot.reports, "");
         assert!(snapshot.message.contains("not confirmed"));
         if let Some(job) = controller.abandoned.take() {

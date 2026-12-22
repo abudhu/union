@@ -2,7 +2,10 @@
 use std::{
     future::poll_fn,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, Wake, Waker, ready},
 };
 
@@ -19,11 +22,15 @@ use union_core::{
 };
 
 use crate::{
-    Role,
-    session::{ClipboardLink, IO_LIMIT, TextOwner},
-    tls::{INTERACTIVE_ALPN, STREAM_WINDOW, inbound_uni_limit},
+    InteractiveExtensions, Role,
+    files::FileLane,
+    image::ImageLink,
+    session::{ClipboardBidi, ClipboardLink, IO_LIMIT, Route, TextOwner},
+    tls::{STREAM_WINDOW, enable_image_credit, inbound_uni_limit, is_interactive_alpn},
     video::VideoFailure,
 };
+
+pub(crate) mod audio;
 
 pub const STREAM_RECEIVE_WINDOW: usize = STREAM_WINDOW as usize;
 /// Canonical on-wire limit, independent of the negotiated QUIC credit.
@@ -174,6 +181,10 @@ struct State {
     lanes: Lanes,
     incoming: Incoming,
     clipboard: Option<TextOwner>,
+    file_sharing: Option<Arc<AtomicBool>>,
+    images: Option<TextOwner>,
+    clipboard_bidi: Option<ClipboardBidi>,
+    audio: Option<audio::AudioState>,
 }
 
 #[derive(Clone, Copy)]
@@ -440,10 +451,20 @@ impl DataStreams {
     pub(crate) fn new(link: &Connection, role: Role, binding: SessionInfo, alpn: &[u8]) -> Self {
         let (changed, _) = watch::channel(());
         let close_waker = Waker::from(Arc::new(CloseWake(changed.clone())));
+        let interactive = is_interactive_alpn(alpn);
+        let extensions = if interactive {
+            InteractiveExtensions::negotiated(link)
+        } else {
+            InteractiveExtensions::default()
+        };
+        let clipboard_bidi = extensions.images.then(|| {
+            enable_image_credit(link, role);
+            ClipboardBidi::default()
+        });
         Self(Arc::new(Shared {
             role,
             binding,
-            interactive: alpn == INTERACTIVE_ALPN,
+            interactive,
             state: Mutex::new(State {
                 link: Some(link.clone()),
                 close_wait: None,
@@ -451,6 +472,10 @@ impl DataStreams {
                 lanes: Lanes::default(),
                 incoming: Incoming::default(),
                 clipboard: None,
+                file_sharing: None,
+                images: None,
+                clipboard_bidi,
+                audio: extensions.playback_audio.then(audio::AudioState::new),
             }),
             changed,
             close_waker,
@@ -479,32 +504,85 @@ impl DataStreams {
     }
 
     pub(crate) fn clipboard(&self, directions: Directions) -> Option<ClipboardLink> {
+        self.claim_clipboard(directions, Route::Text)
+    }
+
+    pub(crate) fn clipboard_images(&self, directions: Directions) -> Option<ImageLink> {
+        self.claim_clipboard(directions, Route::Image)
+            .map(ImageLink)
+    }
+
+    fn claim_clipboard(&self, directions: Directions, route: Route) -> Option<ClipboardLink> {
         if !self.0.interactive || !directions.enabled() {
             return None;
         }
         let mut state = self.state();
-        if state.clipboard.is_some() {
+        let slot = match route {
+            Route::Text => &state.clipboard,
+            Route::Image => &state.images,
+        };
+        if slot.is_some() {
             return None;
         }
         let info = SessionInfo {
             generation: state.current().ok()?,
             ..self.0.binding
         };
-        let (owner, link) = TextOwner::claim(state.live().ok()?, self.0.role, info, directions)?;
-        state.clipboard = Some(owner);
+        let (owner, link) = TextOwner::claim(
+            state.live().ok()?,
+            self.0.role,
+            info,
+            directions,
+            state.clipboard_bidi.clone(),
+            route,
+        )?;
+        match route {
+            Route::Text => state.clipboard = Some(owner),
+            Route::Image => state.images = Some(owner),
+        }
         Some(link)
+    }
+
+    /// Claim the optional file extension on this paired interactive admission.
+    /// Off by default; exactly one claim per side, never via bulk capability.
+    pub fn file_sharing(&self, directions: Directions) -> Option<FileLane> {
+        if !self.0.interactive || !directions.enabled() {
+            return None;
+        }
+        let mut state = self.state();
+        if state.file_sharing.is_some() {
+            return None;
+        }
+        let info = SessionInfo {
+            generation: state.current().ok()?,
+            ..self.0.binding
+        };
+        let link = state.live().ok()?.clone();
+        let valid = Arc::new(AtomicBool::new(true));
+        state.file_sharing = Some(valid.clone());
+        Some(FileLane::claim(link, valid, self.0.role, info, directions))
+    }
+
+    pub(crate) fn fence_files(&self) {
+        if let Some(valid) = &self.state().file_sharing {
+            valid.store(false, Ordering::Release);
+        }
     }
 
     /// End application access before the terminal receipt, retaining the
     /// stream until peer close. Dropping it now would send a premature RESET.
     pub(crate) fn fence_clipboard(&self) {
-        if let Some(owner) = &self.state().clipboard {
+        let state = self.state();
+        for owner in [&state.clipboard, &state.images].into_iter().flatten() {
             owner.generation(None);
         }
     }
 
     pub(crate) fn stop_clipboard(&self) {
-        self.state().clipboard = None;
+        let mut state = self.state();
+        state.clipboard = None;
+        state.images = None;
+        state.clipboard_bidi = None;
     }
 
     pub(crate) fn fence_generation(&self, next: u64) {
@@ -521,11 +599,14 @@ impl DataStreams {
             if state.link.is_none() {
                 return;
             }
-            if let Some(clipboard) = &state.clipboard {
+            for clipboard in [&state.clipboard, &state.images].into_iter().flatten() {
                 clipboard.generation(match generation {
                     Generation::Current(value) => Some(value),
                     Generation::Advancing(_) => None,
                 });
+            }
+            if let Some(valid) = &state.file_sharing {
+                valid.store(false, Ordering::Release);
             }
             state.generation = generation;
             // Drops idle and active streams, sending RESET/STOP as appropriate.
@@ -554,6 +635,12 @@ impl DataStreams {
         {
             let mut state = self.state();
             state.clipboard = None;
+            if let Some(valid) = state.file_sharing.take() {
+                valid.store(false, Ordering::Release);
+            }
+            state.images = None;
+            state.clipboard_bidi = None;
+            state.audio = None;
             let link = state.link.take();
             fence_control();
             state.lanes = Lanes::default();
@@ -570,6 +657,10 @@ impl DataStreams {
         state.link.is_none()
             && state.close_wait.is_none()
             && state.clipboard.is_none()
+            && state.file_sharing.is_none()
+            && state.images.is_none()
+            && state.clipboard_bidi.is_none()
+            && state.audio.is_none()
             && state.lanes.send.iter().all(Option::is_none)
             && state.lanes.receive.iter().all(Option::is_none)
             && state.incoming.next.is_none()

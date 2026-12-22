@@ -278,7 +278,10 @@ async fn play<D: DecodeBackend, A: LiveAuthority, R: LaneReader>(
         Ok(intake) => intake,
         Err(error) => return finish(chain, LaneEnd::Failed, Err(error), None, false),
     };
+    // The last decoded sequence is still the EOF barrier. A renderer that
+    // pinned it can make room for one successor without acknowledging it.
     let mut awaiting_ack = None;
+    let mut pinned = false;
     let mut replace_at = None;
     let mut result = Ok(());
     let mut interrupt = loop {
@@ -294,19 +297,21 @@ async fn play<D: DecodeBackend, A: LiveAuthority, R: LaneReader>(
                 match *gate.presentation.borrow_and_update() {
                     Some(EnqueueAttempt::Enqueued(seq)) if awaiting_ack == Some(seq) => {
                         awaiting_ack = None;
+                        pinned = false;
                         replace_at = None;
                     }
-                    // Only the start of work for this exact source earns
-                    // a grace. Busy polls and delayed ACKs do not count.
-                    Some(EnqueueAttempt::Started(seq)) if awaiting_ack == Some(seq) && replace_at.is_some() => {
-                        replace_at = Some(tokio::time::Instant::now() + ENQUEUE_GRACE);
+                    Some(EnqueueAttempt::Started(seq))
+                        if interactive && seq != 0 && awaiting_ack == Some(seq) =>
+                    {
+                        pinned = true;
                     }
                     _ => (),
                 }
             }
             () = async { tokio::time::sleep_until(replace_at.unwrap()).await },
                 if replace_at.is_some() && !stalled => (),
-            Some((record, received)) = intake.slot.recv(), if awaiting_ack.is_none() || stalled => {
+            Some((record, received)) = intake.slot.recv(),
+                if awaiting_ack.is_none() || pinned || stalled => {
                 // A read's transport fence can predate an entire native turn.
                 // Recheck the exact bound owner before admitting buffered bytes.
                 match gate.if_running(|| chain.source.is_current()) {
@@ -320,8 +325,14 @@ async fn play<D: DecodeBackend, A: LiveAuthority, R: LaneReader>(
                     Ok(Event::Decoded(meta)) => {
                         awaiting_ack = Some(meta.sequence);
                         gate.frame_ready.notify_one();
-                        // Pin each generation's first IDR. During a stall
-                        // keep draining in order, without a grace per AU.
+                        if std::mem::take(&mut pinned) {
+                            chain.report.decoded_ahead_of_enqueue += 1;
+                            // Give the new waiting image its own grace. A
+                            // stale ACK for the pinned image cannot clear it.
+                            replace_at = None;
+                        }
+                        // The first IDR requires a real enqueue. During a
+                        // stall keep decoding in order without a grace per AU.
                         if interactive && meta.sequence != 0 {
                             replace_at
                                 .get_or_insert_with(|| tokio::time::Instant::now() + ENQUEUE_GRACE);

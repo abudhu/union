@@ -36,6 +36,31 @@ impl InputLab {
     }
 
     fn with_profile(profile: ControlIdle) -> Result<Self, SessionFailure> {
+        Self::with_alpns(profile, profile.alpn(), profile.alpn())
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_image_consent(host: bool, client: bool) -> Result<Self, SessionFailure> {
+        let images = |images| crate::InteractiveExtensions {
+            images,
+            playback_audio: false,
+        };
+        Self::with_extensions(images(host), images(client))
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_extensions(
+        host: crate::InteractiveExtensions,
+        client: crate::InteractiveExtensions,
+    ) -> Result<Self, SessionFailure> {
+        Self::with_alpns(ControlIdle::Interactive, host.alpn(), client.alpn())
+    }
+
+    fn with_alpns(
+        profile: ControlIdle,
+        host_alpn: &[u8],
+        client_alpn: &[u8],
+    ) -> Result<Self, SessionFailure> {
         let (host, host_pin) = memory::identity(Role::Host)?;
         let (client, client_pin) = memory::identity(Role::Client)?;
         let mut config = interactive::config(&host, &client_pin);
@@ -43,10 +68,10 @@ impl InputLab {
             config.capabilities = CAP_VIDEO;
         }
         let opening = ClientOpening::new(config.expected_peer, config.local, config.capabilities)?;
-        let mut tls = client_config_with_alpn(&client, &host_pin, profile.alpn())?;
-        tls.transport_config(view_transport(Role::Client, profile.alpn()));
+        let mut tls = client_config_with_alpn(&client, &host_pin, client_alpn)?;
+        tls.transport_config(view_transport(Role::Client, client_alpn));
         let (paired, endpoint) =
-            memory::endpoints_with_alpn(&host, &client_pin, Duration::ZERO, profile.alpn())?;
+            memory::endpoints_with_alpn(&host, &client_pin, Duration::ZERO, host_alpn)?;
         let listener = SessionListener::bind_paired(config, profile, || Ok(paired))?;
         Ok(Self {
             listener,

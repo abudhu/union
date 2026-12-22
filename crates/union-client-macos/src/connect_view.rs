@@ -4,7 +4,10 @@ use std::{
     fmt::Write,
     path::Path,
     process::ExitCode,
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{
+        Arc,
+        mpsc::{self, RecvTimeoutError},
+    },
     thread,
     time::{Duration, Instant as WallInstant},
 };
@@ -52,7 +55,8 @@ const DESKTOP_TICK: Duration = Duration::from_secs(5);
 const DESKTOP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Only the packaged launcher owns this pipe. EOF (including launcher death)
-/// or a byte requests shutdown. The reader owns no AppKit/decoder state.
+/// or an unrecognized byte requests shutdown. Opted-in audio accepts only
+/// local gain/mute bytes. The reader owns no AppKit/decoder state.
 pub(crate) struct Desktop<'a> {
     // The monitor owns the only receiver. Both the synchronous veto and
     // pending control writes observe its loss without consuming the signal.
@@ -77,16 +81,24 @@ impl<'a> Desktop<'a> {
     fn new(
         watchdog: &'a mpsc::Sender<WallInstant>,
         mut input: impl std::io::Read + Send + 'static,
+        audio: Option<Arc<crate::audio::Controls>>,
     ) -> Result<Self, String> {
         let (app, lifetime) = Self::monitor(watchdog);
         thread::Builder::new()
             .name("union-launcher-lifetime".into())
             .spawn(move || {
-                let _ = input.read_exact(&mut [0]);
+                let mut byte = [0];
+                while input.read_exact(&mut byte).is_ok()
+                    && audio.as_ref().is_some_and(|audio| audio.command(byte[0]))
+                {}
                 drop(lifetime);
             })
             .map_err(|error| format!("start launcher lifetime monitor: {error}"))?;
         Ok(app)
+    }
+
+    pub(crate) fn lifetime(&self) -> watch::Sender<()> {
+        self.close.clone()
     }
 
     pub(crate) fn disconnected(&self) -> bool {
@@ -220,8 +232,11 @@ fn view(
     watchdog: &mpsc::Sender<WallInstant>,
 ) -> Result<(ViewReport, Result<(), String>), String> {
     let launched = std::env::var_os("UNION_DESKTOP").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let audio = options
+        .playback
+        .map(|(volume, muted)| Arc::new(crate::audio::Controls::new(volume, muted)));
     let desktop = launched
-        .then(|| Desktop::new(watchdog, std::io::stdin()))
+        .then(|| Desktop::new(watchdog, std::io::stdin(), audio.clone()))
         .transpose()?;
     let fingerprint = options
         .pin
@@ -245,7 +260,10 @@ fn view(
             connection = async {
                 match options.mode {
                     ConnectMode::View => ClientConnection::connect_view_only(options.host, options.local, &identity, &host).await,
-                    ConnectMode::Control => ClientConnection::connect_interactive(options.host, options.local, &identity, &host).await,
+                    ConnectMode::Control => ClientConnection::connect_interactive_with_extensions(
+                        options.host, options.local, &identity, &host,
+                        union_net::InteractiveExtensions { images: options.images.enabled(), playback_audio: audio.is_some() },
+                    ).await,
                 }
             } => connection.map_err(|error| admission_failure(error, launched))?,
         };
@@ -260,7 +278,7 @@ fn view(
             writeln!(out, "{{\"event\":\"admitted\"}}").and_then(|()| out.flush())
                 .map_err(|e| format!("launcher channel: {e}"))?;
         }
-        Ok(window_probe::run_live(control, deadline, options.placement, options.mode, options.clipboard, desktop).await)
+        Ok(window_probe::run_live(control, deadline, options, desktop, audio).await)
     });
     // A blocked decoder cannot be interrupted. On an unsuccessful join, do
     // not let dropping the runtime wait forever; the CLI exits as failed.
@@ -445,6 +463,8 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
     let mut recovery = String::new();
     append_timing(&mut recovery, &report.timing);
     let mode = if let Some(control) = report.control {
+        write!(recovery, ",\"image_clipboard_requested\":{},\"file_clipboard_requested\":{},\"playback_audio_requested\":{}",
+            report.image_clipboard_requested, report.file_clipboard_requested, report.playback_audio_requested).unwrap();
         if let Some(stats) = report.clipboard {
             write!(recovery,
                 ",\"clipboard\":{{\"paired\":{},\"failed\":{},\"sent\":{},\"received\":{},\"rejected\":{}}}",
@@ -528,7 +548,7 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
             ",\"{}video_recovery\":{{\"retired_generation\":{},\"verified_successor_generation\":{},",
             "\"retired_codec\":{},\"retired_reset_observed\":{},\"retired_frames_received\":{},\"retired_submitted\":{},",
             "\"retired_decoded\":{},\"retired_decoded_idrs\":{},\"retired_enqueued\":{},\"retired_replaced_completed_images\":{},",
-            "\"retired_decoder_quiescent\":{},\"renderer_flushed\":{},",
+            "\"retired_decoded_ahead_of_enqueue\":{},\"retired_decoder_quiescent\":{},\"renderer_flushed\":{},",
             "\"successor_lane_accepted\":{},\"successor_first_enqueued\":{},",
             "\"renderer_total_enqueued\":{},\"renderer_observations_scope\":\"window_lifetime\",",
             "\"gap_to_first_successor_enqueue_ms\":{},\"uninterrupted_playback\":false}}"
@@ -544,6 +564,7 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
             retired(|d| d.keyframes),
             r.retired_enqueued,
             retired(|d| d.replaced_images),
+            retired(|d| d.decoded_ahead_of_enqueue),
             r.retired_quiescent,
             r.renderer_flushed,
             r.successor_lane_accepted,
@@ -557,7 +578,7 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
             "{{\"ok\":{},\"mode\":\"{}\",\"error\":{},\"failure_stage\":{},\"admitted_session_elapsed_ms\":{},",
             "\"host_requested_seconds\":{},\"host_capture_elapsed_us\":{},\"host_frames_published\":{},",
             "\"frames_received\":{},\"submitted\":{},\"decoded\":{},\"replaced_completed_images\":{},\"enqueued\":{},",
-            "\"window_enqueued\":{},\"decoded_idrs\":{},",
+            "\"window_enqueued\":{},\"decoded_idrs\":{},\"decoded_ahead_of_enqueue\":{},",
             "\"renderer_backpressure\":{},\"displayed_image_observations\":{},\"renderer_consumed_frames\":null,",
             "\"codec\":{},\"hardware_required\":true,\"hardware_verified\":{},\"software_fallback\":false,",
             "\"callbacks\":{},\"callback_errors\":{},\"callback_panics\":{},\"queue_overflow\":{},\"callback_after_close\":{},",
@@ -586,6 +607,7 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
             .map_or_else(|| "null".into(), |n| n.to_string()),
         report.present.enqueued,
         measured(d.keyframes),
+        measured(d.decoded_ahead_of_enqueue),
         report.present.renderer_backpressure,
         report.present.displayed_image_observations,
         codec(d.codec),
@@ -642,7 +664,7 @@ mod tests {
     async fn launcher_close_and_explicit_stop_are_both_terminal() {
         let (tx, _) = mpsc::channel();
         for bytes in [&b""[..], &b"x"[..]] {
-            let app = Desktop::new(&tx, bytes).unwrap();
+            let app = Desktop::new(&tx, bytes, None).unwrap();
             tokio::time::timeout(Duration::from_secs(2), Desktop::closed(Some(&app)))
                 .await
                 .unwrap();
@@ -966,6 +988,7 @@ mod tests {
             codec: Some(VideoCodec::Hevc),
             received: 2,
             keyframes: 1,
+            decoded_ahead_of_enqueue: 1,
             ..Default::default()
         });
         assert!(!receipt(&report, None).contains("video_recovery"));
@@ -985,6 +1008,7 @@ mod tests {
                 codec: Some(VideoCodec::Hevc),
                 received: 61,
                 keyframes: 2,
+                decoded_ahead_of_enqueue: 9,
                 replaced_images: 1,
                 ..Default::default()
             }),
@@ -1036,9 +1060,11 @@ mod tests {
         assert!(final_lane.contains("\"codec\":\"hevc\""));
         assert!(first.contains("\"retired_codec\":null"));
         assert!(second.contains("\"retired_codec\":\"hevc\""));
-        assert!(final_lane.contains("\"decoded_idrs\":1,"));
+        assert!(final_lane.contains("\"decoded_idrs\":1,\"decoded_ahead_of_enqueue\":1,"));
         assert!(first.contains("\"retired_decoded_idrs\":null,"));
         assert!(second.contains("\"retired_decoded_idrs\":2,"));
+        assert!(first.contains("\"retired_decoded_ahead_of_enqueue\":null,"));
+        assert!(second.contains("\"retired_decoded_ahead_of_enqueue\":9,"));
         assert!(final_lane.contains("\"frames_received\":2,"));
         assert!(final_lane.contains("\"enqueued\":2,"));
         assert!(final_lane.contains("\"window_enqueued\":63,"));
