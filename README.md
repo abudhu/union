@@ -320,7 +320,13 @@ each connection with both clipboard directions off.
   then asks for fresh approval with clipboard off. **Cancel Reconnect**
   cancels the follow-up, not the disconnect. To choose sharing again, use
   **Disconnect**, select the directions, then connect manually.
-- **Disconnect** or Command–W never starts another viewer. On Windows the
+- With the Mac title bar on, use the yellow button or Command–M to minimize.
+  The session stays connected and clipboard settings stay in effect. Keyboard
+  and mouse control are released. Restore from the Dock and move back into
+  the picture or click to request control again.
+- **Disconnect**, closing the viewer, or quitting it normally (Command–Q or
+  Dock → Quit) never starts another viewer. Reopen Union to reconnect.
+  Force Quit or a network failure can still end sharing. On Windows the
   launcher starts a fresh listener only after a verified clean disconnect
   and successful report saves, for up to eight sessions per approval. Wait
   for **Waiting for Mac** before confirming. A failed session, failed

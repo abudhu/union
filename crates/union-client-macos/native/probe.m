@@ -209,7 +209,7 @@ typedef NS_ENUM(int32_t, WindowFailure) {
     ChromeGeometryFailed = -10, ChromeContentFailed = -11, ChromeLayerFailed = -12,
     ChromeException = -13, SharpAttachmentFailed = -14, PictureFitFailed = -15,
 };
-@interface UnionProbeWindow : NSObject {
+@interface UnionProbeWindow : NSObject <NSApplicationDelegate> {
 @public
     UnionViewerTrial *viewerTrial; // Only installed by the private viewer constructor.
     UnionImageInput *imageInput;
@@ -226,6 +226,8 @@ typedef NS_ENUM(int32_t, WindowFailure) {
 @property WindowFailure windowFailure;
 @property BOOL fillsUsableHeight;
 @property BOOL changingFrame;
+@property BOOL closeRequested;
+@property BOOL launched;
 - (void)toggleChrome:(id)sender;
 - (void)closeViewer:(id)sender;
 @end
@@ -242,6 +244,8 @@ typedef NS_ENUM(int32_t, WindowFailure) {
 @end
 
 static const NSWindowStyleMask titled_style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable;
+// Only live display owners handle minimizing without ending the event pump.
+static const NSWindowStyleMask viewer_titled_style = titled_style | NSWindowStyleMaskMiniaturizable;
 
 static BOOL valid_rect(NSRect rect) {
     return rect.size.width > 0 && rect.size.height > 0 &&
@@ -301,13 +305,15 @@ static void toggle_live_chrome(UnionProbeWindow *p) {
     BOOL mutating = NO;
     @try {
         NSWindow *window = p.window;
-        if (!window.visible || p.changingFrame || (p.display && p.display->transitioning)) return;
+        if (!window.visible || p.changingFrame || p.closeRequested ||
+            (p.display && (p.display->transitioning || p.display->minimized))) return;
         NSScreen *screen = window.screen;
         NSView *view = window.contentView;
         if (!screen || !view) return;
         NSWindowStyleMask current = window.styleMask;
         if (current & NSWindowStyleMaskFullScreen) return;
-        NSWindowStyleMask next = current & NSWindowStyleMaskTitled ? NSWindowStyleMaskBorderless : titled_style;
+        NSWindowStyleMask next = current & NSWindowStyleMaskTitled ? NSWindowStyleMaskBorderless :
+            (p.display ? viewer_titled_style : titled_style);
         Class window_type = [window class];
         NSRect frame;
         NSRect visible = screen.visibleFrame;
@@ -326,7 +332,7 @@ static void toggle_live_chrome(UnionProbeWindow *p) {
                 !frame_for_live_content(window_type, live_content_on_screen(window, view),
                                         next, visible, &frame)) return;
         }
-        if (next == titled_style && frame.size.width < [window_type minFrameWidthWithTitle:window.title styleMask:next]) return;
+        if ((next & NSWindowStyleMaskTitled) && frame.size.width < [window_type minFrameWidthWithTitle:window.title styleMask:next]) return;
         NSSize min_size = window.minSize;
         if (frame.size.width < min_size.width || frame.size.height < min_size.height) return;
 
@@ -387,6 +393,14 @@ static void toggle_live_chrome(UnionProbeWindow *p) {
 }
 
 @implementation UnionProbeWindow
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)sender {
+    // This child pumps AppKit from Rust, not NSApplication.run. Let that
+    // owner disconnect QUIC, drain the decoder and write the final receipt.
+    // AppKit's default terminate: exits immediately; a modal wait would
+    // prevent the same thread from servicing the disconnect.
+    if (sender == self.menuApplication && self.liveMenu) self.closeRequested = YES;
+    return NSTerminateCancel;
+}
 - (void)toggleChrome:(id)sender {
     (void)sender;
     if (self.liveMenu && !self.windowFailure) toggle_live_chrome(self);
@@ -394,6 +408,10 @@ static void toggle_live_chrome(UnionProbeWindow *p) {
 - (void)closeViewer:(id)sender {
     (void)sender;
     if (!self.liveMenu || self.windowFailure) return;
+    if (self.display) {
+        self.closeRequested = YES;
+        return;
+    }
     @try { if (self.window.visible) [self.window close]; }
     @catch (NSException *exception) { (void)exception; fail_live_window(self, WindowPumpFailed); }
 }
@@ -403,6 +421,7 @@ static void publish_live_menu(UnionProbeWindow *p, NSApplication *app, NSMenu *m
     p.previousMainMenu = app.mainMenu;
     p.menuApplication = app;
     p.liveMenu = menu; // Track ownership even if the setter throws after publication.
+    if (p.display) app.delegate = p;
     app.mainMenu = menu;
 }
 
@@ -414,7 +433,7 @@ static BOOL install_live_menu(UnionProbeWindow *p, NSApplication *app) {
         action:@selector(toggleChrome:) keyEquivalent:@""];
     NSMenuItem *close = [[NSMenuItem alloc] initWithTitle:@"Close Viewer"
         action:@selector(closeViewer:) keyEquivalent:@"w"];
-    if (!app || !main || !commands || !root || !toggle || !close) return NO;
+    if (!app || !main || !commands || !root || !toggle || !close || (p.display && app.delegate)) return NO;
     // NSMenuItem targets are weak. Closing must not rely on a title-bar button.
     toggle.target = p;
     close.target = p;
@@ -424,6 +443,15 @@ static BOOL install_live_menu(UnionProbeWindow *p, NSApplication *app) {
     root.submenu = commands;
     [main addItem:root];
     [p.display installInMenu:main];
+    if (p.display) {
+        [commands addItem:NSMenuItem.separatorItem];
+        NSMenuItem *quit = [commands addItemWithTitle:@"Quit Union Viewer" action:@selector(terminate:) keyEquivalent:@"q"];
+        quit.target = app;
+        NSMenu *windowMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+        NSMenuItem *minimize = [windowMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+        minimize.target = p.window;
+        [main addItemWithTitle:@"Window" action:NULL keyEquivalent:@""].submenu = windowMenu;
+    }
     publish_live_menu(p, app, main);
     return YES;
 }
@@ -436,6 +464,7 @@ static void clear_live_menu(UnionProbeWindow *p) {
     p.previousMainMenu = nil;
     NSApplication *app = p.menuApplication;
     p.menuApplication = nil;
+    if (app.delegate == p) app.delegate = nil;
     if (app.mainMenu == menu) app.mainMenu = previous;
 }
 
@@ -557,7 +586,7 @@ static void *create_window(BOOL stream, NSString *title, UnionWindowPlacement pl
             if (remember) {
                 if (saved) restore_display_frame(saved, right, NSScreen.screens, window_type, title, &envelope, &content, &frame);
                 if ([saved[@"chrome"] isEqual:@YES]) {
-                    style = titled_style;
+                    style = viewer_titled_style;
                     frame = envelope;
                     content = [window_type contentRectForFrameRect:frame styleMask:style];
                 }
@@ -568,6 +597,7 @@ static void *create_window(BOOL stream, NSString *title, UnionWindowPlacement pl
         }
         p = [UnionProbeWindow new];
         p.stream = stream;
+        p.launched = launched;
         p.fillsUsableHeight = desktopEligible;
         p.window = [[window_type alloc] initWithContentRect:content styleMask:style
             backing:NSBackingStoreBuffered defer:NO];
@@ -591,7 +621,7 @@ static void *create_window(BOOL stream, NSString *title, UnionWindowPlacement pl
                 p.layer.superlayer != view.layer ||
                 !frame_for_live_content(window_type, live_content_on_screen(p.window, view), style, envelope, &framed) ||
                 !NSEqualRects(framed, frame) ||
-                framed.size.width < [window_type minFrameWidthWithTitle:title styleMask:titled_style]) {
+                framed.size.width < [window_type minFrameWidthWithTitle:title styleMask:shiftTrial ? titled_style : viewer_titled_style]) {
                 cleanup_window(p);
                 return NULL;
             }
@@ -2171,7 +2201,10 @@ static void viewer_button_dispatched(UnionProbeWindow *p, UnionViewerTrial *tria
 #include "image_input.h"
 
 static int32_t window_pump_result(UnionProbeWindow *p) {
-    return p.windowFailure ? p.windowFailure : p.window.visible ? 0 : -2;
+    if (p.windowFailure) return p.windowFailure;
+    // Only a deliberate app viewer close is the launcher's Disconnect.
+    if (p.closeRequested) return p.launched ? -5 : -2;
+    return p.window.visible || (p.display && p.display->minimized) ? 0 : -2;
 }
 
 static int32_t window_pump_tick(UnionProbeWindow * __unsafe_unretained p,
@@ -2180,9 +2213,10 @@ static int32_t window_pump_tick(UnionProbeWindow * __unsafe_unretained p,
         // The single viewer event loop. The trial observes only these exact
         // dequeued events; all ordinary events still go through sendEvent:.
         unsigned i = 0;
-        for (; i < 32; ++i) {
+        for (; i < 32 && !p.closeRequested; ++i) {
             NSEvent *event = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:[NSDate distantPast]
                 inMode:NSDefaultRunLoopMode dequeue:YES];
+            if (p.closeRequested) return window_pump_result(p);
             if (!event) {
                 if (trial) (void)viewer_trial_observe(p, trial);
                 break;
@@ -2209,6 +2243,7 @@ static int32_t window_pump_tick(UnionProbeWindow * __unsafe_unretained p,
                 if (trial->source == ViewerTapButton) trial->buttonTrace.currentEvent = 0;
             }
         }
+        if (p.closeRequested) return window_pump_result(p);
         if (trial && i == 32) viewer_trial_veto(trial, FocusTickLost, ButtonVetoEventBudget);
         if (p->imageInput) {
             UnionImageInput *input = p->imageInput;
@@ -2255,7 +2290,7 @@ int32_t union_input_window_reveal(void *raw, uint8_t mode,
         UnionProbeWindow *p = (__bridge UnionProbeWindow *)raw;
         UnionImageInput *input = p->imageInput;
         if (!input || !input->desktopMask || p.windowFailure) return -4;
-        if (!input->matched || input->awaitingSource || input->transitioning ||
+        if (!input->matched || input->awaitingSource || input->transitioning || input->minimized ||
             input->layout.mode != mode || ![input pictureLayer] || !timely(deadline)) return 0;
         [input revealDesktop];
         [CATransaction flush];
@@ -2277,7 +2312,7 @@ bool union_input_window_still_owned(void *raw, uint64_t episode) {
     @try {
         __unsafe_unretained UnionProbeWindow *p = (__bridge UnionProbeWindow *)raw;
         __unsafe_unretained UnionImageInput *input = p->imageInput;
-        if (!input) return false;
+        if (!input || p.closeRequested) return false;
         @autoreleasepool { [input sample]; }
         UnionFocusStamp stamp;
         return input->focus.phase == ImageOwned && input->ready == episode &&

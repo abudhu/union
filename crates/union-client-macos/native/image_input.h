@@ -215,7 +215,6 @@ static BOOL image_wheels(double x, double y, BOOL precise, double *rx, double *r
     pausePointKnown = YES;
     pausePoint = screen;
 }
-- (void)windowWillClose:(NSNotification *)note { (void)note; [self invalidate]; }
 - (void)windowWillMove:(NSNotification *)note { (void)note; [self invalidateMapping]; }
 - (void)windowDidMove:(NSNotification *)note { (void)note; [self invalidateMapping]; }
 - (void)windowWillStartLiveResize:(NSNotification *)note { (void)note; [self invalidateMapping]; }
@@ -268,7 +267,7 @@ static BOOL image_wheels(double x, double y, BOOL precise, double *rx, double *r
 // Only a restart wait can observe a blank viewport, and only Sharp's
 // deliberately detached swap chain may lack its layer during removal.
 - (BOOL)canObservePicture:(BOOL)hasLayer {
-    if (!showing) return NO;
+    if (!showing || minimized) return NO;
     if (waitingForRestart && focus.phase == ImageWaiting && layout.source.width > 0)
         return hasLayer || (awaitingSource && layout.mode == DisplaySharp);
     return matched && !awaitingSource && hasLayer;

@@ -190,6 +190,7 @@ mod tests {
     fn window_pump_distinguishes_close_from_local_failures() {
         assert_eq!(window_pump_result(0), Ok(true));
         assert_eq!(window_pump_result(-2), Ok(false));
+        assert_eq!(window_pump_result(-5).unwrap_err(), DISCONNECT);
         for (status, message) in [
             (-10, "AppKit title bar geometry unusable"),
             (-11, "AppKit title bar content view not restored"),
@@ -2948,12 +2949,16 @@ fn run_isolated_tap(
     })
 }
 
+/// The launcher pipe and an explicit AppKit Quit or Close request the same shutdown.
+pub const DISCONNECT: &str = "desktop disconnect requested";
+
 // Both live pumps return the same native statuses. Only fixed local messages
 // cross the launcher boundary; a visibility loss is not a pump fault.
 fn window_pump_result(status: i32) -> Result<bool, String> {
     let message = match status {
         0 => return Ok(true),
         -2 => return Ok(false),
+        -5 => DISCONNECT,
         -10 => "AppKit title bar geometry unusable",
         -11 => "AppKit title bar content view not restored",
         -12 => "AppKit title bar video layer binding failed",

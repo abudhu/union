@@ -75,7 +75,7 @@ static BOOL restore_display_frame(NSDictionary *settings, BOOL right, NSArray<NS
     NSString *saved = settings[@"frame"];
     if (![saved isKindOfClass:NSString.class]) return NO;
     NSRect candidate = NSRectFromString(saved);
-    if (NSWidth(candidate) < [type minFrameWidthWithTitle:title styleMask:titled_style]) return NO;
+    if (NSWidth(candidate) < [type minFrameWidthWithTitle:title styleMask:viewer_titled_style]) return NO;
     for (NSScreen *screen in screens) {
         NSRect restored, borderless, target = candidate;
         NSRect visible = screen.visibleFrame;
@@ -100,7 +100,7 @@ enum { PanLeft = 10, PanRight, PanUp, PanDown, PanCenter, FullScreen, Geometry, 
 @interface UnionDisplay : NSObject <NSMenuDelegate, NSWindowDelegate> {
 @public
     DisplayLayout layout;
-    BOOL matched, transitioning, awaitingSource;
+    BOOL matched, transitioning, awaitingSource, minimized;
     UnionSharpQueue *sharp;
     CALayer *desktopMask;
 @private
@@ -209,18 +209,18 @@ enum { PanLeft = 10, PanRight, PanUp, PanDown, PanCenter, FullScreen, Geometry, 
     target.origin.y = MAX(NSMinY(envelope), MIN(NSMinY(target), NSMaxY(envelope) - NSHeight(target)));
     NSSize minimum = w.minSize;
     if (NSWidth(target) < minimum.width || NSHeight(target) < minimum.height ||
-        NSWidth(target) < [w.class minFrameWidthWithTitle:w.title styleMask:titled_style]) return envelope;
+        NSWidth(target) < [w.class minFrameWidthWithTitle:w.title styleMask:viewer_titled_style]) return envelope;
     return rect_inside(envelope, target) ? target : envelope;
 }
 - (void)rememberWindow:(BOOL)right { remember = YES; rightHalf = right; }
 - (void)snapshotWindow {
     NSWindow *w = viewer.window;
-    if (transitioning || (w.styleMask & NSWindowStyleMaskFullScreen)) return;
+    if (minimized || transitioning || (w.styleMask & NSWindowStyleMaskFullScreen)) return;
     titled = (w.styleMask & NSWindowStyleMaskTitled) != 0;
     NSRect envelope = [self fittingEnvelope];
     fullHeight = fills_height(envelope, w.screen.visibleFrame);
     normalFrame = (fullHeight || titled) ? envelope :
-        [w.class frameRectForContentRect:envelope styleMask:titled_style];
+        [w.class frameRectForContentRect:envelope styleMask:viewer_titled_style];
 }
 - (void)saveWindow {
     if (!remember || viewer.windowFailure) return;
@@ -298,7 +298,7 @@ enum { PanLeft = 10, PanRight, PanUp, PanDown, PanCenter, FullScreen, Geometry, 
 - (void)previewDesktop:(BOOL)preview {
     CALayer *surface = sharp.surface;
     if (!surface) return;
-    BOOL eligible = preview && desktopMask && !awaitingSource && !transitioning &&
+    BOOL eligible = preview && desktopMask && !awaitingSource && !transitioning && !minimized &&
         layout.mode == DisplaySharp && desktopMask.superlayer &&
         surface.superlayer == desktopMask.superlayer;
     CGFloat z = eligible ? desktopMask.zPosition + 1 : 0;
@@ -393,6 +393,23 @@ enum { PanLeft = 10, PanRight, PanUp, PanDown, PanCenter, FullScreen, Geometry, 
     [self invalidateMapping];
     dirty = YES;
     [self refresh];
+}
+- (void)windowWillMiniaturize:(NSNotification *)note {
+    (void)note;
+    if (remember) [self snapshotWindow];
+    minimized = YES;
+    if (desktopMask) [self previewDesktop:NO];
+    [self invalidateMapping];
+}
+- (void)windowDidDeminiaturize:(NSNotification *)note {
+    (void)note;
+    minimized = NO;
+    [self windowGeometryChanged];
+}
+- (void)windowWillClose:(NSNotification *)note {
+    (void)note;
+    viewer.closeRequested = YES;
+    [self invalidateMapping];
 }
 - (void)windowDidResize:(NSNotification *)note { (void)note; [self windowGeometryChanged]; }
 - (void)windowDidEndLiveResize:(NSNotification *)note {

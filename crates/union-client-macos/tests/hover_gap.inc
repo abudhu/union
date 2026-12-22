@@ -141,7 +141,8 @@ static void test_fitted_chrome(void) {
         w.firstResponder = keyboard;
         unsigned previous = queue.attachments;
         toggle_live_chrome(p);
-        check(w.visible && window_pump_result(p) == 0 && w.styleMask == titled_style &&
+        check(w.visible && window_pump_result(p) == 0 &&
+              w.styleMask == (titled_style | NSWindowStyleMaskMiniaturizable) &&
               w.contentView == keyboard && w.firstResponder == keyboard &&
               input->focus.phase == ImageBlocked && !input->matched &&
               !keyboard.acceptingKeys && !input->ready && !input->batch.count,
@@ -160,6 +161,23 @@ static void test_fitted_chrome(void) {
               !display_point(d, NULL, 0, NSHeight(d.bounds) + 0.01).hit,
               "out-of-window pointer positions are never admitted after fitting");
         check(edge.hit && edge.x == 2495 && edge.y == 1663, "titled raster still reaches the Surface taskbar corner");
+        input->matched = YES;
+        input->focus = (ImageFocus){ImageOwned, 8, {0}, 0};
+        input->ready = 8;
+        input->batch.count = 1;
+        input->showing = YES;
+        keyboard.acceptingKeys = YES;
+        [input windowWillMiniaturize:[NSNotification notificationWithName:NSWindowWillMiniaturizeNotification object:w]];
+        w.visible = NO;
+        check(window_pump_result(p) == 0 && !input->ready && !input->batch.count && !keyboard.acceptingKeys &&
+              input->focus.phase == ImageBlocked && !input->matched,
+              "minimize revokes the current grant and queued edges without ending playback");
+        input->matched = YES;
+        check(![input canObservePicture:YES], "minimized frames cannot grant keyboard or mouse control");
+        w.visible = YES;
+        [input windowDidDeminiaturize:[NSNotification notificationWithName:NSWindowDidDeminiaturizeNotification object:w]];
+        check(window_pump_result(p) == 0 && !input->matched && input->focus.phase == ImageBlocked &&
+              !keyboard.acceptingKeys, "restore needs a matching picture and a new input episode");
         toggle_live_chrome(p);
         check(w.visible && NSEqualRects(w.frame, fitted) && NSEqualRects(queue.surface.frame, keyboard.bounds),
               "removing the title bar recovers full picture size without accumulating shrinkage");
@@ -291,6 +309,17 @@ static void test_desktop_pause(void) {
     fresh = true;
     check(!union_input_window_reveal((__bridge void *)p, DisplayFit, focus_test_timely, &fresh)
           && input->desktopMask, "a different renderer cannot commit this reveal");
+    [input windowWillMiniaturize:[NSNotification notificationWithName:NSWindowWillMiniaturizeNotification object:window]];
+    window.visible = NO;
+    input->matched = YES;
+    turn(5, @[down, up, move]);
+    check(input->sharp.surface.zPosition < mask.zPosition &&
+          !union_input_window_reveal((__bridge void *)p, DisplaySharp, focus_test_timely, &fresh) &&
+          input->desktopMask && !batch.owned, "a minimized desktop return stays covered and cannot resume input");
+    window.visible = YES;
+    [input windowDidDeminiaturize:[NSNotification notificationWithName:NSWindowDidDeminiaturizeNotification object:window]];
+    check(!union_input_window_reveal((__bridge void *)p, DisplaySharp, focus_test_timely, &fresh) &&
+          input->desktopMask, "restore cannot use the observation from before the window returned");
     [input invalidateMapping];
     check(!union_input_window_reveal((__bridge void *)p, DisplaySharp, focus_test_timely, &fresh)
           && input->desktopMask, "a resize invalidates the observed raster");
@@ -483,7 +512,7 @@ static void test_restart_hover(void) {
     check(batch.waiting == 8 && !input->matched && input->sharp.surface && input->sharp.surface != old,
           "a new Sharp surface preserves only the neutral wait, not presentation evidence");
 
-    enum { Exit, FocusChange, Pause, Key, Button, Drag, Resize, Close, PendingClick, ClickAck, SourceChange, Vetoes };
+    enum { Exit, FocusChange, Pause, Key, Button, Drag, Resize, PendingClick, ClickAck, SourceChange, Close, Vetoes };
     for (unsigned kind = Exit; kind < Vetoes; ++kind) {
         [input invalidate];
         input->heldKeys[0] = input->heldKeys[1] = 0;
@@ -512,8 +541,14 @@ static void test_restart_hover(void) {
             [input retireSource];
             [input setSource:NSMakeSize(200, 110)];
         }
-        if (kind == Close) [input windowWillClose:[NSNotification notificationWithName:NSWindowWillCloseNotification
-                                                                                  object:p.window]];
+        if (kind == Close) {
+            p.launched = YES;
+            [input windowWillClose:[NSNotification notificationWithName:NSWindowWillCloseNotification object:p.window]];
+            check(union_input_window_pump((__bridge void *)p, 3, 0, 0, 0, &batch) == -5 &&
+                  input->focus.phase == ImageBlocked && !input->view.acceptingKeys,
+                  "a close while awaiting a restart disconnects without resurrecting the old grant");
+            continue;
+        }
         turn(3, 0, edges);
         check(!batch.waiting, "a veto is visible to the scheduler before any successor appears");
         input.inside = input->matched = YES;

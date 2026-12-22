@@ -17,7 +17,7 @@ use tokio::{
 };
 use union_client_macos::{
     h264::AccessUnit,
-    native::{HandoffReport, PairedInput, WindowPresentation},
+    native::{DISCONNECT, HandoffReport, PairedInput, WindowPresentation},
     presentation::{EnqueueAttempt, PresentationOutput, PresentationReport},
     stream::{
         Event, StreamReport, VideoConsumer,
@@ -36,7 +36,7 @@ use union_net::{
 };
 
 use crate::ConnectMode;
-use crate::connect_view::{DISCONNECT, Desktop};
+use crate::connect_view::Desktop;
 use crate::loopback::{
     FIXTURE, FIXTURE_BYTES, PICTURES, SHA256, check_decode, connect_pair, local_pair,
     pinned_fixture, prepare_sender, send_prepared,

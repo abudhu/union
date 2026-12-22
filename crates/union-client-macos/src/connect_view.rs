@@ -13,7 +13,10 @@ use tokio::{
     sync::watch,
     time::{Instant, sleep_until},
 };
-use union_client_macos::view_timing::{Intervals, ViewerTiming};
+use union_client_macos::{
+    native::DISCONNECT,
+    view_timing::{Intervals, ViewerTiming},
+};
 use union_core::video::VideoCodec;
 use union_net::{
     ClientConnection, Fingerprint, NativeIdentityStore, Role, SessionFailure,
@@ -120,8 +123,6 @@ impl<'a> Desktop<'a> {
         Ok(true)
     }
 }
-
-pub(crate) const DISCONNECT: &str = "desktop disconnect requested";
 
 const CLEANUP_GRACE: Duration = Duration::from_secs(5);
 const WATCHDOG_EXIT: i32 = 124;

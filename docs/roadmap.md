@@ -30,7 +30,7 @@ Teams runs on the Surface with the camera and microphone connected directly to i
 - **Test workflow:** after each verified trial build, stage the matched artifacts automatically and provide launch steps. Do not overwrite an outstanding attempt or start either endpoint. Live capture, input, clipboard use and device changes remain separate decisions.
 - **Trial logs:** choosing `Union Desktop.json` enables shared diagnostics in its folder for that launcher run. Relaunching with a saved Mac alone keeps reports local. For “read the latest logs”, compare that folder's `Windows Trial.txt` with `~/Library/Application Support/Union/Last Trial.txt` on the Mac. Check times and frame counts before pairing them. `Windows Listener.txt` covers attempts without admission. Report missing or stale results rather than substituting an older trial.
 
-### Privileged host decision · 2026-12-22
+### Top priority · genuine Windows consent with the Surface closed
 
 Separate three capabilities. A successful install, a visible elevated window, and
 control of that window are different results. [Windows restricts input across
@@ -61,6 +61,22 @@ a returned count isn't proof the target processed an event.
    paused unless an officially supported, organization-authorized interactive
    path can preserve Windows' consent boundary. An administrator-app pass is
    not a remote-consent pass. Until then resolve prompts on the Surface.
+
+**Acceptance gate:** From the Mac, read the actual Windows publisher and action,
+personally decline once and approve once with the Surface closed, then verify
+ordinary input returns with a fresh grant. Do not treat a desktop switch as proof
+of UAC; lock and other interruptions can look the same. Minimize or quit during
+the pause must not reveal stale video or replay input.
+
+**Windows support check:** [Microsoft's secure desktop guidance](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/user-account-control/how-it-works#securing-the-elevation-prompt)
+rules out gaining access by simply elevating the viewer's host.
+[UIAccess](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-securityoverview)
+is not a general remote-control entitlement. [Intune Remote Help's support matrix](https://learn.microsoft.com/en-us/intune/remote-help/plan#helper-and-client-modes)
+lists attended Windows elevation from a native Windows helper, not a Mac.
+No supported path through Union's current ordinary Windows process is established.
+A separate organization-approved physical console would need its own display
+validation: the current Windows launcher requires a single internal panel and
+rejects a changed display topology.
 
 ## Evidence and next decision
 

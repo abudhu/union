@@ -421,7 +421,7 @@ static void border_toggle_preserves_content_rect(void) {
     UnionTestBacking *old_backing = (id)original.layer;
 
     toggle_live_chrome(owner);
-    check(window.styleMask == titled, "border_toggle_preserves_content_rect: borderless becomes ordinary titled");
+    check(window.styleMask == titled, "a trial without a display owner cannot minimize into an accidental close");
     check(NSEqualRects([window convertRectToScreen:window.contentView.bounds], video),
           "border_toggle_preserves_content_rect: adding chrome preserves global content rect");
     check(NSEqualRects(window.frame, envelope), "initial titled frame uses the title-bar headroom");
@@ -467,6 +467,7 @@ static void border_toggle_preserves_content_rect(void) {
 
 @interface UnionTestMenuApplication : NSObject
 @property(nonatomic, strong) NSMenu *mainMenu;
+@property(weak) id<NSApplicationDelegate> delegate;
 @property BOOL throwAfterPublish;
 @end
 @implementation UnionTestMenuApplication
@@ -489,7 +490,7 @@ static void test_live_menu_lifetime(BOOL titled) {
         UnionProbeWindow *owner = [UnionProbeWindow new];
         owner.stream = YES;
         UnionTestChromeWindow *window = [UnionTestChromeWindow new];
-        if (titled) window.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable;
+        if (titled) window.styleMask = titled_style;
         window.visible = YES;
         owner.window = (id)window;
         NSMenu *menu = (id)[NSObject new];
@@ -507,6 +508,29 @@ static void test_live_menu_lifetime(BOOL titled) {
         check(close_calls == closes && window.visible, "a stale menu action after teardown does nothing");
     }
     check(!weak_owner && !weak_window && !weak_menu, "app menu/window/owner have no retain cycle");
+}
+
+static void test_viewer_quit(BOOL minimized) {
+    UnionTestMenuApplication *app = [UnionTestMenuApplication new];
+    UnionProbeWindow *owner = [UnionProbeWindow new];
+    UnionTestChromeWindow *window = [UnionTestChromeWindow new];
+    owner.window = (id)window;
+    owner.stream = YES;
+    owner.display = [UnionDisplay new];
+    owner.launched = YES;
+    window.visible = !minimized;
+    publish_live_menu(owner, (id)app, (id)[NSObject new]);
+    if (minimized) [owner.display windowWillMiniaturize:
+        [NSNotification notificationWithName:NSWindowWillMiniaturizeNotification object:window]];
+    check(window_pump_result(owner) == 0, "minimizing is not a viewer disconnect");
+    unsigned closes = close_calls;
+    for (int n = 0; n < 2; ++n) {
+        check(app.delegate && [app.delegate applicationShouldTerminate:(id)app] == NSTerminateCancel &&
+              window_pump_result(owner) == -5 && closes == close_calls,
+              "Quit requests the pump's normal disconnect without exiting AppKit or closing reentrantly");
+    }
+    check(cleanup_window(owner) == 0 && !app.delegate && close_calls == closes + 1,
+          "the owner closes once and releases the application delegate");
 }
 
 static void test_live_chrome_faults(void) {
@@ -3626,12 +3650,14 @@ int main(int argc, char **argv) {
         test_fitted_chrome();
         test_live_menu_lifetime(NO);
         test_live_menu_lifetime(YES);
+        test_viewer_quit(NO);
+        test_viewer_quit(YES);
         test_live_chrome_faults();
         viewer_button_aux_tests(NO);
         viewer_physical_aux_tests(NO);
         check(NSApp == nil, "fault cases did not initialize NSApplication");
     }
     printf("{\"native_exception_cases\":10,\"stream_removal_cases\":3,\"decoder_bridge_fault_cases\":4,"
-           "\"live_chrome_cases\":4,\"failures\":%u,\"ui_windows_created\":0}\n", failures);
+           "\"live_chrome_cases\":6,\"failures\":%u,\"ui_windows_created\":0}\n", failures);
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
