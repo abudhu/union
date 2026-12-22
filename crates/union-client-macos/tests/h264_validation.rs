@@ -215,6 +215,41 @@ fn stream_config() -> ConfigMeta {
 }
 
 #[test]
+fn typed_avc_entry_points_reject_hevc_before_parsing_avc_syntax() {
+    let hevc = CodecConfig::hevc(
+        stream_config(),
+        &[0x40, 1, 0x80],
+        &[0x42, 1, 0x80],
+        &[0x44, 1, 0x80],
+    )
+    .unwrap();
+    assert_eq!(
+        StreamParameters::validate(hevc).err().as_deref(),
+        Some("expected H.264 configuration")
+    );
+    let avc = StreamParameters::validate(
+        CodecConfig::new(stream_config(), &sps(40, 23), &pps()).unwrap(),
+    )
+    .unwrap();
+    let trail = AccessUnit::hevc(
+        AuMeta {
+            generation: 1,
+            config_id: 1,
+            sequence: 1,
+            capture_us: 33333,
+            duration_us: 33333,
+            keyframe: false,
+        },
+        &[0, 0, 0, 3, 0x02, 1, 0xd0],
+    )
+    .unwrap();
+    assert_eq!(
+        avc.check_picture(trail).unwrap_err(),
+        "expected H.264 access unit"
+    );
+}
+
+#[test]
 fn typed_config_requires_supported_profile_color_and_exact_dimensions() {
     let s = sps(40, 23);
     let p = pps();

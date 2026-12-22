@@ -3,7 +3,7 @@
 //! retained, immutable CVPixelBuffers to the bounded queue.
 use crate::{
     callback::{CallbackQueue, PresentResult, present_one},
-    h264::{AccessUnit, Parameters, StreamParameters, access_units},
+    h264::{AccessUnit, access_units},
     physical_key::translate_ansi_key_code,
     presentation::{
         EnqueueStatus, ImageObservation, PictureStamp, Presentation, PresentationOutput,
@@ -26,6 +26,7 @@ use union_core::{
     geometry::{Rect, ScreenHalf, map_pointer},
     lease::{HeldInput, Key},
     session::{ClientInputScope, ClientUpdate, InputEvent, SessionInfo},
+    video::CodecConfig,
     wire::CAP_INPUT,
 };
 use union_net::{
@@ -45,6 +46,8 @@ const DECODE_FRAME_DROPPED: u32 = 1 << 1;
 const DECODE_FRAME_INTERRUPTED: u32 = 1 << 4;
 unsafe extern "C" {
     fn union_decoder_create(
+        vps: *const u8,
+        vps_len: usize,
         sps: *const u8,
         sps_len: usize,
         pps: *const u8,
@@ -65,7 +68,7 @@ unsafe extern "C" {
         scale: i32,
     ) -> i32;
     fn union_decoder_wait(decoder: *mut c_void) -> i32;
-    fn union_decoder_destroy(decoder: *mut c_void) -> i32;
+    fn union_decoder_destroy(decoder: *mut c_void, invalidated: *mut i32) -> i32;
     fn union_image_retain(image: *mut c_void);
     fn union_image_release(image: *mut c_void);
     fn union_window_create() -> *mut c_void;
@@ -631,26 +634,32 @@ extern "C" fn output(
 struct Decoder {
     raw: Option<NonNull<c_void>>,
     state: Arc<State>,
+    invalidation_completed: bool,
     _main: PhantomData<Rc<()>>,
 }
 impl Decoder {
-    fn new(p: &Parameters, state: Arc<State>, checked_dimensions: bool) -> Result<Self, String> {
+    fn new(
+        vps: Option<&[u8]>,
+        sps: &[u8],
+        pps: &[u8],
+        dimensions: Option<(u16, u16)>,
+        state: Arc<State>,
+    ) -> Result<Self, String> {
         let (mut status, mut hardware) = (-1, 0);
-        let (width, height) = if checked_dimensions {
-            (p.width, p.height)
-        } else {
-            (0, 0)
-        };
+        let (width, height) = dimensions.unwrap_or_default();
+        let (vps, vps_len) = vps.map_or((std::ptr::null(), 0), |v| (v.as_ptr(), v.len()));
         // SAFETY: validated nonempty parameter slices live for this call and
         // CoreMedia copies them. State stays live for the complete session.
         let raw = unsafe {
             union_decoder_create(
-                p.sps.as_ptr(),
-                p.sps.len(),
-                p.pps.as_ptr(),
-                p.pps.len(),
-                width,
-                height,
+                vps,
+                vps_len,
+                sps.as_ptr(),
+                sps.len(),
+                pps.as_ptr(),
+                pps.len(),
+                u32::from(width),
+                u32::from(height),
                 output,
                 Arc::as_ptr(&state).cast_mut().cast(),
                 &mut status,
@@ -662,6 +671,7 @@ impl Decoder {
         let mut decoder = Self {
             raw: Some(raw),
             state,
+            invalidation_completed: false,
             _main: PhantomData,
         };
         if hardware != 1 {
@@ -694,9 +704,11 @@ impl Decoder {
     }
     fn shutdown(&mut self) -> Result<(), String> {
         if let Some(raw) = self.raw.take() {
-            // SAFETY: unique native handle. Wait, invalidate, release complete
-            // before State can be dropped, even when native wait reports error.
-            let status = unsafe { union_decoder_destroy(raw.as_ptr()) };
+            let mut invalidated = 0;
+            // SAFETY: unique native handle and live out parameter. Wait,
+            // invalidate and release all precede dropping the callback State.
+            let status = unsafe { union_decoder_destroy(raw.as_ptr(), &mut invalidated) };
+            self.invalidation_completed = invalidated != 0;
             if status != 0 {
                 self.state
                     .counts
@@ -721,20 +733,25 @@ pub(crate) struct StreamDecoder {
     completed: usize,
     sample_waits: usize,
     final_drain_ok: bool,
-    invalidation_completed: bool,
 }
 impl StreamDecoder {
-    pub(crate) fn open(p: &StreamParameters) -> Result<Self, String> {
+    pub(crate) fn open(config: CodecConfig<'_>) -> Result<Self, String> {
+        let meta = config.meta();
         let state = Arc::new(State {
             queue: CallbackQueue::new(1),
             counts: Arc::default(),
         });
         Ok(Self {
-            decoder: Decoder::new(p.parameters(), state, true)?,
+            decoder: Decoder::new(
+                config.vps(),
+                config.sps(),
+                config.pps(),
+                Some((meta.width, meta.height)),
+                state,
+            )?,
             completed: 0,
             sample_waits: 0,
             final_drain_ok: false,
-            invalidation_completed: false,
         })
     }
 }
@@ -779,8 +796,6 @@ impl DecodeBackend for StreamDecoder {
 
     fn shutdown(&mut self) -> Result<(), String> {
         let result = self.decoder.shutdown();
-        // The bridge invalidates and releases even on a failed native wait.
-        self.invalidation_completed = true;
         self.final_drain_ok = result.is_ok();
         self.decoder.state.queue.close();
         result
@@ -803,7 +818,7 @@ impl DecodeBackend for StreamDecoder {
             released: load(&state.counts.released),
             sample_waits: self.sample_waits,
             final_drain_ok: self.final_drain_ok,
-            invalidation_completed: self.invalidation_completed,
+            invalidation_completed: self.decoder.invalidation_completed,
         }
     }
 }
@@ -3105,7 +3120,8 @@ fn run(units: &[AccessUnit], seconds: u32, headless: bool) -> Result<Report, Str
             if !unit.idr {
                 return Err("session must begin with IDR".into());
             }
-            decoder = Some(Decoder::new(&unit.parameters, state.clone(), false)?);
+            let p = &unit.parameters;
+            decoder = Some(Decoder::new(None, &p.sps, &p.pps, None, state.clone())?);
             generation = unit.parameters.generation;
             report.sessions += 1;
         }

@@ -1,17 +1,22 @@
+#[path = "controls.rs"]
+mod controls;
+
 use super::{
     ordinary, panel,
-    session::{self, LIMIT, Profile, Session, State},
+    session::{self, Group, LIMIT, Profile, Session, State},
 };
+use controls::Controls;
 use std::{fs, os::windows::ffi::OsStringExt, path::PathBuf, process::ExitCode};
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::{
                 Dialogs::*, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
             },
+            HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
             Input::KeyboardAndMouse::EnableWindow,
             Shell::*,
             WindowsAndMessaging::*,
@@ -26,7 +31,12 @@ const START: usize = 102;
 const STOP: usize = 103;
 const ACTION: u32 = WM_APP + 1;
 const TRAY: u32 = WM_APP + 2;
+const REFLOW: u32 = WM_APP + 3;
 const OFF: &str = "Sharing is off";
+
+fn window_style() -> WINDOW_STYLE {
+    WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN
+}
 
 // No Rust state is borrowed or accessed from this reentrant callback. Queue
 // commands for the owner loop, including the close request during shutdown.
@@ -37,8 +47,20 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             WM_COMMAND if matches!(wp.0, OPEN | START | STOP) => {
                 let _ = PostMessageW(Some(hwnd), ACTION, wp, lp);
             }
-            WM_DISPLAYCHANGE => {
-                let _ = PostMessageW(Some(hwnd), ACTION, WPARAM(STOP), LPARAM(0));
+            WM_CTLCOLORSTATIC => {
+                let dc = HDC(wp.0 as *mut _);
+                SetTextColor(dc, COLORREF(GetSysColor(COLOR_WINDOWTEXT)));
+                SetBkColor(dc, COLORREF(GetSysColor(COLOR_WINDOW)));
+                return LRESULT(GetSysColorBrush(COLOR_WINDOW).0 as isize);
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SIZE => {
+                if msg == WM_DISPLAYCHANGE {
+                    let _ = PostMessageW(Some(hwnd), ACTION, WPARAM(STOP), LPARAM(0));
+                }
+                if msg != WM_SIZE || wp.0 == SIZE_RESTORED as usize {
+                    let _ = PostMessageW(Some(hwnd), REFLOW, WPARAM(0), LPARAM(0));
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_CLOSE => {
                 let _ = PostMessageW(Some(hwnd), ACTION, WPARAM(0), LPARAM(0));
@@ -131,28 +153,32 @@ impl ClipboardPermission {
 
 struct App {
     hwnd: HWND,
-    status: HWND,
-    detail: HWND,
-    clipboard: ClipboardPermission,
-    start: HWND,
-    open: HWND,
-    stop: HWND,
+    controls: Controls,
     tray: NOTIFYICONDATAW,
     local: PathBuf,
     shared: Option<PathBuf>,
     peer: PathBuf,
     profile: Option<Profile>,
     session: Option<Session>,
-    attempt: u8,
-    share_text: bool,
     closing: bool,
-    unconfirmed: bool,
+    unconfirmed: Option<Group>,
 }
 
 impl App {
     fn status(&mut self, title: &str, detail: &str) {
-        text(self.status, title);
-        text(self.detail, detail);
+        let group = self.session.as_ref().map(|s| s.group).or(self.unconfirmed);
+        text(self.controls.status, title);
+        if let Some(group) = group {
+            text(
+                self.controls.detail,
+                &format!(
+                    "{detail}\r\n{group}    ·    Session {} of {LIMIT}",
+                    group.attempt
+                ),
+            );
+        } else {
+            text(self.controls.detail, detail);
+        }
         self.tray.szTip.fill(0);
         for (slot, c) in self.tray.szTip[..127]
             .iter_mut()
@@ -162,12 +188,12 @@ impl App {
         }
         // SAFETY: all handles belong to this thread and outlive the call.
         unsafe {
-            let idle = self.session.is_none() && !self.unconfirmed;
-            let _ = EnableWindow(self.start, idle && self.profile.is_some());
-            let _ = EnableWindow(self.open, idle);
-            self.clipboard.show((!idle).then_some(self.share_text));
+            let idle = group.is_none();
+            let _ = EnableWindow(self.controls.start, idle && self.profile.is_some());
+            let _ = EnableWindow(self.controls.open, idle);
+            self.controls.permissions(group);
             let _ = EnableWindow(
-                self.stop,
+                self.controls.stop,
                 self.session.as_ref().is_some_and(|s| s.owner.is_some()),
             );
             let _ = Shell_NotifyIconW(NIM_MODIFY, &self.tray);
@@ -176,7 +202,10 @@ impl App {
 
     fn idle(&mut self) {
         let detail = match &self.profile {
-            Some(p) => format!("This PC: {}     Paired Mac: {}\r\nReview the fingerprint before sharing.",p.bind,p.mac),
+            Some(p) => format!(
+                "This PC: {}     Paired Mac: {}\r\nReview the fingerprint before sharing.",
+                p.bind, p.mac
+            ),
             None => "Choose Union Desktop.json from your setup folder.\r\nUse the Windows account you paired with your Mac.".into(),
         };
         self.status(OFF, &detail);
@@ -213,8 +242,8 @@ impl App {
 
     fn begin(&mut self) -> Result<(), &'static str> {
         let p = self.profile.as_ref().ok_or("Choose a profile first.")?;
-        let share_text = self.clipboard.selected();
-        let sharing = if share_text {
+        let group = self.controls.review()?;
+        let sharing = if group.clipboard {
             "New plain text copied in ANY app, including passwords, can replace either clipboard. The Mac must also opt in."
         } else {
             "Clipboard sharing is off."
@@ -229,7 +258,7 @@ impl App {
         if !confirm(
             self.hwnd,
             &format!(
-                "Allow this Mac to view and control your entire built-in display?\n\nMac: {}\n{}\n{}\n\n{}\n\nStay present. Up to 8 sessions, with 2 minutes to connect each time. Stop or close Union to end access.\n\n{}",
+                "Allow this Mac to view and control your entire built-in display?\n\nMac: {}\n{}\n{}\n\nVideo for all sessions: {group}\n\n{}\n\nStay present. Up to {LIMIT} sessions, with 2 minutes to connect each time. Stop or close Union to end access.\n\n{}",
                 p.mac,
                 &p.pin[..32],
                 &p.pin[32..],
@@ -240,12 +269,10 @@ impl App {
             self.idle();
             return Ok(());
         }
-        self.share_text = share_text;
-        self.attempt = 0;
-        self.next()
+        self.next(group)
     }
 
-    fn next(&mut self) -> Result<(), &'static str> {
+    fn next(&mut self, group: Group) -> Result<(), &'static str> {
         if !ordinary::ordinary_process() || !panel::single_internal() {
             return Err("Use a non-administrator session with only the built-in panel active.");
         }
@@ -253,11 +280,10 @@ impl App {
         self.session = Some(Session::start(
             p,
             &self.peer,
-            self.share_text,
+            group,
             self.local.clone(),
             self.shared.clone(),
         )?);
-        self.attempt += 1;
         self.status(
             "Starting host",
             "Wait for Ready before connecting on your Mac.",
@@ -273,15 +299,19 @@ impl App {
             let session = self.session.take().unwrap();
             let stopped = session.owner.is_none();
             match session.done.join() {
-                Ok(Ok(())) if !stopped && self.attempt < LIMIT => return self.next(),
-                Ok(Ok(())) => self.idle(),
+                Ok(Ok(())) => {
+                    if let Some(group) = session.group.reconnect(stopped) {
+                        return self.next(group);
+                    }
+                    self.idle();
+                }
                 Ok(Err(session::Failure::Ended(reason))) => return Err(reason),
                 Err(_) | Ok(Err(session::Failure::Unconfirmed)) => {
-                    self.unconfirmed = true;
+                    self.unconfirmed = Some(session.group);
                     self.closing = false;
                     self.status(
                         "Host exit not confirmed",
-                        "Check Windows Task Manager for union-host.exe before reopening Union.",
+                        "Check Task Manager for union-host.exe before reopening Union.",
                     );
                 }
             }
@@ -289,8 +319,14 @@ impl App {
             && let Some(state) = s.updates.try_iter().last()
         {
             let (title, label) = match state {
-                State::Ready => ("Ready for your Mac", "Connect within two minutes"),
-                State::Connected => ("Mac connected", "Desktop control authorized"),
+                State::Ready => (
+                    "Ready for your Mac",
+                    "Connect within two minutes. Stop ends access.",
+                ),
+                State::Connected => (
+                    "Mac connected",
+                    "Stop ends control and prevents reconnects.",
+                ),
                 State::Saving => {
                     self.status(
                         "Host exited",
@@ -299,10 +335,7 @@ impl App {
                     return Ok(());
                 }
             };
-            self.status(
-                title,
-                &format!("{label}  ·  Session {} of {LIMIT}\r\nStop ends this group and prevents reconnects.", self.attempt),
-            );
+            self.status(title, label);
         }
         Ok(())
     }
@@ -319,8 +352,8 @@ impl App {
                     );
                 }
             }
-            OPEN if self.session.is_none() && !self.unconfirmed => self.import()?,
-            START if self.session.is_none() && !self.unconfirmed => self.begin()?,
+            OPEN if self.session.is_none() && self.unconfirmed.is_none() => self.import()?,
+            START if self.session.is_none() && self.unconfirmed.is_none() => self.begin()?,
             _ => (),
         }
         Ok(())
@@ -336,6 +369,12 @@ impl App {
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let result = match (msg.hwnd == self.hwnd, msg.message) {
                     (true, ACTION) => self.action(msg.wParam.0),
+                    (true, REFLOW) => {
+                        // Keep the prior layout and live Stop path on a metrics
+                        // or GDI failure. A resize is not a session transition.
+                        let _ = self.controls.layout(self.hwnd);
+                        continue;
+                    }
                     (true, WM_TIMER) if msg.wParam.0 == 1 => self.tick(),
                     _ => {
                         if !IsDialogMessageW(self.hwnd, &msg).as_bool() {
@@ -365,6 +404,10 @@ impl App {
 }
 
 fn launch() -> Result<(), &'static str> {
+    // SAFETY: set before any window is created, including error dialogs.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     if !ordinary::ordinary_process() {
         return Err("Open Union normally from Start, not as administrator.");
     }
@@ -425,7 +468,7 @@ fn launch() -> Result<(), &'static str> {
             lpfnWndProc: Some(procedure),
             hIcon: icon,
             hCursor: LoadCursorW(None, IDC_ARROW).map_err(|_| failed)?,
-            hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
             ..Default::default()
         };
         if RegisterClassW(&class) == 0 {
@@ -435,61 +478,17 @@ fn launch() -> Result<(), &'static str> {
             WINDOW_EX_STYLE::default(),
             CLASS,
             w!("Union"),
-            WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            window_style(),
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            538,
-            330,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
             None,
             None,
             Some(instance),
             None,
         )
         .map_err(|_| failed)?;
-        let font = |height, weight| {
-            CreateFontW(
-                height,
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                w!("Segoe UI"),
-            )
-        };
-        let body = font(-15, 400);
-        let heading = font(-24, 600);
-        let control = |id: usize, label: &str, x, y, width, height, style: i32, face: HFONT| {
-            let (class, options) = if id == 0 {
-                (w!("STATIC"), WINDOW_STYLE(0))
-            } else {
-                (w!("BUTTON"), WS_TABSTOP | WINDOW_STYLE(style as u32))
-            };
-            let child = CreateWindowExW(
-                WINDOW_EX_STYLE::default(),
-                class,
-                &HSTRING::from(label),
-                WS_CHILD | WS_VISIBLE | options,
-                x,
-                y,
-                width,
-                height,
-                Some(hwnd),
-                Some(HMENU(id as *mut _)),
-                Some(instance),
-                None,
-            )
-            .map_err(|_| failed)?;
-            SendMessageW(child, WM_SETFONT, Some(WPARAM(face.0 as usize)), None);
-            Ok::<_, &'static str>(child)
-        };
         let mut app = App {
             hwnd,
             local,
@@ -498,45 +497,8 @@ fn launch() -> Result<(), &'static str> {
             session: None,
             shared: None,
             closing: false,
-            unconfirmed: false,
-            attempt: 0,
-            share_text: false,
-            status: control(0, OFF, 24, 19, 474, 36, 0, heading)?,
-            detail: control(0, "", 24, 61, 474, 56, 0, body)?,
-            clipboard: ClipboardPermission {
-                checkbox: control(
-                    104,
-                    "Allow two-way clipboard sharing (plain text)",
-                    24,
-                    124,
-                    474,
-                    26,
-                    BS_AUTOCHECKBOX,
-                    body,
-                )?,
-                hint: control(0, "", 44, 153, 454, 46, 0, body)?,
-            },
-            open: control(
-                OPEN,
-                "Choose profile…",
-                24,
-                211,
-                144,
-                38,
-                BS_PUSHBUTTON,
-                body,
-            )?,
-            stop: control(STOP, "Stop", 244, 211, 92, 38, BS_PUSHBUTTON, body)?,
-            start: control(
-                START,
-                "Review && share…",
-                348,
-                211,
-                150,
-                38,
-                BS_PUSHBUTTON,
-                body,
-            )?,
+            unconfirmed: None,
+            controls: Controls::new(hwnd, instance)?,
             tray: NOTIFYICONDATAW {
                 cbSize: size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: hwnd,
@@ -556,8 +518,6 @@ fn launch() -> Result<(), &'static str> {
         let _ = KillTimer(Some(hwnd), 1);
         let _ = DestroyWindow(hwnd);
         let _ = UnregisterClassW(CLASS, Some(instance));
-        let _ = DeleteObject(body.into());
-        let _ = DeleteObject(heading.into());
         let _ = DestroyIcon(icon);
     }
     Ok(())

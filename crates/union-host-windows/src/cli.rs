@@ -4,7 +4,7 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     path::PathBuf,
 };
-use union_core::{clipboard::Directions, session::ViewRate};
+use union_core::{clipboard::Directions, session::ViewRate, video::VideoCodec};
 use union_net::{Fingerprint, ShiftTapPair};
 
 pub const HELP: &str = "union-host --inventory-only [--json]
@@ -18,7 +18,7 @@ union-host --pair-export <NEW_PUBLIC_CERT>
 union-host --check-host-lock
 union-host --check-host-desktop
 union-host --serve-view <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--seconds 60] --json
-union-host --serve-control <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--gpu-input [--fps 30|60] [--mbps 8|16|24|40]] [--local-cursor] [--clipboard to-mac|to-windows|both] [--seconds N|--until-disconnect] --json
+union-host --serve-control <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--gpu-input [--codec h264|hevc] [--fps 30|60] [--mbps 8|12|16|24|40]] [--local-cursor] [--clipboard to-mac|to-windows|both] [--seconds N|--until-disconnect] --json
 
 No mode: no capture and exit 2. --probe explicitly consents to capture the
 selected monitor (default: primary). Monitor indices are zero-based in the
@@ -28,7 +28,8 @@ Both live modes default to 60 seconds; shorter runs are not full trials.
 --gpu-input requires hardware D3D11 BGRA to NV12 conversion and DXGI encoder
 input. No staging fallback; omit to use the measured CPU conversion path.
 The capture ceiling defaults to 30 fps. --fps 60 requires --gpu-input.
---mbps sets the H.264 target (8 by default). Higher targets require GPU input.
+--codec defaults to h264. HEVC Main requires GPU input and an updated Mac.
+--mbps sets the encoder target (8 by default). Higher targets require GPU input.
 --local-cursor leaves the pointer out of captured video. Use the matching Mac viewer.
 --clipboard permits new plain-text copies (up to 32 KiB UTF-8) in the named
 directions for this control session only. Off by default. The paired Mac must
@@ -157,8 +158,8 @@ impl TryFrom<u32> for Bitrate {
     type Error = &'static str;
     fn try_from(mbps: u32) -> Result<Self, Self::Error> {
         match mbps {
-            8 | 16 | 24 | 40 => Ok(Self(mbps)),
-            _ => Err("--mbps must be 8, 16, 24 or 40"),
+            8 | 12 | 16 | 24 | 40 => Ok(Self(mbps)),
+            _ => Err("--mbps must be 8, 12, 16, 24 or 40"),
         }
     }
 }
@@ -172,6 +173,7 @@ pub struct ViewArgs {
     pub client_pin: Fingerprint,
     pub monitor_index: usize,
     pub gpu_input: bool,
+    pub codec: VideoCodec,
     pub rate: ViewRate,
     pub bitrate: Bitrate,
     pub local_cursor: bool,
@@ -418,6 +420,20 @@ impl ViewArgs {
             [flag, rest @ ..] if flag == "--gpu-input" && access == Access::Control => (true, rest),
             _ => (false, tail),
         };
+        let (codec, tail) = match tail {
+            [flag, value, rest @ ..] if flag == "--codec" && gpu_input => {
+                let codec = match value.as_str() {
+                    "h264" => VideoCodec::H264,
+                    "hevc" => VideoCodec::Hevc,
+                    _ => return Err("--codec must be h264 or hevc".into()),
+                };
+                (codec, rest)
+            }
+            [flag, ..] if flag == "--codec" => {
+                return Err("--codec requires --gpu-input and a codec name".into());
+            }
+            _ => (VideoCodec::H264, tail),
+        };
         let (rate, tail) = match tail {
             [flag, value, rest @ ..] if flag == "--fps" && gpu_input => {
                 let rate = match value.as_str() {
@@ -493,6 +509,7 @@ impl ViewArgs {
             client_ip,
             monitor_index,
             gpu_input,
+            codec,
             rate,
             bitrate,
             local_cursor,
@@ -693,6 +710,69 @@ mod tests {
     }
 
     #[test]
+    fn explicit_codec_is_gpu_control_only_and_survives_all_desktop_profiles() {
+        let pin = "a1".repeat(32);
+        let base = [
+            "--serve-control",
+            "192.168.1.3:4444",
+            "192.168.1.4",
+            "mac.union-peer",
+            &pin,
+            "--monitor-index",
+            "0",
+        ];
+        let run = |opts: &[&str]| parse(&[base.as_slice(), opts, &["--json"]].concat());
+        for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+            for fps in ["30", "60"] {
+                for rate in ["12", "16", "24"] {
+                    let Ok(ParseResult::Run(Args {
+                        invocation: Invocation::ServeView(view),
+                        ..
+                    })) = run(&[
+                        "--gpu-input",
+                        "--codec",
+                        codec.name(),
+                        "--fps",
+                        fps,
+                        "--mbps",
+                        rate,
+                        "--local-cursor",
+                        "--clipboard",
+                        "both",
+                        "--until-disconnect",
+                    ])
+                    else {
+                        panic!("missing desktop profile")
+                    };
+                    assert_eq!(view.codec, codec);
+                    assert_eq!(u32::from(view.rate).to_string(), fps);
+                    assert_eq!(u32::from(view.bitrate).to_string(), rate);
+                    assert!(
+                        view.clipboard.enabled() && view.local_cursor && view.seconds.is_none()
+                    );
+                }
+            }
+        }
+        for opts in [
+            &["--codec", "hevc"][..],
+            &["--gpu-input", "--codec", "main10"],
+            &["--gpu-input", "--codec", "hevc", "--codec", "h264"],
+        ] {
+            assert!(run(opts).is_err());
+        }
+        assert!(matches!(
+            run(&["--gpu-input"]),
+            Ok(ParseResult::Run(Args {
+                invocation: Invocation::ServeView(ViewArgs {
+                    codec: VideoCodec::H264,
+                    ..
+                }),
+                ..
+            }))
+        ));
+    }
+
+    #[test]
     fn live_cli_requires_exact_explicit_private_peer_monitor_and_pin() {
         const PIN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let valid = [
@@ -723,7 +803,7 @@ mod tests {
         ));
         let mut desktop = gpu[..8].to_vec();
         desktop.extend(["--fps", "60", "--mbps", "8", "--until-disconnect", "--json"]);
-        for value in ["8", "16", "24", "40"] {
+        for value in ["8", "12", "16", "24", "40"] {
             desktop[11] = value;
             let Ok(ParseResult::Run(Args {
                 invocation: Invocation::ServeView(view),

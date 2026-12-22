@@ -271,7 +271,7 @@ async fn play<D: DecodeBackend, A: LiveAuthority, R: LaneReader>(
     reader: R,
     mut gate: DecoderGate,
     interactive: bool,
-    mut open: impl FnMut(&StreamParameters) -> Result<D, String>,
+    mut open: impl FnMut(CodecConfig<'_>) -> Result<D, String>,
     reset: impl FnOnce() + Send + 'static,
 ) -> LanePlayback {
     let mut intake = match Intake::start(reader, gate.stop.clone(), reset) {

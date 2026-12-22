@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod codec_bench;
 pub mod focus;
 pub mod geometry;
+pub mod hevc;
 pub mod lease;
 pub mod session;
 pub mod video;

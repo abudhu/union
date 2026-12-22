@@ -1,37 +1,59 @@
 //! Portable decisions for the narrow Media Foundation streaming contract.
+#[path = "stream_hevc.rs"]
+mod hevc;
 #[path = "stream_picture.rs"]
 mod picture;
 
 use crate::codec;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use union_core::video::{
-    self, AccessUnit, AuMeta, CodecConfig, ColorMatrix, ColorRange, ConfigMeta,
+    self, AccessUnit, AuMeta, CodecConfig, ColorMatrix, ColorRange, ConfigMeta, VideoCodec,
 };
 
 type Result<T> = std::result::Result<T, &'static str>;
 const MAX_CREDITS: u8 = 64; // Credits are counters, not sample references.
-// Allow one bounded in-band SPS/PPS pair in addition to the AU. Both lengths
-// are checked independently; Annex B -> AVCC can grow when using 3-byte codes.
-pub const MAX_SOURCE_BYTES: usize = video::MAX_AU_BYTES + 2 * (video::MAX_PARAMETER_SET_BYTES + 4);
-const SOURCE_SIZE_ERROR: &str = "empty or oversized native H.264 sample";
+// Allow one bounded group of in-band parameter sets. Independently cap the
+// normalized AU: replacing three-byte start codes with lengths can grow it.
+pub const fn max_source_bytes(codec: VideoCodec) -> usize {
+    let sets = match codec {
+        VideoCodec::H264 => 2,
+        VideoCodec::Hevc => 3,
+    };
+    video::MAX_AU_BYTES + sets * (video::MAX_PARAMETER_SET_BYTES + 4)
+}
 
 #[derive(Debug)]
-pub struct SourceSizeError(usize);
+pub struct SourceSizeError(VideoCodec, usize);
+
+impl SourceSizeError {
+    fn message(&self) -> &'static str {
+        match self.0 {
+            VideoCodec::H264 => "empty or oversized native H.264 sample",
+            VideoCodec::Hevc => "empty or oversized native HEVC sample",
+        }
+    }
+}
 
 impl std::fmt::Display for SourceSizeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let reason = if self.0 == 0 { "zero" } else { "above_cap" };
+        let reason = if self.1 == 0 { "zero" } else { "above_cap" };
         write!(
             f,
-            "{SOURCE_SIZE_ERROR}: advertised_bytes={}, reason={reason}, cap_bytes={MAX_SOURCE_BYTES}",
-            self.0,
+            "{}: advertised_bytes={}, reason={reason}, cap_bytes={}",
+            self.message(),
+            self.1,
+            max_source_bytes(self.0),
         )
     }
 }
 
-pub fn validate_source_size(len: usize) -> std::result::Result<(), SourceSizeError> {
-    if !(1..=MAX_SOURCE_BYTES).contains(&len) {
-        return Err(SourceSizeError(len));
+pub fn validate_source_size(
+    codec: VideoCodec,
+    len: usize,
+) -> std::result::Result<(), SourceSizeError> {
+    if !(1..=max_source_bytes(codec)).contains(&len) {
+        return Err(SourceSizeError(codec, len));
     }
     Ok(())
 }
@@ -186,42 +208,111 @@ pub enum Produced {
     Frame(OwnedAu),
 }
 
+// The writer and the running generation share one immutable copy of each set.
 #[derive(Clone)]
 pub struct OwnedConfig {
     meta: ConfigMeta,
-    sps: Vec<u8>,
-    pps: Vec<u8>,
-    // The checked syntax always travels with the exact bytes it describes.
-    parameters: picture::Parameters,
+    vps: Option<Arc<[u8]>>,
+    sps: Arc<[u8]>,
+    pps: Arc<[u8]>,
 }
 impl OwnedConfig {
     pub fn record(&self) -> Result<CodecConfig<'_>> {
-        CodecConfig::new(self.meta, &self.sps, &self.pps).map_err(|_| "invalid B3 SPS/PPS config")
+        match &self.vps {
+            Some(vps) => CodecConfig::hevc(self.meta, vps, &self.sps, &self.pps)
+                .map_err(|_| "invalid B3 HEVC VPS/SPS/PPS config"),
+            None => CodecConfig::new(self.meta, &self.sps, &self.pps)
+                .map_err(|_| "invalid B3 SPS/PPS config"),
+        }
     }
 }
 
 pub struct OwnedAu {
+    codec: VideoCodec,
     meta: AuMeta,
     bytes: Vec<u8>,
 }
 impl OwnedAu {
+    fn new(
+        codec: VideoCodec,
+        config: ConfigMeta,
+        sequence: u64,
+        stamp: Stamp,
+        keyframe: bool,
+        bytes: Vec<u8>,
+    ) -> Self {
+        Self {
+            codec,
+            meta: AuMeta {
+                generation: config.generation,
+                sequence,
+                config_id: config.config_id,
+                capture_us: stamp.capture_us,
+                duration_us: stamp.duration_us,
+                keyframe,
+            },
+            bytes,
+        }
+    }
+
     /// Already validated by GenerationConfig. No payload copy or second scan.
     pub fn description(&self) -> (AuMeta, usize) {
         (self.meta, self.bytes.len())
     }
 
     pub fn record(&self) -> Result<AccessUnit<'_>> {
-        AccessUnit::new(self.meta, &self.bytes).map_err(|_| "invalid B3 AVCC access unit")
+        match self.codec {
+            VideoCodec::H264 => {
+                AccessUnit::new(self.meta, &self.bytes).map_err(|_| "invalid B3 AVCC access unit")
+            }
+            VideoCodec::Hevc => {
+                AccessUnit::hevc(self.meta, &self.bytes).map_err(|_| "invalid B3 HEVC access unit")
+            }
+        }
     }
+}
+
+#[derive(Clone)]
+struct H264Config {
+    owned: OwnedConfig,
+    parameters: picture::Parameters,
+}
+
+enum Format {
+    H264 {
+        header: Option<H264Config>,
+        established: Option<H264Config>,
+    },
+    Hevc(hevc::State),
 }
 
 pub struct GenerationConfig {
     meta: ConfigMeta,
-    header: Option<OwnedConfig>,
-    established: Option<OwnedConfig>,
+    format: Format,
 }
 impl GenerationConfig {
     pub fn new(generation: u64, width: u16, height: u16) -> Result<Self> {
+        Self::with_format(
+            generation,
+            width,
+            height,
+            Format::H264 {
+                header: None,
+                established: None,
+            },
+        )
+    }
+
+    pub fn new_hevc(generation: u64, width: u16, height: u16) -> Result<Self> {
+        Self::with_format(
+            generation,
+            width,
+            height,
+            Format::Hevc(hevc::State::default()),
+        )
+    }
+
+    fn with_format(generation: u64, width: u16, height: u16, format: Format) -> Result<Self> {
         if generation == 0
             || [width, height]
                 .into_iter()
@@ -238,42 +329,48 @@ impl GenerationConfig {
                 range: ColorRange::Limited,
                 matrix: ColorMatrix::Bt709,
             },
-            header: None,
-            established: None,
+            format,
         })
     }
 
+    pub fn codec(&self) -> VideoCodec {
+        match self.format {
+            Format::H264 { .. } => VideoCodec::H264,
+            Format::Hevc(_) => VideoCodec::Hevc,
+        }
+    }
+
+    pub fn update_hevc_header(&mut self, bytes: &[u8]) -> Result<()> {
+        let Format::Hevc(state) = &mut self.format else {
+            return Err("HEVC sequence header in H.264 generation");
+        };
+        state.update_header(self.meta, bytes)
+    }
+
     pub fn update_header(&mut self, header: codec::CodecConfig) -> Result<()> {
+        let Format::H264 {
+            header: current,
+            established,
+        } = &mut self.format
+        else {
+            return Err("H.264 sequence header in HEVC generation");
+        };
         if header.length_size.is_some() {
             return Err(
                 "avcC sequence header unsupported by frame-aligned MF H264 Annex B producer",
             );
         }
-        let annex = self.config(&header.sps, &header.pps)?;
-        if self
-            .header
-            .iter()
-            .chain(&self.established)
-            .any(|old| old.sps != annex.sps || old.pps != annex.pps)
-        {
-            return Err("MFT sequence header changed within generation");
+        if let Some(known) = current.as_ref().or(established.as_ref()) {
+            let old = &known.owned;
+            if !matches!(header.sps.as_slice(), [sps] if sps.as_slice() == old.sps.as_ref())
+                || !matches!(header.pps.as_slice(), [pps] if pps.as_slice() == old.pps.as_ref())
+            {
+                return Err("MFT sequence header changed within generation");
+            }
+        } else {
+            *current = Some(H264Config::new(self.meta, &header.sps, &header.pps)?);
         }
-        self.header = Some(annex);
         Ok(())
-    }
-
-    fn config(&self, sps: &[Vec<u8>], pps: &[Vec<u8>]) -> Result<OwnedConfig> {
-        let ([sps], [pps]) = (sps, pps) else {
-            return Err("requires exactly one SPS/PPS pair");
-        };
-        CodecConfig::new(self.meta, sps, pps).map_err(|_| "invalid B3 SPS/PPS config")?;
-        let parameters = picture::Parameters::new(sps, pps, self.meta.width, self.meta.height)?;
-        Ok(OwnedConfig {
-            meta: self.meta,
-            sps: sps.clone(),
-            pps: pps.clone(),
-            parameters,
-        })
     }
 
     pub fn sample(
@@ -283,7 +380,14 @@ impl GenerationConfig {
         source: &[u8],
         clean: Option<bool>,
     ) -> Result<Produced> {
-        validate_source_size(source.len()).map_err(|_| SOURCE_SIZE_ERROR)?;
+        validate_source_size(self.codec(), source.len()).map_err(|error| error.message())?;
+        let (header, established) = match &mut self.format {
+            Format::H264 {
+                header,
+                established,
+            } => (header, established),
+            Format::Hevc(state) => return state.sample(self.meta, sequence, stamp, source, clean),
+        };
         // MFVideoFormat_H264 is the explicitly negotiated frame-aligned type.
         // Never reinterpret malformed Annex B as AVCC, even after an IDR.
         let parsed = codec::parse_h264(source, None)?;
@@ -301,18 +405,18 @@ impl GenerationConfig {
         if clean.is_some_and(|clean| clean != keyframe) || (sequence == 0 && !keyframe) {
             return Err("H.264 clean-point mismatch or missing initial IDR");
         }
-        let (bootstrap, parameters) = match (&self.established, sequence) {
+        let (bootstrap, parameters) = match (established.as_ref(), sequence) {
             (Some(known), 1..) => {
-                check_in_band(known, &parsed)?;
+                check_in_band(&known.owned, &parsed)?;
                 (None, known.parameters)
             }
             (None, 0) => {
-                let config = match &self.header {
+                let config = match header.as_ref() {
                     Some(header) => {
-                        check_in_band(header, &parsed)?;
+                        check_in_band(&header.owned, &parsed)?;
                         header.clone()
                     }
-                    None => self.config(&parsed.sps, &parsed.pps)?,
+                    None => H264Config::new(self.meta, &parsed.sps, &parsed.pps)?,
                 };
                 let parameters = config.parameters;
                 (Some(config), parameters)
@@ -343,20 +447,19 @@ impl GenerationConfig {
             bytes.extend_from_slice(&(nal.len() as u32).to_be_bytes());
             bytes.extend_from_slice(nal);
         }
-        let frame = OwnedAu {
-            meta: AuMeta {
-                generation: self.meta.generation,
-                sequence,
-                config_id: self.meta.config_id,
-                capture_us: stamp.capture_us,
-                duration_us: stamp.duration_us,
-                keyframe,
-            },
+        let frame = OwnedAu::new(
+            VideoCodec::H264,
+            self.meta,
+            sequence,
+            stamp,
+            keyframe,
             bytes,
-        };
+        );
         frame.record()?;
-        if let Some(config) = bootstrap {
-            self.established = Some(config.clone());
+        if let Some(checked) = bootstrap {
+            let config = checked.owned.clone();
+            *established = Some(checked);
+            *header = None;
             Ok(Produced::Bootstrap {
                 config,
                 first: frame,
@@ -367,9 +470,29 @@ impl GenerationConfig {
     }
 }
 
+impl H264Config {
+    fn new(meta: ConfigMeta, sps: &[Vec<u8>], pps: &[Vec<u8>]) -> Result<Self> {
+        let ([sps], [pps]) = (sps, pps) else {
+            return Err("requires exactly one SPS/PPS pair");
+        };
+        CodecConfig::new(meta, sps, pps).map_err(|_| "invalid B3 SPS/PPS config")?;
+        let parameters = picture::Parameters::new(sps, pps, meta.width, meta.height)?;
+        Ok(Self {
+            owned: OwnedConfig {
+                meta,
+                vps: None,
+                sps: sps.as_slice().into(),
+                pps: pps.as_slice().into(),
+            },
+            parameters,
+        })
+    }
+}
+
 fn check_in_band(config: &OwnedConfig, parsed: &codec::ParsedH264<'_>) -> Result<()> {
     for (nals, known) in [(&parsed.sps, &config.sps), (&parsed.pps, &config.pps)] {
-        if !nals.is_empty() && !matches!(nals.as_slice(), [nal] if nal == known) {
+        if !nals.is_empty() && !matches!(nals.as_slice(), [nal] if nal.as_slice() == known.as_ref())
+        {
             return Err("in-band SPS/PPS changed or duplicated within generation");
         }
     }

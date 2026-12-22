@@ -14,6 +14,7 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 use union_client_macos::view_timing::{Intervals, ViewerTiming};
+use union_core::video::VideoCodec;
 use union_net::{
     ClientConnection, Fingerprint, NativeIdentityStore, Role, SessionFailure,
     view_only::{export_local_identity, load_peer},
@@ -428,6 +429,8 @@ fn failure_stage(report: &ViewReport, error: &str) -> &'static str {
 fn receipt(report: &ViewReport, error: Option<&str>) -> String {
     let d = report.decode.unwrap_or_default();
     let n = d.native;
+    let codec =
+        |value: Option<VideoCodec>| value.map_or_else(|| "null".into(), |c| quote(c.name()));
     let host = |value: fn(union_core::wire::ViewFinished) -> u64| {
         report
             .host_finished
@@ -522,8 +525,8 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
         };
         write!(recovery, concat!(
             ",\"{}video_recovery\":{{\"retired_generation\":{},\"verified_successor_generation\":{},",
-            "\"retired_reset_observed\":{},\"retired_frames_received\":{},\"retired_submitted\":{},",
-            "\"retired_decoded\":{},\"retired_enqueued\":{},\"retired_replaced_completed_images\":{},",
+            "\"retired_codec\":{},\"retired_reset_observed\":{},\"retired_frames_received\":{},\"retired_submitted\":{},",
+            "\"retired_decoded\":{},\"retired_decoded_idrs\":{},\"retired_enqueued\":{},\"retired_replaced_completed_images\":{},",
             "\"retired_decoder_quiescent\":{},\"renderer_flushed\":{},",
             "\"successor_lane_accepted\":{},\"successor_first_enqueued\":{},",
             "\"renderer_total_enqueued\":{},\"renderer_observations_scope\":\"window_lifetime\",",
@@ -532,10 +535,12 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
             if index == 0 { "" } else { "second_" },
             generation,
             if r.notice_verified { (generation + 1).to_string() } else { "null".into() },
+            codec(r.retired.and_then(|lane| lane.codec)),
             r.reset_observed,
             retired(|d| d.received),
             retired(|d| d.submitted),
             retired(|d| d.native.decoded),
+            retired(|d| d.keyframes),
             r.retired_enqueued,
             retired(|d| d.replaced_images),
             r.retired_quiescent,
@@ -551,9 +556,9 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
             "{{\"ok\":{},\"mode\":\"{}\",\"error\":{},\"failure_stage\":{},\"admitted_session_elapsed_ms\":{},",
             "\"host_requested_seconds\":{},\"host_capture_elapsed_us\":{},\"host_frames_published\":{},",
             "\"frames_received\":{},\"submitted\":{},\"decoded\":{},\"replaced_completed_images\":{},\"enqueued\":{},",
-            "\"window_enqueued\":{},",
+            "\"window_enqueued\":{},\"decoded_idrs\":{},",
             "\"renderer_backpressure\":{},\"displayed_image_observations\":{},\"renderer_consumed_frames\":null,",
-            "\"hardware_required\":true,\"hardware_verified\":{},\"software_fallback\":false,",
+            "\"codec\":{},\"hardware_required\":true,\"hardware_verified\":{},\"software_fallback\":false,",
             "\"callbacks\":{},\"callback_errors\":{},\"callback_panics\":{},\"queue_overflow\":{},\"callback_after_close\":{},",
             "\"retained_images\":{},\"released_images\":{},\"owned_image_balance_verified\":{},",
             "\"decoder_report_available\":{},\"final_drain_ok\":{},\"invalidation_completed\":{},\"shutdown_quiescent\":{},",
@@ -579,8 +584,10 @@ fn receipt(report: &ViewReport, error: Option<&str>) -> String {
             .final_enqueued()
             .map_or_else(|| "null".into(), |n| n.to_string()),
         report.present.enqueued,
+        measured(d.keyframes),
         report.present.renderer_backpressure,
         report.present.displayed_image_observations,
+        codec(d.codec),
         n.hardware_verified,
         measured(n.callbacks),
         measured(n.callback_errors),
@@ -892,6 +899,8 @@ mod tests {
     fn failed_view_reports_partial_window_timing_without_inventing_samples() {
         let mut report = ViewReport::default();
         let empty = receipt(&report, Some("window unavailable"));
+        assert!(empty.contains("\"codec\":null"));
+        assert!(empty.contains("\"decoded_idrs\":null"));
         assert!(empty.contains("\"since_last_enqueue_us\":null"));
         assert!(
             empty.contains("\"inter_enqueue\":{\"samples\":0,\"mean_us\":null,\"max_us\":null}")
@@ -953,7 +962,9 @@ mod tests {
         let mut report = ViewReport::default();
         report.present.enqueued = 63;
         report.decode = Some(StreamReport {
+            codec: Some(VideoCodec::Hevc),
             received: 2,
+            keyframes: 1,
             ..Default::default()
         });
         assert!(!receipt(&report, None).contains("video_recovery"));
@@ -970,7 +981,9 @@ mod tests {
         report.recoveries[1] = Some(RecoveryReport {
             reset_observed: true,
             retired: Some(StreamReport {
+                codec: Some(VideoCodec::Hevc),
                 received: 61,
+                keyframes: 2,
                 replaced_images: 1,
                 ..Default::default()
             }),
@@ -1019,6 +1032,12 @@ mod tests {
         let (first, second) = transitions
             .split_once("\"second_video_recovery\":")
             .unwrap();
+        assert!(final_lane.contains("\"codec\":\"hevc\""));
+        assert!(first.contains("\"retired_codec\":null"));
+        assert!(second.contains("\"retired_codec\":\"hevc\""));
+        assert!(final_lane.contains("\"decoded_idrs\":1,"));
+        assert!(first.contains("\"retired_decoded_idrs\":null,"));
+        assert!(second.contains("\"retired_decoded_idrs\":2,"));
         assert!(final_lane.contains("\"frames_received\":2,"));
         assert!(final_lane.contains("\"enqueued\":2,"));
         assert!(final_lane.contains("\"window_enqueued\":63,"));

@@ -4,11 +4,14 @@
 //! coalesced. The decoder owner is !Send and holds no AppKit objects.
 
 use std::{ffi::c_void, time::Instant};
-use union_core::video::{AuMeta, Record, VideoReceiver, VideoScope};
+use union_core::{
+    hevc,
+    video::{AccessUnit, AuMeta, CodecConfig, Record, VideoCodec, VideoReceiver, VideoScope},
+};
 use union_net::{ClientConnection, PresentationAuthority, VideoFailure, VideoReader};
 
 use crate::{
-    h264::StreamParameters,
+    h264,
     native::{Image, StreamDecoder},
     presentation::{LiveAuthority, Output, PresentationOutput, Source, is_main_thread},
 };
@@ -62,6 +65,8 @@ pub struct NativeStats {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StreamReport {
+    /// Validated configuration for this lane, even if hardware setup failed.
+    pub codec: Option<VideoCodec>,
     pub received: usize,
     pub submitted: usize,
     pub completed: usize,
@@ -128,6 +133,27 @@ pub(crate) trait DecodeBackend {
     fn stats(&self) -> NativeStats;
 }
 
+enum StreamParameters {
+    H264(h264::StreamParameters),
+    Hevc(hevc::Parameters),
+}
+
+impl StreamParameters {
+    fn validate(config: CodecConfig<'_>) -> Result<Self, String> {
+        Ok(match config.codec() {
+            VideoCodec::H264 => Self::H264(h264::StreamParameters::validate(config)?),
+            VideoCodec::Hevc => Self::Hevc(hevc::Parameters::validate(config)?),
+        })
+    }
+
+    fn check_picture(&self, au: AccessUnit<'_>) -> Result<bool, String> {
+        match self {
+            Self::H264(p) => p.check_picture(au),
+            Self::Hevc(p) => p.check_picture(au).map_err(String::from),
+        }
+    }
+}
+
 struct Chain<D: DecodeBackend, A: LiveAuthority> {
     source: Source<A>,
     receiver: VideoReceiver,
@@ -161,7 +187,7 @@ impl<D: DecodeBackend, A: LiveAuthority> Chain<D, A> {
         &mut self,
         source: VideoScope,
         record: Record<'_>,
-        open: impl FnOnce(&StreamParameters) -> Result<D, String>,
+        open: impl FnOnce(CodecConfig<'_>) -> Result<D, String>,
     ) -> Result<Event, String> {
         self.admit_received(source, record, tokio::time::Instant::now(), open, None)
     }
@@ -171,7 +197,7 @@ impl<D: DecodeBackend, A: LiveAuthority> Chain<D, A> {
         source: VideoScope,
         record: Record<'_>,
         received: tokio::time::Instant,
-        open: impl FnOnce(&StreamParameters) -> Result<D, String>,
+        open: impl FnOnce(CodecConfig<'_>) -> Result<D, String>,
         gate: Option<&live::DecoderGate>,
     ) -> Result<Event, String> {
         if source != self.source.scope || self.retired {
@@ -182,8 +208,14 @@ impl<D: DecodeBackend, A: LiveAuthority> Chain<D, A> {
                 if self.session.is_some() || config.meta().generation != source.video_generation {
                     return Err("unexpected codec configuration for this scope".into());
                 }
+                if self.receiver.codec().is_some_and(|c| c != config.codec()) {
+                    return Err("codec changed across video generations".into());
+                }
                 let parameters = StreamParameters::validate(config)?;
-                let decoder = open(&parameters)?;
+                self.report.codec = Some(config.codec());
+                // VT copies the validated parameter sets on open. Keep only
+                // the parser state for checking this lane's subsequent AUs.
+                let decoder = open(config)?;
                 self.receiver
                     .install_config(source, config)
                     .map_err(core_error)?;

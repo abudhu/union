@@ -93,7 +93,10 @@ For a GPU input trial, insert `--gpu-input` immediately after the monitor
 index on `--serve-control`. This requires the capture device to convert
 BGRA to limited-range BT.709 NV12 and the hardware encoder to accept DXGI
 surfaces. It fails rather than switching to CPU conversion. Without the
-flag, conversion uses CPU staging. Both paths require hardware H.264.
+flag, conversion uses CPU staging. Both paths default to hardware H.264.
+For HEVC Main, use `--gpu-input --codec hevc --fps 60 --mbps 16` and
+the updated Mac viewer. The Mac selects its hardware decoder from the
+stream; an unsupported codec fails rather than falling back to software.
 The Surface completed a five-minute 2496 × 1664 GPU trial with 3,795
 hardware H.264 frames decoded and enqueued on the Mac. This is not a
 measurement of end-to-end latency or proof of support on other devices.
@@ -103,7 +106,7 @@ For the experimental 60 FPS ceiling, use
 Use the matching Mac build with the same `--connect-control` command.
 Omit `--fps` to retain the 30 FPS ceiling. The 60 FPS mode requires both
 encoder media types to confirm 60 Hz. It does not silently switch to 30.
-With `--gpu-input`, add `--mbps 8`, `16`, `24` or `40` after the frame
+With `--gpu-input`, add `--mbps 8`, `12`, `16`, `24` or `40` after the frame
 rate. The default is 8 Mbps. A higher target must be confirmed by the
 encoder; it is not a guarantee of measured bandwidth. In the 60 FPS GPU
 mode, `live_view.pipeline_prefetches` counts copies of the next picture
@@ -255,7 +258,11 @@ Windows or policy blocks it, stop. Do not change protections to continue.
    The profile has only `bind` (private IPv4:port), `mac` (another private
    IPv4) and `pin` (64 hex digits). It grants no permissions.
 3. With only the built-in panel active and no sensitive content visible,
-   leave clipboard unchecked or explicitly opt into plain text. Choose
+   choose H.264 or HEVC (H.265 Main), 12/16/24 Mbps and 30/60 fps. The
+   launcher defaults to H.264, 24 Mbps, 60 fps. These settings stay fixed
+   through reconnects. **Stop** the group to change them. Both codecs
+   require GPU conversion and hardware encoding and decoding.
+   Leave clipboard unchecked or explicitly opt into plain text. Choose
    **Review & share…**. Review the desktop, clipboard and report destinations.
    The checkbox stays locked at your Windows choice through reconnects.
    A checkmark means Windows allows text, not that the Mac is sharing it.
@@ -346,9 +353,25 @@ GPU conversion capabilities. It captures nothing and sends no frames.
 `scripts/video_decode_capabilities.swift` queries codec support on Mac.
 Neither proves HEVC streaming, 4:4:4 output or native-panel throughput.
 
+### Comparing live video
+
+Use the same display, Sharper Fit, 60 fps, and nonsensitive workload for
+H.264 at 24 Mbps, HEVC at 16 Mbps, then HEVC at 24 Mbps. In each session
+scroll the same text, drag a window over motion, type, then pause on
+small text. Disconnect on the Mac, wait for the Windows report, then
+stop the group. Save each result before the next session replaces it.
+The Mac trial summary identifies the stream codec after configuration.
+Check Windows `live_view.codec`, `verified_encoder_fps`, and
+`verified_bitrate_bps`. Compare `encoded_bytes` **per second**, gaps,
+restarts, and perceived text sharpness and input lag, not just target rates.
+`live_view.pictures` separates first pictures of new streams (`bootstrap`),
+later keyframes (`recurring_idr`) and predicted pictures (`inter`).
+The maxima for size and encode time can come from different frames.
+A validated picture can still expire in transit.
+
 ### Hardware codec comparison (offline, synthetic only)
 
-This benchmark does **not** change the live H.264 session or require an
+This benchmark does **not** change the live codec selection or require an
 installation. Stop sharing first. Use a release build on the ARM64 Windows
 machine, with AC connected. In a normal PowerShell window:
 
@@ -402,6 +425,17 @@ cargo test --offline --locked --manifest-path crates/union-client-macos/Cargo.to
   file access and quality scoring. They aren't sustained live FPS. The codec
   sum is **not** network or input-to-screen latency. A switch requires
   Windows output, Mac decode and a separate supervised live comparison.
+
+To exercise the live producer and Mac decoder without a network session,
+put the six H.264 and HEVC Main `.ucb` recordings in a fresh scratch
+directory. The first test creates `.wire` files there without overwriting;
+the second uses VideoToolbox on Apple Silicon. No desktop is captured.
+
+```sh
+export UNION_CODEC_RESULTS=/path/to/scratch
+cargo test --offline --locked --manifest-path crates/union-host-windows/Cargo.toml --test live_recordings -- --ignored --nocapture
+cargo test --offline --locked --release --manifest-path crates/union-client-macos/Cargo.toml --lib surface_live_hardware_decode -- --ignored --nocapture
+```
 
 To test Sharper Fit with synthetic images on an Apple Silicon Mac, without
 opening a viewer or capturing a desktop, run

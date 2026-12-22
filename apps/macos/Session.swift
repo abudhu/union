@@ -315,6 +315,14 @@ private struct Supplemental<Value: Decodable>: Decodable {
     init(from decoder: Decoder) { value = try? Value(from: decoder) }
 }
 
+private func videoCodec(_ name: String?) -> String? {
+    switch name {
+    case "h264": "H.264"
+    case "hevc": "HEVC Main"
+    default: nil
+    }
+}
+
 private func ms(_ us: UInt64) -> String {
     us > 0 && us < 100 ? "<0.1" : String(format: "%.1f", Double(us) / 1000)
 }
@@ -387,6 +395,8 @@ private struct ViewerTiming: Decodable {
 // Neither a hover wait nor the notice proves the new lane delivered a frame.
 private struct VideoRecovery: Decodable {
     let retired_generation: UInt64
+    let retired_codec: Supplemental<String>?
+    let retired_decoded_idrs: Supplemental<UInt64>?
     let verified_successor_generation: UInt64?
     let retired_reset_observed: Bool
     let retired_decoder_quiescent: Bool
@@ -400,14 +410,16 @@ private struct VideoRecovery: Decodable {
               verified || (verified_successor_generation == nil && retired_reset_observed),
               !successor_lane_accepted || (verified && retired_decoder_quiescent && renderer_flushed),
               !successor_first_enqueued || successor_lane_accepted else { return nil }
-        return ["Video restart \(generation)→\(generation + 1)",
+        var parts = ["Video restart \(generation)→\(generation + 1)",
                 retired_reset_observed ? "Reset seen" : "No reset seen",
                 verified ? "Notice verified" : "No verified notice",
                 retired_decoder_quiescent ? "Decoder retired" : "Retirement unconfirmed",
                 renderer_flushed ? "Renderer flushed" : "Flush unconfirmed",
                 successor_lane_accepted ? "Lane accepted" : "No new lane accepted",
                 successor_first_enqueued ? "First frame enqueued" : "No first enqueue"]
-            .joined(separator: " · ")
+        if let codec = videoCodec(retired_codec?.value) { parts.append(codec) }
+        if let count = retired_decoded_idrs?.value { parts.append("Retired IDRs \(count)") }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -434,6 +446,7 @@ struct Transcript {
         let ok: Bool?
         let error: String?
         let failure_stage: Supplemental<String>?
+        let codec: Supplemental<String>?
         let clipboard: Supplemental<ClipboardStats>?
         let viewer_timing: Supplemental<ViewerTiming>?
         let video_restarts: Supplemental<UInt32>?
@@ -458,6 +471,7 @@ struct Transcript {
         let hover_resume_grants: Supplemental<UInt32>?
         let admitted_session_elapsed_ms: Supplemental<UInt64>?
         let window_enqueued: Supplemental<UInt64>?
+        let decoded_idrs: Supplemental<UInt64>?
         let renderer_backpressure: Supplemental<UInt64>?
 
         func summary(for request: SessionRequest, testBuild: Bool) -> String? {
@@ -465,6 +479,7 @@ struct Transcript {
                 : clipboard?.value?.summary ?? "Clipboard · No validated statistics"
             guard testBuild else { return sharing }
             var session = [String]()
+            if let label = videoCodec(codec?.value) { session.append(label) }
             if let elapsed = admitted_session_elapsed_ms?.value {
                 session.append(String(format: "%.1f s", Double(elapsed) / 1000))
             }
@@ -485,6 +500,7 @@ struct Transcript {
             var pauses = [String]()
             var returned = ""
             if let n = video_restarts?.value { video.append("Video restarts \(n)") }
+            if let n = decoded_idrs?.value { video.append("Current stream IDRs \(n)") }
             if let us = viewer_timing?.value?.final_quic_rtt_us?.value {
                 video.append("Final QUIC RTT \(ms(us)) ms")
             }

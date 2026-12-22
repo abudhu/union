@@ -1,6 +1,7 @@
 use crate::cli::{Args, Invocation, Mode};
 use crate::fixture;
 use serde::{Deserialize, Serialize};
+use union_core::video::VideoCodec;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -344,8 +345,27 @@ pub enum DesktopCancellation {
     TransportClosed,
 }
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct PictureStats {
+    count: u64,
+    total_bytes: u64,
+    max_bytes: usize,
+    max_encode_us: u64,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct LivePictures {
+    bootstrap: PictureStats,
+    recurring_idr: PictureStats,
+    inter: PictureStats,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LiveView {
+    #[serde(default)]
+    pub codec: VideoCodec,
+    #[serde(default)]
+    pub pictures: LivePictures,
     #[serde(default)]
     pub pipeline_prefetches: u64,
     #[serde(default)]
@@ -412,6 +432,28 @@ pub struct LiveView {
 }
 
 impl LiveView {
+    /// Validated encoder output, including pictures that later expire during publication.
+    #[cfg(any(test, windows))]
+    pub(crate) fn record_picture(
+        &mut self,
+        keyframe: bool,
+        bytes: usize,
+        encode_us: u64,
+        sequence: u64,
+    ) {
+        let stats = if sequence == 0 {
+            &mut self.pictures.bootstrap
+        } else if keyframe {
+            &mut self.pictures.recurring_idr
+        } else {
+            &mut self.pictures.inter
+        };
+        stats.count += 1;
+        stats.total_bytes += bytes as u64;
+        stats.max_bytes = stats.max_bytes.max(bytes);
+        stats.max_encode_us = stats.max_encode_us.max(encode_us);
+    }
+
     #[cfg(any(test, windows))]
     pub(crate) fn terminal_receipt(
         &self,
@@ -533,6 +575,8 @@ impl LiveView {
             input: None,
             clipboard: None,
             pipeline_prefetches: 0,
+            codec: VideoCodec::H264,
+            pictures: LivePictures::default(),
             target_mbps: crate::cli::Bitrate::BASELINE,
             verified_bitrate_bps: None,
             until_disconnect: false,
@@ -700,6 +744,12 @@ pub struct Report {
     pub have_output_events: u64,
     pub encoded_bytes: u64,
     pub validated_h264_samples: u64,
+    #[serde(default)]
+    pub validated_hevc_samples: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hevc_sample_layout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hevc_parameter_set_bytes: Option<[usize; 3]>,
     pub h264_sample_layout: Option<String>,
     pub h264_nal_types: Vec<u8>,
     pub h264_sps_bytes: Vec<usize>,
@@ -800,6 +850,9 @@ impl Report {
             have_output_events: 0,
             encoded_bytes: 0,
             validated_h264_samples: 0,
+            validated_hevc_samples: 0,
+            hevc_sample_layout: None,
+            hevc_parameter_set_bytes: None,
             h264_sample_layout: None,
             h264_nal_types: Vec::new(),
             h264_sps_bytes: Vec::new(),
@@ -818,6 +871,7 @@ impl Report {
             live_view: match &args.invocation {
                 Invocation::ServeView(view) => Some(LiveView {
                     requested_fps: view.rate,
+                    codec: view.codec,
                     target_mbps: view.bitrate,
                     until_disconnect: view.seconds.is_none(),
                     local_cursor: view.local_cursor,
@@ -951,17 +1005,53 @@ impl Report {
         need_input: u64,
         have_output: u64,
     ) -> bool {
-        self.live_view
-            .as_ref()
-            .and_then(LiveView::complete_counts)
-            .is_some_and(|(inputs, outputs)| {
-                submitted == inputs
-                    && self.converted_frames >= inputs
-                    && need_input >= inputs
-                    && have_output == outputs
-                    && self.encoded_samples == outputs
-                    && self.validated_h264_samples == outputs
-            })
+        let Some(live) = &self.live_view else {
+            return false;
+        };
+        live.complete_counts().is_some_and(|(inputs, outputs)| {
+            submitted == inputs
+                && self.converted_frames >= inputs
+                && need_input >= inputs
+                && have_output == outputs
+                && self.encoded_samples == outputs
+                && match live.codec {
+                    VideoCodec::H264 => {
+                        self.validated_h264_samples == outputs && self.validated_hevc_samples == 0
+                    }
+                    VideoCodec::Hevc => {
+                        self.validated_hevc_samples == outputs && self.validated_h264_samples == 0
+                    }
+                }
+        })
+    }
+
+    fn live_format_matches(&self, live: &LiveView) -> bool {
+        use union_core::video::MAX_PARAMETER_SET_BYTES;
+        match live.codec {
+            VideoCodec::H264 => {
+                self.h264_sample_layout.as_deref() == Some("avcc")
+                    && matches!(self.h264_sps_bytes.as_slice(), [bytes] if (4..=MAX_PARAMETER_SET_BYTES).contains(bytes))
+                    && matches!(self.h264_pps_bytes.as_slice(), [bytes] if (2..=MAX_PARAMETER_SET_BYTES).contains(bytes))
+                    && self.hevc_sample_layout.is_none()
+                    && self.hevc_parameter_set_bytes.is_none()
+            }
+            VideoCodec::Hevc => {
+                self.mode == Mode::ServeControl
+                    && live.gpu_input_requested
+                    && self.conversion_path.as_deref() == Some(GPU_CONVERSION)
+                    && live.verified_encoder_fps == Some(live.requested_fps)
+                    && live.verified_bitrate_bps == Some(live.target_mbps.bits_per_second())
+                    && self.hevc_sample_layout.as_deref() == Some("hvcc")
+                    && self.hevc_parameter_set_bytes.is_some_and(|sizes| {
+                        sizes
+                            .into_iter()
+                            .all(|size| (3..=MAX_PARAMETER_SET_BYTES).contains(&size))
+                    })
+                    && self.h264_sample_layout.is_none()
+                    && self.h264_sps_bytes.is_empty()
+                    && self.h264_pps_bytes.is_empty()
+            }
+        }
     }
 
     fn live_ready(&self) -> bool {
@@ -1051,9 +1141,7 @@ impl Report {
                 self.have_output_events,
             )
             && self.encoded_bytes > 0
-            && self.h264_sample_layout.as_deref() == Some("avcc")
-            && matches!(self.h264_sps_bytes.as_slice(), [bytes] if (4..=union_core::video::MAX_PARAMETER_SET_BYTES).contains(bytes))
-            && matches!(self.h264_pps_bytes.as_slice(), [bytes] if (2..=union_core::video::MAX_PARAMETER_SET_BYTES).contains(bytes))
+            && self.live_format_matches(live)
             && self.encoder_drained
     }
 
@@ -1115,10 +1203,18 @@ impl Report {
             Mode::ServeControl if self.requested_seconds == 0 => u8::from(
                 !(self.stop_reason.as_deref() == Some("desktop_disconnected")
                     && self.desktop_teardown_ready()
-                    && self
-                        .live_view
-                        .as_ref()
-                        .is_some_and(|view| view.transfer.ok())),
+                    && self.live_view.as_ref().is_some_and(|view| {
+                        // Encoder measurements are joined after finish_desktop.
+                        view.transfer.ok()
+                            && match view.codec {
+                                VideoCodec::H264 => self.validated_hevc_samples == 0,
+                                VideoCodec::Hevc => {
+                                    self.live_format_matches(view)
+                                        && self.validated_h264_samples == 0
+                                        && self.validated_hevc_samples >= view.frames_published
+                                }
+                            }
+                    })),
             ),
             Mode::InventoryOnly => 0,
             Mode::ServeView | Mode::ServeControl => u8::from(!self.live_ready()),
@@ -1253,6 +1349,32 @@ mod tests {
     }
 
     #[test]
+    fn hevc_desktop_distinguishes_teardown_from_joined_encoder_proof() {
+        let live = live_boundary::Admission::desktop();
+        assert!(live.activate());
+        live.revoke();
+        assert!(live.admit().is_none());
+        let mut r = desktop_after_first_publication();
+        let view = r.live_view.as_mut().unwrap();
+        view.codec = VideoCodec::Hevc;
+        view.gpu_input_requested = true;
+        r.validated_hevc_samples = 1;
+        r.conversion_path = Some(GPU_CONVERSION.into());
+        r.hevc_sample_layout = Some("hvcc".into());
+        r.hevc_parameter_set_bytes = Some([24, 42, 5]);
+        r.finish_desktop(&live, Err("admission refused".into()))
+            .unwrap();
+        r.stop_reason = Some("desktop_disconnected".into());
+        assert_eq!(r.exit_code(), 1);
+        let view = r.live_view.as_mut().unwrap();
+        view.verified_encoder_fps = Some(view.requested_fps);
+        view.verified_bitrate_bps = Some(view.target_mbps.bits_per_second());
+        assert_eq!(r.exit_code(), 0);
+        r.validated_h264_samples = 1;
+        assert_eq!(r.exit_code(), 1);
+    }
+
+    #[test]
     fn desktop_disconnect_after_one_frame_requires_orderly_close_and_clean_input() {
         let live = live_boundary::Admission::desktop();
         assert!(live.activate());
@@ -1336,6 +1458,32 @@ mod tests {
                 assert_eq!(result, Err(detail));
             }
         }
+    }
+
+    #[test]
+    fn restart_bootstraps_do_not_inflate_periodic_idr_spikes() {
+        let mut live = LiveView::new();
+        for (key, bytes, us, seq) in [
+            (true, 240, 50, 0),
+            (false, 30, 4, 1),
+            (true, 180, 10, 60),
+            (true, 320, 75, 0),
+            (true, 120, 20, 60),
+        ] {
+            live.record_picture(key, bytes, us, seq);
+        }
+        let pics = live.pictures;
+        assert_eq!((pics.bootstrap.count, pics.bootstrap.max_bytes), (2, 320));
+        assert_eq!(
+            (
+                pics.recurring_idr.count,
+                pics.recurring_idr.total_bytes,
+                pics.recurring_idr.max_bytes,
+                pics.recurring_idr.max_encode_us
+            ),
+            (2, 300, 180, 20)
+        );
+        assert_eq!(pics.inter.total_bytes, 30);
     }
 
     #[test]
@@ -1463,6 +1611,22 @@ mod tests {
         for verified in [None, Some(8_000_000), Some(24_000_000)] {
             r.live_view.as_mut().unwrap().verified_bitrate_bps = verified;
             assert_eq!(r.exit_code(), u8::from(verified != Some(24_000_000)));
+        }
+        {
+            let mut hevc: Report =
+                serde_json::from_value(serde_json::to_value(&r).unwrap()).unwrap();
+            hevc.live_view.as_mut().unwrap().codec = VideoCodec::Hevc;
+            assert_eq!(hevc.exit_code(), 1, "AVC evidence cannot qualify HEVC");
+            hevc.validated_hevc_samples = hevc.encoded_samples;
+            hevc.validated_h264_samples = 0;
+            hevc.h264_sample_layout = None;
+            hevc.h264_sps_bytes.clear();
+            hevc.h264_pps_bytes.clear();
+            hevc.hevc_sample_layout = Some("hvcc".into());
+            hevc.hevc_parameter_set_bytes = Some([24, 42, 5]);
+            assert_eq!(hevc.exit_code(), 0);
+            hevc.hevc_parameter_set_bytes = Some([0, 42, 5]);
+            assert_eq!(hevc.exit_code(), 1, "missing VPS");
         }
         r.live_view.as_mut().unwrap().until_disconnect = true;
         assert_eq!(r.exit_code(), 1, "desktop is not timed trial proof");
@@ -1737,6 +1901,7 @@ mod tests {
                         client_ip: "192.168.1.11".parse().unwrap(),
                         client_cert: "mac public.der".into(),
                         gpu_input: false,
+                        codec: VideoCodec::H264,
                         rate: union_core::session::ViewRate::Hz30,
                         bitrate: crate::cli::Bitrate::BASELINE,
                         local_cursor: false,

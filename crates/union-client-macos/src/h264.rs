@@ -1,6 +1,8 @@
 //! A deliberately bounded probe subset: progressive 8-bit 4:2:0 H.264,
 //! one SPS/PPS at a time, no B pictures or FMO. Not a general media demuxer.
-use union_core::video::{AccessUnit as WireAccessUnit, CodecConfig, ColorMatrix, ColorRange};
+use union_core::video::{
+    AccessUnit as WireAccessUnit, CodecConfig, ColorMatrix, ColorRange, VideoCodec,
+};
 
 pub const MAX_NAL: usize = 4 * 1024 * 1024;
 pub const MAX_PARAMETER_SET: usize = 4096;
@@ -400,6 +402,9 @@ pub struct StreamParameters(Parameters);
 
 impl StreamParameters {
     pub fn validate(config: CodecConfig<'_>) -> Result<Self, String> {
+        if config.codec() != VideoCodec::H264 {
+            return Err("expected H.264 configuration".into());
+        }
         let mut p = Parameters::default();
         p.update(config.sps(), config.pps())?;
         let meta = config.meta();
@@ -433,6 +438,9 @@ impl StreamParameters {
     /// and reference-picture reconstruction are left to VideoToolbox. On
     /// success the Boolean is the picture's `nal_ref_idc != 0` status.
     pub fn check_picture(&self, au: WireAccessUnit<'_>) -> Result<bool, String> {
+        if au.codec() != VideoCodec::H264 {
+            return Err("expected H.264 access unit".into());
+        }
         let p = &self.0;
         let mut bytes = au.avcc();
         let mut previous = None;

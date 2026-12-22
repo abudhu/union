@@ -1,10 +1,16 @@
-//! B3 H.264 records, independent of transport framing. Integers are unsigned,
+//! B3 typed video records, independent of transport framing. Integers are unsigned,
 //! big-endian; each input slice must be exactly one record, with no trailing bytes.
 //!
 //! | Tag | Fixed prefix in byte order (including tag) | Body |
 //! | --- | --- | --- |
 //! | 1 | tag:u8, video generation:u64, config ID:u64, width:u16, height:u16, range:u8, matrix:u8, SPS length:u16, PPS length:u16 (27 bytes) | one raw SPS then one raw PPS, no start codes or length words |
 //! | 2 | tag:u8, video generation:u64, sequence:u64, config ID:u64, capture time:u64, duration:u32, flags:u8, payload length:u32 (42 bytes) | four-byte length-prefixed AVCC access unit |
+//! | 3 | as tag 1 followed by VPS length:u16 | raw VPS, SPS, PPS in that order |
+//! | 4 | as tag 2 | four-byte length-prefixed HEVC Main access unit |
+//!
+//! Codec is explicit, never sniffed. AVC wire bytes are unchanged. A sender
+//! or receiver binds one codec across all generations in a session. HEVC
+//! requires a fresh IDR for every bootstrap; see `hevc` for its restrictions.
 //!
 //! Generation and config ID are nonzero; config IDs are scoped to a video
 //! generation. Dimensions are nonzero and even. Capture time and positive
@@ -13,7 +19,7 @@
 //! all other bits are reserved. Range codes are limited (1) and full (2); matrix
 //! codes are BT.709 (1) and BT.601 (2).
 //!
-//! An access unit has at most 1,024 NALs. All VCL NALs must be type 1 (non-IDR)
+//! An access unit has at most 1,024 NALs. For AVC all VCL NALs must be type 1 (non-IDR)
 //! or all type 5 (IDR); optional SEI, leading AUD, and filler are types 6, 9,
 //! and 12. A configuration has one SPS (type 7) and one PPS (type 8), each at
 //! most 4,096 bytes. Config changes require a new video generation, not in-band
@@ -34,6 +40,25 @@ pub const FRAME_AGE_LIMIT_US: u64 = 250_000;
 
 const CONFIG_TAG: u8 = 1;
 const FRAME_TAG: u8 = 2;
+const HEVC_CONFIG_TAG: u8 = 3;
+const HEVC_FRAME_TAG: u8 = 4;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Hevc,
+}
+
+impl VideoCodec {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoError {
@@ -92,6 +117,7 @@ pub struct ConfigMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodecConfig<'a> {
     meta: ConfigMeta,
+    vps: Option<&'a [u8]>,
     sps: &'a [u8],
     pps: &'a [u8],
 }
@@ -115,7 +141,56 @@ impl<'a> CodecConfig<'a> {
                 return Err(VideoError::InvalidNal);
             }
         }
-        Ok(Self { meta, sps, pps })
+        Ok(Self {
+            meta,
+            vps: None,
+            sps,
+            pps,
+        })
+    }
+
+    pub fn hevc(
+        meta: ConfigMeta,
+        vps: &'a [u8],
+        sps: &'a [u8],
+        pps: &'a [u8],
+    ) -> Result<Self, VideoError> {
+        check_ids(meta.generation, meta.config_id)?;
+        if [meta.width, meta.height]
+            .iter()
+            .any(|d| *d == 0 || d % 2 != 0)
+        {
+            return Err(VideoError::Dimensions);
+        }
+        if meta.range != ColorRange::Limited || meta.matrix != ColorMatrix::Bt709 {
+            return Err(VideoError::UnsupportedColor);
+        }
+        for (nal, kind) in [(vps, 32), (sps, 33), (pps, 34)] {
+            if nal.len() > MAX_PARAMETER_SET_BYTES {
+                return Err(VideoError::PayloadTooLarge);
+            }
+            if nal.len() < 3 || nal[..2] != [kind << 1, 1] {
+                return Err(VideoError::InvalidNal);
+            }
+        }
+        Ok(Self {
+            meta,
+            vps: Some(vps),
+            sps,
+            pps,
+        })
+    }
+
+    pub fn vps(&self) -> Option<&'a [u8]> {
+        self.vps
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        if self.vps.is_some() {
+            VideoCodec::Hevc
+        } else {
+            VideoCodec::H264
+        }
     }
 
     pub fn meta(&self) -> ConfigMeta {
@@ -130,10 +205,15 @@ impl<'a> CodecConfig<'a> {
         self.pps
     }
 
-    /// Emit this prefix followed by `sps()` and `pps()`, without copying either NAL.
+    /// HEVC inserts a u16 VPS length and VPS after this common prefix.
+    /// Both codecs end with the SPS and PPS.
     pub fn prefix(&self) -> [u8; CONFIG_PREFIX_LEN] {
         let mut prefix = [0; CONFIG_PREFIX_LEN];
-        prefix[0] = CONFIG_TAG;
+        prefix[0] = if self.vps.is_some() {
+            HEVC_CONFIG_TAG
+        } else {
+            CONFIG_TAG
+        };
         prefix[1..9].copy_from_slice(&self.meta.generation.to_be_bytes());
         prefix[9..17].copy_from_slice(&self.meta.config_id.to_be_bytes());
         prefix[17..19].copy_from_slice(&self.meta.width.to_be_bytes());
@@ -160,21 +240,13 @@ pub struct AuMeta {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AccessUnit<'a> {
     meta: AuMeta,
+    codec: VideoCodec,
     avcc: &'a [u8],
 }
 
 impl<'a> AccessUnit<'a> {
     pub fn new(meta: AuMeta, avcc: &'a [u8]) -> Result<Self, VideoError> {
-        check_au_size(avcc.len())?;
-        check_ids(meta.generation, meta.config_id)?;
-        if meta.duration_us == 0
-            || meta
-                .capture_us
-                .checked_add(u64::from(meta.duration_us))
-                .is_none()
-        {
-            return Err(VideoError::Timestamp);
-        }
+        Self::check_meta(meta, avcc.len())?;
         let mut bytes = avcc;
         let mut check = NalCheck::default();
         while !bytes.is_empty() {
@@ -184,7 +256,39 @@ impl<'a> AccessUnit<'a> {
             bytes = rest;
         }
         check.finish(meta.keyframe)?;
-        Ok(Self { meta, avcc })
+        Ok(Self {
+            meta,
+            codec: VideoCodec::H264,
+            avcc,
+        })
+    }
+
+    pub fn hevc(meta: AuMeta, bytes: &'a [u8]) -> Result<Self, VideoError> {
+        Self::check_meta(meta, bytes.len())?;
+        crate::hevc::check_nals(bytes, meta.keyframe).map_err(|_| VideoError::InvalidNal)?;
+        Ok(Self {
+            meta,
+            codec: VideoCodec::Hevc,
+            avcc: bytes,
+        })
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
+    }
+
+    fn check_meta(meta: AuMeta, len: usize) -> Result<(), VideoError> {
+        check_au_size(len)?;
+        check_ids(meta.generation, meta.config_id)?;
+        if meta.duration_us == 0
+            || meta
+                .capture_us
+                .checked_add(u64::from(meta.duration_us))
+                .is_none()
+        {
+            return Err(VideoError::Timestamp);
+        }
+        Ok(())
     }
 
     pub fn meta(&self) -> AuMeta {
@@ -198,7 +302,10 @@ impl<'a> AccessUnit<'a> {
     /// Emit this prefix followed by `avcc()`, without copying the access unit.
     pub fn prefix(&self) -> [u8; FRAME_PREFIX_LEN] {
         let mut prefix = [0; FRAME_PREFIX_LEN];
-        prefix[0] = FRAME_TAG;
+        prefix[0] = match self.codec {
+            VideoCodec::H264 => FRAME_TAG,
+            VideoCodec::Hevc => HEVC_FRAME_TAG,
+        };
         prefix[1..9].copy_from_slice(&self.meta.generation.to_be_bytes());
         prefix[9..17].copy_from_slice(&self.meta.sequence.to_be_bytes());
         prefix[17..25].copy_from_slice(&self.meta.config_id.to_be_bytes());
@@ -221,7 +328,7 @@ impl<'a> Record<'a> {
     /// Validate one complete record without allocating or copying its body.
     pub fn decode(mut bytes: &'a [u8]) -> Result<Self, VideoError> {
         match take::<1>(&mut bytes)?[0] {
-            CONFIG_TAG => {
+            tag @ (CONFIG_TAG | HEVC_CONFIG_TAG) => {
                 let generation = u64::from_be_bytes(take(&mut bytes)?);
                 let config_id = u64::from_be_bytes(take(&mut bytes)?);
                 let width = u16::from_be_bytes(take(&mut bytes)?);
@@ -239,25 +346,33 @@ impl<'a> Record<'a> {
                 let sps_len = usize::from(u16::from_be_bytes(take(&mut bytes)?));
                 let pps_len = usize::from(u16::from_be_bytes(take(&mut bytes)?));
                 check_parameter_lengths(sps_len, pps_len)?;
+                let vps = if tag == HEVC_CONFIG_TAG {
+                    let n = usize::from(u16::from_be_bytes(take(&mut bytes)?));
+                    let (vps, rest) = bytes.split_at_checked(n).ok_or(VideoError::Length)?;
+                    bytes = rest;
+                    Some(vps)
+                } else {
+                    None
+                };
                 let (sps, pps) = bytes.split_at_checked(sps_len).ok_or(VideoError::Length)?;
                 if pps.len() != pps_len {
                     return Err(VideoError::Length);
                 }
-                CodecConfig::new(
-                    ConfigMeta {
-                        generation,
-                        config_id,
-                        width,
-                        height,
-                        range,
-                        matrix,
-                    },
-                    sps,
-                    pps,
-                )
+                let meta = ConfigMeta {
+                    generation,
+                    config_id,
+                    width,
+                    height,
+                    range,
+                    matrix,
+                };
+                match vps {
+                    Some(vps) => CodecConfig::hevc(meta, vps, sps, pps),
+                    None => CodecConfig::new(meta, sps, pps),
+                }
                 .map(Self::Config)
             }
-            FRAME_TAG => {
+            tag @ (FRAME_TAG | HEVC_FRAME_TAG) => {
                 let generation = u64::from_be_bytes(take(&mut bytes)?);
                 let sequence = u64::from_be_bytes(take(&mut bytes)?);
                 let config_id = u64::from_be_bytes(take(&mut bytes)?);
@@ -273,17 +388,19 @@ impl<'a> Record<'a> {
                 if bytes.len() != len {
                     return Err(VideoError::Length);
                 }
-                AccessUnit::new(
-                    AuMeta {
-                        generation,
-                        sequence,
-                        config_id,
-                        capture_us,
-                        duration_us,
-                        keyframe,
-                    },
-                    bytes,
-                )
+                let meta = AuMeta {
+                    generation,
+                    sequence,
+                    config_id,
+                    capture_us,
+                    duration_us,
+                    keyframe,
+                };
+                if tag == HEVC_FRAME_TAG {
+                    AccessUnit::hevc(meta, bytes)
+                } else {
+                    AccessUnit::new(meta, bytes)
+                }
                 .map(Self::AccessUnit)
             }
             _ => Err(VideoError::UnsupportedRecord),
@@ -503,17 +620,24 @@ impl VideoScope {
 pub struct VideoReceiver {
     scope: VideoScope,
     config_id: Option<u64>,
+    codec: Option<VideoCodec>,
     next: Option<u64>,
     last_capture: Option<u64>,
     retired: bool,
 }
 
 impl VideoReceiver {
+    /// The first accepted config pins the codec even while a lane is retired.
+    pub fn codec(&self) -> Option<VideoCodec> {
+        self.codec
+    }
+
     pub fn new(scope: VideoScope) -> Result<Self, VideoError> {
         scope.validate()?;
         Ok(Self {
             scope,
             config_id: None,
+            codec: None,
             next: Some(0),
             last_capture: None,
             retired: false,
@@ -533,10 +657,11 @@ impl VideoReceiver {
         if self.retired {
             return Err(VideoError::Retired);
         }
-        if self.config_id.is_some() {
+        if self.config_id.is_some() || self.codec.is_some_and(|codec| codec != config.codec()) {
             return Err(VideoError::WrongConfig);
         }
         self.config_id = Some(config.meta.config_id);
+        self.codec = Some(config.codec());
         Ok(())
     }
 
@@ -553,7 +678,7 @@ impl VideoReceiver {
         if self.retired {
             return Err(VideoError::Retired);
         }
-        if self.config_id != Some(meta.config_id) {
+        if self.config_id != Some(meta.config_id) || self.codec != Some(au.codec()) {
             return Err(VideoError::WrongConfig);
         }
         let next = self.next.ok_or(VideoError::SequenceExhausted)?;
@@ -635,6 +760,7 @@ impl Submission {
 pub struct VideoSender<T> {
     scope: VideoScope,
     config_id: Option<u64>,
+    codec: Option<VideoCodec>,
     pending: Option<(u64, T)>,
     outstanding: [Option<Submission>; 2],
     head_checked: bool,
@@ -650,6 +776,7 @@ impl<T> VideoSender<T> {
         Ok(Self {
             scope,
             config_id: None,
+            codec: None,
             pending: None,
             outstanding: [None; 2],
             head_checked: false,
@@ -671,10 +798,11 @@ impl<T> VideoSender<T> {
         self.scope.check(source)?;
         self.scope.check_generation(config.meta.generation)?;
         self.check_active()?;
-        if self.config_id.is_some() {
+        if self.config_id.is_some() || self.codec.is_some_and(|codec| codec != config.codec()) {
             return Err(VideoError::WrongConfig);
         }
         self.config_id = Some(config.meta.config_id);
+        self.codec = Some(config.codec());
         Ok(())
     }
 
@@ -772,7 +900,7 @@ impl<T> VideoSender<T> {
         if meta.capture_us != ticket.capture_us {
             return Err(VideoError::WrongCaptureTime);
         }
-        if self.config_id != Some(meta.config_id) {
+        if self.config_id != Some(meta.config_id) || self.codec != Some(au.codec()) {
             return Err(VideoError::WrongConfig);
         }
         if ticket.sequence == 0 && !meta.keyframe {
@@ -914,6 +1042,7 @@ mod tests {
 
         let mut receiver = VideoReceiver::new(scope).unwrap();
         receiver.config_id = Some(1);
+        receiver.codec = Some(VideoCodec::H264);
         receiver.next = Some(u64::MAX);
         let meta = AuMeta {
             generation: 1,

@@ -1050,7 +1050,7 @@ fn entry_expiry_preserves_trigger_when_retirement_fails_or_advance_expires() {
         assert_eq!(trigger.stage, PublishFailureStage::ExpiredAtEntry);
         assert_eq!(trigger.publish_entry_slack_ns, Some(-1));
         assert_eq!(
-            recovery.trigger.recovery_error(1, error),
+            recovery.trigger.recovery_error(1, view.codec, error),
             format!(
                 "generation 1 publish live AU: deadline expired at entry; recovery: {}",
                 if quiesced {

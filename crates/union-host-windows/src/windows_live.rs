@@ -39,7 +39,7 @@ use tokio::{
 };
 use union_core::{
     session::INITIAL_GENERATION,
-    video::FRAME_AGE_LIMIT_US,
+    video::{FRAME_AGE_LIMIT_US, VideoCodec},
     wire::{SessionId, ViewFinished},
 };
 use union_host_windows::writer::ProducerWriter;
@@ -227,7 +227,7 @@ fn supervise_session(
                     data,
                     control,
                 };
-                let terminal = with_media(report, Some(startup), |owner, report| {
+                let terminal = with_media(report, args.codec, Some(startup), |owner, report| {
                     native.stream(args, owner, report, measurements, writer)
                 })
                 .ok_or("live media setup failed; see runtime and inventory")??;
@@ -848,6 +848,7 @@ impl<'a, 'owner> LaneDriver<HardwareEncoder<'a, 'owner>, ProducerWriter> for Run
                 (
                     view(self.trial.report).requested_fps,
                     view(self.trial.report).target_mbps,
+                    view(self.trial.report).codec,
                 ),
             )
             .map_err(|error| encoding_error(self.trial.report, error))?
@@ -884,11 +885,12 @@ impl<'a, 'owner> LaneDriver<HardwareEncoder<'a, 'owner>, ProducerWriter> for Run
         self.progress.record_elapsed(self.trial.report);
         let live = view(self.trial.report);
         let generation = INITIAL_GENERATION + u64::from(live.second_recovery.is_some());
+        let codec = live.codec;
         let detail = live
             .active_recovery()
             .expect("armed recovery")
             .trigger
-            .recovery_error(generation, error);
+            .recovery_error(generation, codec, error);
         let _ = close_capture(self.source, self.trial.report, Err(detail.clone()));
         Err(detail)
     }
@@ -1055,7 +1057,7 @@ impl Native<'_> {
                     startup,
                     measurements,
                     source.gpu_input.then_some(&source.device),
-                    (args.rate, args.bitrate),
+                    (args.rate, args.bitrate, args.codec),
                 )
             },
             |source, report, error| {
@@ -1229,8 +1231,10 @@ impl Native<'_> {
                 "live input/output counts did not reconcile; terminal confirmation withheld".into(),
             );
         }
-        report.encoding =
-            Stage::succeeded("serial hardware async H.264 generation drained and closed");
+        report.encoding = Stage::succeeded(match view(report).codec {
+            VideoCodec::H264 => "serial hardware async H.264 generation drained and closed",
+            VideoCodec::Hevc => "serial hardware async HEVC Main generation drained and closed",
+        });
         self.current()
             .map_err(|error| evidence("before video FIN", error))?;
         self.runtime.block_on(bounded(
@@ -1377,7 +1381,7 @@ impl Native<'_> {
 
     fn encoding_error(&self, report: &mut Report, error: impl Display) -> String {
         if self.live.desktop_cancellation().is_some() {
-            evidence("live hardware H.264", error)
+            evidence(encoder_label(report), error)
         } else {
             encoding_error(report, error)
         }
@@ -1694,7 +1698,7 @@ impl Native<'_> {
                         })
                     }
                 })?;
-            let avcc_bytes = measure_output(
+            let (keyframe, au_bytes) = measure_output(
                 report,
                 writer.scope().video_generation,
                 sequence,
@@ -1703,20 +1707,34 @@ impl Native<'_> {
             )
             .map_err(|error| encoding_error(report, error))?;
             let after_encode = Instant::now();
+            view(report).record_picture(
+                keyframe,
+                au_bytes,
+                after_encode.duration_since(after_conversion).as_micros() as u64,
+                sequence,
+            );
             if progress.bootstrap.is_some() {
                 let recovery = view(report).active_recovery().expect("successor bootstrap");
                 let timing = recovery.bootstrap.as_mut().expect("reserved bootstrap");
                 timing.source_to_output_us =
                     Some(after_encode.duration_since(source_at).as_micros() as u64);
-                timing.avcc_bytes = Some(avcc_bytes);
+                timing.avcc_bytes = Some(au_bytes);
             }
-            report
-                .h264_sample_layout
-                .get_or_insert_with(|| "avcc".into());
             if sequence == 0 {
-                report.encoding = Stage::succeeded(
-                    "first hardware AVCC output validated; drain not yet verified",
-                );
+                report.encoding = Stage::succeeded(match view(report).codec {
+                    VideoCodec::H264 => {
+                        report
+                            .h264_sample_layout
+                            .get_or_insert_with(|| "avcc".into());
+                        "first hardware AVCC output validated; drain not yet verified"
+                    }
+                    VideoCodec::Hevc => {
+                        report
+                            .hevc_sample_layout
+                            .get_or_insert_with(|| "hvcc".into());
+                        "first hardware HEVC Main output validated; drain not yet verified"
+                    }
+                });
             }
             self.current()
                 .map_err(|error| evidence("before live publish", error))?;
@@ -1885,8 +1903,12 @@ fn capture_error(report: &mut Report, error: Error) -> String {
     detail
 }
 
+fn encoder_label(report: &mut Report) -> &'static str {
+    crate::report::live_boundary::encoder_label(view(report).codec)
+}
+
 fn encoding_error(report: &mut Report, error: impl Display) -> String {
-    let detail = evidence("live hardware H.264", error);
+    let detail = evidence(encoder_label(report), error);
     report.encoding = Stage::failed(&detail);
     detail
 }

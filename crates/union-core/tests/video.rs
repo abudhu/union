@@ -327,6 +327,75 @@ fn oversize_access_unit_is_rejected() {
 }
 
 #[test]
+fn codec_tags_bind_the_picture_and_survive_restart() {
+    use union_core::video::VideoCodec;
+    let active = scope(1);
+    let hevc = |generation| {
+        CodecConfig::hevc(
+            config_meta(generation),
+            &[64, 1, 8],
+            &[66, 1, 8],
+            &[68, 1, 8],
+        )
+        .unwrap()
+    };
+    let c = hevc(1);
+    let idr = AccessUnit::hevc(au_meta(1, 0, true), &[0, 0, 0, 3, 38, 1, 0xac]).unwrap();
+    let config_bytes = [
+        c.prefix().as_slice(),
+        &[0, 3],
+        c.vps().unwrap(),
+        c.sps(),
+        c.pps(),
+    ]
+    .concat();
+    let frame = [idr.prefix().as_slice(), idr.avcc()].concat();
+    assert_eq!(Record::decode(&config_bytes), Ok(Record::Config(c)));
+    assert_eq!(Record::decode(&frame), Ok(Record::AccessUnit(idr)));
+    for bytes in [&config_bytes, &frame] {
+        for n in 0..bytes.len() {
+            assert!(Record::decode(&bytes[..n]).is_err());
+        }
+        let mut avc = bytes.clone();
+        avc[0] -= 2;
+        assert!(Record::decode(&avc).is_err());
+    }
+
+    let mut receiver = VideoReceiver::new(active).unwrap();
+    let mut sender = VideoSender::new(active).unwrap();
+    receiver.install_config(active, c).unwrap();
+    sender.install_config(active, c).unwrap();
+    sender.offer(active, idr.meta().capture_us, ()).unwrap();
+    let now = idr.meta().capture_us;
+    let (ticket, ()) = sender.submit(active, now).unwrap().unwrap();
+    let wrong = au(1, 0, true);
+    assert_eq!(
+        sender.check_output(ticket, wrong, now),
+        Err(VideoError::WrongConfig)
+    );
+    assert_eq!(receiver.accept(active, wrong), Err(VideoError::WrongConfig));
+    sender.check_output(ticket, idr, now).unwrap();
+    sender.finish_delivered(ticket, now).unwrap();
+    receiver.accept(active, idr).unwrap();
+    sender.retire(active).unwrap();
+    receiver.retire(active).unwrap();
+    let next = scope(2);
+    sender.advance(next).unwrap();
+    receiver.advance(next).unwrap();
+    assert_eq!(receiver.codec(), Some(VideoCodec::Hevc));
+    assert_eq!(
+        sender.install_config(next, config(2)),
+        Err(VideoError::WrongConfig)
+    );
+    assert_eq!(
+        receiver.install_config(next, config(2)),
+        Err(VideoError::WrongConfig)
+    );
+    sender.install_config(next, hevc(2)).unwrap();
+    receiver.install_config(next, hevc(2)).unwrap();
+}
+
+#[test]
 fn late_generation_is_discarded() {
     let old = scope(1);
     let active = scope(2);

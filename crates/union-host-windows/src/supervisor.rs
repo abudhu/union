@@ -180,6 +180,8 @@ fn launch(args: &Args) -> Result<Report, String> {
             if view.gpu_input {
                 command.args([
                     "--gpu-input",
+                    "--codec",
+                    view.codec.name(),
                     "--fps",
                     &u32::from(view.rate).to_string(),
                     "--mbps",
@@ -313,6 +315,7 @@ fn read_worker_report<'a>(
             || report.requested_monitor_index != Some(view.monitor_index)
             || report.live_view.as_ref().is_none_or(|live| {
                 live.gpu_input_requested != view.gpu_input
+                    || live.codec != view.codec
                     || live.requested_fps != view.rate
                     || live.target_mbps != view.bitrate
                     || live.until_disconnect != view.seconds.is_none()
@@ -325,7 +328,7 @@ fn read_worker_report<'a>(
             }))
     {
         return Err(
-            "worker live-view report disagrees with requested mode, monitor, input path, rate, clipboard or duration".into(),
+            "worker live-view report disagrees with requested mode, monitor, input path, codec, rate, clipboard or duration".into(),
         );
     }
     if report.mode == Mode::SyntheticFixture {

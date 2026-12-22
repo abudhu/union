@@ -370,12 +370,28 @@ impl VideoWriter {
         let mut op = SendRecord::new(&mut self.lane, sender, self.scope)?;
         let lane = op.lane.as_mut().expect("send record owns lane");
         let prefix = config.prefix();
-        let len = (prefix.len() + config.sps().len() + config.pps().len()) as u32;
+        let vps = config.vps().unwrap_or_default();
+        let size = (vps.len() as u16).to_be_bytes();
+        let vps_len = if vps.is_empty() {
+            &[][..]
+        } else {
+            size.as_slice()
+        };
+        let len =
+            (prefix.len() + vps_len.len() + vps.len() + config.sps().len() + config.pps().len())
+                as u32;
         let wake = writes.at().map(sleep_until);
         tokio::pin!(wake);
         let sent = lane
             .send_video_fragment(
-                &[&len.to_be_bytes(), &prefix, config.sps(), config.pps()],
+                &[
+                    &len.to_be_bytes(),
+                    &prefix,
+                    vps_len,
+                    vps,
+                    config.sps(),
+                    config.pps(),
+                ],
                 writes,
                 |cx| {
                     if let Some(limit) = &deadline {
@@ -566,8 +582,8 @@ impl<T> Drop for SendRecord<'_, T> {
 enum ReadPhase {
     Bounded,
     Config,
-    FirstAu(u64),
-    Active,
+    FirstAu(u64, union_core::video::VideoCodec),
+    Active(union_core::video::VideoCodec),
 }
 
 pub struct VideoReader {
@@ -597,7 +613,7 @@ impl VideoReader {
     /// config and the first IDR may wait idle before the next header byte.
     pub async fn receive(&mut self) -> Result<Option<ReceivedVideo>, VideoFailure> {
         let mut lane = self.lane.take().ok_or(StreamFailure::Closed)?;
-        let mut first = if matches!(self.phase, ReadPhase::Active) {
+        let mut first = if matches!(self.phase, ReadPhase::Active(_)) {
             let Some(byte) = lane.wait_video_byte().await? else {
                 return Ok(None);
             };
@@ -671,14 +687,19 @@ async fn read_record(
         }
         *phase = match (*phase, Record::decode(&record)?) {
             (ReadPhase::Config, Record::Config(config)) => {
-                ReadPhase::FirstAu(config.meta().config_id)
+                ReadPhase::FirstAu(config.meta().config_id, config.codec())
             }
-            (ReadPhase::FirstAu(id), Record::AccessUnit(au))
-                if au.meta().config_id == id && au.meta().sequence == 0 && au.meta().keyframe =>
+            (ReadPhase::FirstAu(id, codec), Record::AccessUnit(au))
+                if au.codec() == codec
+                    && au.meta().config_id == id
+                    && au.meta().sequence == 0
+                    && au.meta().keyframe =>
             {
-                ReadPhase::Active
+                ReadPhase::Active(codec)
             }
-            (ReadPhase::Active, Record::AccessUnit(_)) => ReadPhase::Active,
+            (ReadPhase::Active(codec), Record::AccessUnit(au)) if au.codec() == codec => {
+                ReadPhase::Active(codec)
+            }
             _ => ReadPhase::Bounded,
         };
         Ok(Some(ReceivedVideo { scope, record }))
@@ -719,21 +740,31 @@ fn record_start(scope: VideoScope, first: &[u8]) -> Result<(usize, &[u8]), Video
     // the logical record. Core remains the only full record/codec validator.
     let tag = *bytes.first().ok_or(VideoError::Length)?;
     let payload_len = match tag {
-        1 => {
-            let (prefix, _) = bytes
+        1 | 3 => {
+            let (prefix, extra) = bytes
                 .split_first_chunk::<CONFIG_PREFIX_LEN>()
                 .ok_or(VideoError::Length)?;
             let sps = u16::from_be_bytes([prefix[23], prefix[24]]) as usize;
             let pps = u16::from_be_bytes([prefix[25], prefix[26]]) as usize;
-            if total > CONFIG_PREFIX_LEN + 2 * MAX_PARAMETER_SET_BYTES
+            let extension = if tag == 3 {
+                let (size, _) = extra.split_first_chunk::<2>().ok_or(VideoError::Length)?;
+                let vps = u16::from_be_bytes(*size) as usize;
+                if vps > MAX_PARAMETER_SET_BYTES {
+                    return Err(VideoError::PayloadTooLarge.into());
+                }
+                2 + vps
+            } else {
+                0
+            };
+            if total > CONFIG_PREFIX_LEN + extension + 2 * MAX_PARAMETER_SET_BYTES
                 || sps > MAX_PARAMETER_SET_BYTES
                 || pps > MAX_PARAMETER_SET_BYTES
             {
                 return Err(VideoError::PayloadTooLarge.into());
             }
-            CONFIG_PREFIX_LEN + sps + pps
+            CONFIG_PREFIX_LEN + extension + sps + pps
         }
-        2 => {
+        2 | 4 => {
             let (prefix, _) = bytes
                 .split_first_chunk::<FRAME_PREFIX_LEN>()
                 .ok_or(VideoError::Length)?;
@@ -964,6 +995,61 @@ mod tests {
             record_start(SCOPE, &first),
             Err(VideoFailure::Codec(VideoError::PayloadTooLarge))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hevc_extension_is_bounded_and_only_matching_idr_enables_idle() {
+        use union_core::video::{ColorMatrix, ColorRange, ConfigMeta, VideoCodec};
+        let meta = ConfigMeta {
+            generation: 1,
+            config_id: 1,
+            width: 640,
+            height: 360,
+            range: ColorRange::Limited,
+            matrix: ColorMatrix::Bt709,
+        };
+        let vps = [64, 1, 8];
+        let config = CodecConfig::hevc(meta, &vps, &[66, 1, 8], &[68, 1, 8]).unwrap();
+        let mut data = [
+            &[0u8; 4][..],
+            &config.prefix(),
+            &[0, 3],
+            &vps,
+            config.sps(),
+            config.pps(),
+        ]
+        .concat();
+        let n = (data.len() - 4) as u32;
+        data[..4].copy_from_slice(&n.to_be_bytes());
+        let mut oversize = data.clone();
+        oversize[4 + CONFIG_PREFIX_LEN..][..2].copy_from_slice(&4097u16.to_be_bytes());
+        assert!(matches!(
+            record_start(SCOPE, &oversize),
+            Err(VideoFailure::Codec(VideoError::PayloadTooLarge))
+        ));
+        let mut phase = ReadPhase::Config;
+        let deadline = Instant::now() + IO_LIMIT;
+        let mut first = Some(frame(0, data));
+        let record = read_record(SCOPE, deadline, &mut phase, async || Ok(first.take()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.record(), Record::Config(config));
+        let mut wrong = phase;
+        let mut h264 = Some(frame(1, fragments(7).remove(0)));
+        read_record(SCOPE, deadline, &mut wrong, async || Ok(h264.take()))
+            .await
+            .unwrap();
+        assert!(matches!(wrong, ReadPhase::Bounded));
+
+        let mut idr = fragments(7).remove(0);
+        idr[LENGTH_LEN] = 4;
+        idr[LENGTH_LEN + FRAME_PREFIX_LEN + 4..].copy_from_slice(&[38, 1, 0xac]);
+        let mut next = Some(frame(1, idr));
+        read_record(SCOPE, deadline, &mut phase, async || Ok(next.take()))
+            .await
+            .unwrap();
+        assert!(matches!(phase, ReadPhase::Active(VideoCodec::Hevc)));
     }
 
     #[tokio::test(start_paused = true)]

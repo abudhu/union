@@ -139,6 +139,7 @@ impl ProducerWriter {
                 self.order.match_output(au)?;
                 if config.meta().generation != self.order.scope.video_generation
                     || config.meta().config_id != au.meta().config_id
+                    || config.codec() != au.codec()
                     || !au.meta().keyframe
                 {
                     return Err(WriterError::State(

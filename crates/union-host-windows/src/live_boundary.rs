@@ -1354,13 +1354,26 @@ pub(crate) fn recovery_error(
 }
 
 impl RecoveryTrigger {
-    pub(crate) fn recovery_error(&self, generation: u64, error: String) -> String {
+    pub(crate) fn recovery_error(
+        &self,
+        generation: u64,
+        codec: union_core::video::VideoCodec,
+        error: String,
+    ) -> String {
         match self {
             Self::Publish(trigger) => recovery_error(generation, trigger.stage, error),
             Self::Encoder { .. } => format!(
-                "generation {generation} live hardware H.264: frame age after ProcessInput before HaveOutput; recovery: {error}"
+                "generation {generation} {}: frame age after ProcessInput before HaveOutput; recovery: {error}",
+                encoder_label(codec)
             ),
         }
+    }
+}
+
+pub(crate) fn encoder_label(codec: union_core::video::VideoCodec) -> &'static str {
+    match codec {
+        union_core::video::VideoCodec::H264 => "live hardware H.264",
+        union_core::video::VideoCodec::Hevc => "live hardware HEVC Main",
     }
 }
 

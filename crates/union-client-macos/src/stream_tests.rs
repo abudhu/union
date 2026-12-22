@@ -1,7 +1,7 @@
 use super::*;
 use crate::presentation::{EnqueueStatus, PictureStamp, test_support::TestAuthority};
 use std::{cell::RefCell, rc::Rc};
-use union_core::video::{AccessUnit, CodecConfig, ColorMatrix, ColorRange, ConfigMeta};
+use union_core::video::{ColorMatrix, ColorRange, ConfigMeta};
 
 type Events = Rc<RefCell<Vec<&'static str>>>;
 pub(super) const FIRST: VideoScope = VideoScope {
@@ -113,7 +113,7 @@ impl Drop for Fake {
         self.events.borrow_mut().push("drop context");
     }
 }
-fn open(events: &Events) -> impl FnOnce(&StreamParameters) -> Result<Fake, String> + '_ {
+fn open(events: &Events) -> impl FnOnce(CodecConfig<'_>) -> Result<Fake, String> + '_ {
     |_| {
         events.borrow_mut().push("create");
         Ok(Fake {
@@ -143,6 +143,113 @@ fn sixty_hz_access_units_advance_by_exact_wire_duration_despite_capture_gaps() {
         [(0, 16_667), (16_667, 16_667), (33_334, 16_667)]
     );
     assert_eq!(chain.next_pts_us, 50_001);
+}
+
+#[test]
+fn successor_cannot_switch_codecs_or_inherit_an_old_decoder_report() {
+    let owner = TestAuthority::new(FIRST);
+    let events = Events::default();
+    let mut chain = Chain::new(owner.source(FIRST)).unwrap();
+    chain.admit(FIRST, config(FIRST), open(&events)).unwrap();
+    chain.retire().unwrap();
+    assert_eq!(chain.report().codec, Some(VideoCodec::H264));
+    owner.set(Some(NEXT));
+    chain.advance(owner.source(NEXT)).unwrap();
+    assert_eq!(chain.report().codec, None);
+    let Record::Config(avc) = config(NEXT) else {
+        unreachable!()
+    };
+    let hevc = CodecConfig::hevc(avc.meta(), &[64, 1, 128], &[66, 1, 128], &[68, 1, 128]).unwrap();
+    assert_eq!(
+        chain
+            .admit(NEXT, Record::Config(hevc), |_| unreachable!())
+            .unwrap_err(),
+        "codec changed across video generations"
+    );
+    assert_eq!(chain.report().codec, None);
+    chain.admit(NEXT, config(NEXT), open(&events)).unwrap();
+    chain
+        .admit(NEXT, au(NEXT, 0, 10), |_| unreachable!())
+        .unwrap();
+    assert_eq!(chain.report().completed, 1);
+}
+
+// Offline only. Each file contains one lane: u32 BE length + Record bytes
+// for the configuration, followed by the same framing for every coded picture.
+#[cfg(target_arch = "aarch64")]
+#[test]
+#[ignore = "requires Apple Silicon hardware and UNION_CODEC_RESULTS containing six .wire lanes"]
+fn surface_live_hardware_decode() {
+    use std::{fs::File, io::Read, path::PathBuf};
+    use union_core::{
+        codec_bench::{FRAMES, HEIGHT, RATES, WIDTH},
+        video::{FRAME_PREFIX_LEN, MAX_AU_BYTES},
+    };
+
+    let root = PathBuf::from(std::env::var_os("UNION_CODEC_RESULTS").expect("UNION_CODEC_RESULTS"));
+    let mut storage = Vec::new();
+    let mut callbacks = 0;
+    for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+        for rate in RATES {
+            let case = format!("{}-{rate}.wire", codec.name());
+            let mut file = File::open(root.join(&case)).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let owner = TestAuthority::new(FIRST);
+            let mut chain = Chain::new(owner.source(FIRST)).unwrap();
+            for index in 0..=FRAMES {
+                let mut length = [0; 4];
+                file.read_exact(&mut length).unwrap();
+                let len = u32::from_be_bytes(length) as usize;
+                assert!(len <= FRAME_PREFIX_LEN + MAX_AU_BYTES, "{case} #{index}");
+                if storage.len() < len {
+                    storage.resize(len, 0);
+                }
+                file.read_exact(&mut storage[..len]).unwrap();
+                let record = Record::decode(&storage[..len])
+                    .unwrap_or_else(|e| panic!("{case} #{index}: {e:?}"));
+                let expected = match record {
+                    Record::Config(c) => {
+                        assert_eq!(index, 0);
+                        assert_eq!(c.codec(), codec);
+                        assert_eq!(usize::from(c.meta().width), WIDTH);
+                        assert_eq!(usize::from(c.meta().height), HEIGHT);
+                        Event::Configured
+                    }
+                    Record::AccessUnit(au) => {
+                        assert_eq!(au.codec(), codec);
+                        assert_eq!(au.meta().sequence + 1, index as u64);
+                        Event::Decoded(au.meta())
+                    }
+                };
+                let event = chain
+                    .admit(FIRST, record, StreamDecoder::open)
+                    .unwrap_or_else(|e| panic!("{case} #{index}: {e}"));
+                assert_eq!(event, expected);
+            }
+            assert_eq!(file.read(&mut [0]).unwrap(), 0, "{case}: trailing data");
+            chain.retire().unwrap();
+            let report = chain.report();
+            let n = report.native;
+            assert_eq!(report.codec, Some(codec));
+            assert_eq!(report.received, FRAMES);
+            assert_eq!(report.submitted, FRAMES);
+            assert_eq!(report.completed, FRAMES);
+            assert_eq!(report.replaced_images, FRAMES - 1);
+            assert!(report.keyframes > 0);
+            assert!(n.hardware_verified && n.final_drain_ok && n.invalidation_completed);
+            assert_eq!(n.decoded, FRAMES);
+            assert_eq!(n.callbacks, FRAMES);
+            assert_eq!(n.sample_waits, FRAMES);
+            assert_eq!(n.retained, FRAMES);
+            assert_eq!(n.released, FRAMES);
+            assert_eq!(n.callback_errors, 0);
+            assert_eq!(n.callback_panics, 0);
+            assert_eq!(n.callback_after_close, 0);
+            assert_eq!(n.queue_overflow, 0);
+            callbacks += n.callbacks;
+            eprintln!("{case}: {report:?}");
+        }
+    }
+    assert_eq!(callbacks, 1080);
 }
 
 #[test]

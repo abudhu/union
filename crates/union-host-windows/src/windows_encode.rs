@@ -14,6 +14,7 @@ use std::mem::{MaybeUninit, align_of, offset_of, size_of};
 use std::ptr::{self, NonNull};
 use std::time::{Duration, Instant};
 use union_core::session::ViewRate;
+use union_core::video::VideoCodec;
 use windows::Win32::Foundation::{E_NOTIMPL, E_UNEXPECTED, S_OK};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -52,7 +53,7 @@ impl ActiveEncoder {
     ) -> Result<Self> {
         if activations.count == 0 {
             return Err(unexpected(
-                "no registered hardware NV12/H264 encoder; no software fallback",
+                "no registered hardware encoder for requested type; no software fallback",
             ));
         }
         // Try only the first hardware activation, not any other encoder.
@@ -839,20 +840,33 @@ fn stream_ids(transform: &IMFTransform) -> Result<(IMFMediaEventGenerator, u32, 
     Ok((events, input_ids[0], output_ids[0]))
 }
 
+pub(super) fn output_format(codec: VideoCodec) -> (GUID, u32) {
+    match codec {
+        VideoCodec::H264 => (MFVideoFormat_H264, eAVEncH264VProfile_Base.0 as u32),
+        VideoCodec::Hevc => (MFVideoFormat_HEVC, eAVEncH265VProfile_Main_420_8.0 as u32),
+    }
+}
+
 fn negotiate(
     transform: &IMFTransform,
     (size, width, height): (u32, u32, u32),
     rate: ViewRate,
     bitrate: crate::cli::Bitrate,
+    codec: VideoCodec,
 ) -> Result<(IMFMediaEventGenerator, u32, u32)> {
     let (events, input_id, output_id) = stream_ids(transform)?;
-    let output = video_type(&MFVideoFormat_H264, width, height, rate)?;
+    let (subtype, profile) = output_format(codec);
+    let output = video_type(&subtype, width, height, rate)?;
     unsafe {
         output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate.bits_per_second())?;
-        output.SetUINT32(&MF_MT_MPEG2_PROFILE, 66)?; // H.264 Baseline; no B frames.
+        output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)?;
     }
-    api("SetOutputType(H264 Baseline)", unsafe {
-        transform.SetOutputType(output_id, &output, 0)
+    // Commit the output first. The projected setters would also accept S_FALSE.
+    // SAFETY: the transform and both media types outlive the vtable calls.
+    let table = transform.vtable();
+    let raw = transform.as_raw();
+    gpu::exact("SetOutputType", unsafe {
+        (table.SetOutputType)(raw, output_id, output.as_raw(), 0)
     })?;
     let input = video_type(&MFVideoFormat_NV12, width, height, rate)?;
     unsafe {
@@ -861,8 +875,8 @@ fn negotiate(
         input.SetUINT32(&MF_MT_FIXED_SIZE_SAMPLES, 1)?;
         input.SetUINT32(&MF_MT_ALL_SAMPLES_INDEPENDENT, 1)?;
     }
-    api("SetInputType(NV12)", unsafe {
-        transform.SetInputType(input_id, &input, 0)
+    gpu::exact("SetInputType(NV12)", unsafe {
+        (table.SetInputType)(raw, input_id, input.as_raw(), 0)
     })?;
     Ok((events, input_id, output_id))
 }
@@ -880,6 +894,7 @@ fn encode_one(
         (pixels.len() as u32, width, height),
         ViewRate::Hz30,
         crate::cli::Bitrate::BASELINE,
+        VideoCodec::H264,
     )?;
     let transform = &active.transform;
     let mut config = sequence_header(transform, output_id)?.unwrap_or_default();

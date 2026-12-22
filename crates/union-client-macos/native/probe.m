@@ -33,11 +33,16 @@ static void output_callback(void *context, void *source, OSStatus status,
     if (status == noErr && !(flags & (kVTDecodeInfo_FrameDropped | kVTDecodeInfo_FrameInterrupted))
         && image && d->width != 0) {
         if (CFGetTypeID(image) != CVPixelBufferGetTypeID() ||
-            CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
-            status = -2; // The requested streaming image format was not delivered.
+            CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
+            CVPixelBufferGetPlaneCount(image) != 2 || !CVPixelBufferGetIOSurface(image)) {
+            status = -2; // The requested Metal-compatible video-range NV12 was not delivered.
         } else {
             CGRect aperture = CVImageBufferGetCleanRect(image);
-            if (aperture.size.width != d->width || aperture.size.height != d->height) status = -2;
+            size_t w = CVPixelBufferGetWidthOfPlane(image, 0), h = CVPixelBufferGetHeightOfPlane(image, 0);
+            if (aperture.size.width != d->width || aperture.size.height != d->height ||
+                !CGRectContainsRect(CGRectMake(0, 0, w, h), aperture) ||
+                CVPixelBufferGetWidthOfPlane(image, 1) != w / 2 ||
+                CVPixelBufferGetHeightOfPlane(image, 1) != h / 2) status = -2;
         }
     }
     // Borrowed image: Rust must retain before this callback returns.
@@ -45,59 +50,95 @@ static void output_callback(void *context, void *source, OSStatus status,
               CMTIME_IS_NUMERIC(pts) && pts.epoch == 0 ? pts.timescale : 0);
 }
 
-static OSStatus release_decoder(UnionDecoder *d) {
+static OSStatus release_decoder(UnionDecoder *d, int32_t *invalidated) {
     OSStatus status = noErr;
     // Both callback contexts stay live through drain and invalidation, even
     // if the wait fails. Invalidation is the deterministic VT teardown.
-    if (d->session) {
-        status = VTDecompressionSessionWaitForAsynchronousFrames(d->session);
-        VTDecompressionSessionInvalidate(d->session);
-        CFRelease(d->session);
+    @try { @autoreleasepool {
+        @try {
+            if (d->session) {
+                @try {
+                    status = VTDecompressionSessionWaitForAsynchronousFrames(d->session);
+                } @finally {
+                    VTDecompressionSessionInvalidate(d->session);
+                    if (invalidated) *invalidated = 1;
+                }
+            }
+        } @finally {
+            if (d->session) CFRelease(d->session);
+            if (d->format) CFRelease(d->format);
+        }
+    }} @catch (...) {
+        status = -3;
+    } @finally {
+        free(d);
     }
-    if (d->format) CFRelease(d->format);
-    free(d);
     return status;
 }
 
-void *union_decoder_create(const uint8_t *sps, size_t sps_len,
+static OSStatus configure_decoder(UnionDecoder *d, size_t count, const uint8_t *const *sets,
+                                  const size_t *sizes) {
+    // Both wire encodings use four-byte big-endian NAL lengths.
+    OSStatus status = count == 2
+        ? CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, count, sets, sizes, 4, &d->format)
+        : CMVideoFormatDescriptionCreateFromHEVCParameterSets(NULL, count, sets, sizes, 4, NULL, &d->format);
+    if (status != noErr) return status;
+    if (d->width != 0) {
+        // Compare cropped sample pixels, not pixel-aspect-adjusted presentation width.
+        CGSize size = CMVideoFormatDescriptionGetPresentationDimensions(d->format, false, true);
+        if (size.width != d->width || size.height != d->height) return -2;
+        // A decoder can convert to NV12. Reject conflicting source metadata too.
+        CFTypeRef depth = CMFormatDescriptionGetExtension(d->format, kCMFormatDescriptionExtension_BitsPerComponent);
+        if ((depth && !CFEqual(depth, (__bridge CFNumberRef)@8)) ||
+            CMFormatDescriptionGetExtension(d->format, kCMFormatDescriptionExtension_FullRangeVideo) == kCFBooleanTrue)
+            return -2;
+    }
+    NSDictionary *spec = @{ (__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES };
+    NSDictionary *attrs = @{ (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+                             (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
+                             (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{} };
+    VTDecompressionOutputCallbackRecord cb = { output_callback, d };
+    status = VTDecompressionSessionCreate(NULL, d->format, (__bridge CFDictionaryRef)spec,
+                                          (__bridge CFDictionaryRef)attrs, &cb, &d->session);
+    if (status != noErr) return status;
+    CFTypeRef using_hw = NULL;
+    @try {
+        status = VTSessionCopyProperty(d->session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                                       NULL, &using_hw);
+        if (status != noErr) return status;
+        return using_hw == kCFBooleanTrue ? noErr : kVTCouldNotFindVideoDecoderErr;
+    } @finally {
+        if (using_hw) CFRelease(using_hw);
+    }
+}
+
+void *union_decoder_create(const uint8_t *vps, size_t vps_len,
+                           const uint8_t *sps, size_t sps_len,
                            const uint8_t *pps, size_t pps_len,
                            uint32_t width, uint32_t height,
                            UnionOutput output, void *context,
                            int32_t *status_out, int32_t *hardware_out) {
     *status_out = -1; *hardware_out = 0;
-    if (!sps || !pps || !output || !context || sps_len < 4 || pps_len < 2 || sps_len > 4096 || pps_len > 4096) return NULL;
+    if (!sps || !pps || !output || !context || sps_len < 4 || pps_len < 2 ||
+        sps_len > 4096 || pps_len > 4096 || vps_len > 4096 ||
+        (vps ? vps_len < 3 || !width || !height : vps_len != 0)) return NULL;
     UnionDecoder *d = calloc(1, sizeof(*d));
     if (!d) return NULL;
     d->output = output; d->context = context; d->width = width; d->height = height;
-    const uint8_t *sets[] = { sps, pps };
-    const size_t sizes[] = { sps_len, pps_len };
-    OSStatus status = CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, 2, sets, sizes, 4, &d->format);
-    if (status != noErr) goto failed;
-    if (width != 0) {
-        // Compare cropped sample pixels, not pixel-aspect-adjusted presentation width.
-        CGSize size = CMVideoFormatDescriptionGetPresentationDimensions(d->format, false, true);
-        if (size.width != width || size.height != height) { status = -2; goto failed; }
-    }
+    const uint8_t *sets[] = { vps, sps, pps };
+    const size_t sizes[] = { vps_len, sps_len, pps_len };
     @try { @autoreleasepool {
-        NSDictionary *spec = @{ (__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES };
-        NSDictionary *attrs = @{ (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
-                                 (__bridge NSString *)kCVPixelBufferMetalCompatibilityKey: @YES,
-                                 (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{} };
-        VTDecompressionOutputCallbackRecord cb = { output_callback, d };
-        status = VTDecompressionSessionCreate(kCFAllocatorDefault, d->format, (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)attrs, &cb, &d->session);
-    }} @catch (NSException *exception) { (void)exception; status = -3; }
-    if (status != noErr) goto failed;
-    CFTypeRef using_hw = NULL;
-    status = VTSessionCopyProperty(d->session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder, kCFAllocatorDefault, &using_hw);
-    if (status == noErr && using_hw && CFGetTypeID(using_hw) == CFBooleanGetTypeID()) *hardware_out = CFBooleanGetValue(using_hw);
-    if (using_hw) CFRelease(using_hw);
-    if (status != noErr || !*hardware_out) { if (status == noErr) status = -12906; goto failed; }
-    *status_out = noErr;
+        *status_out = vps ? configure_decoder(d, 3, sets, sizes)
+                          : configure_decoder(d, 2, sets + 1, sizes + 1);
+    }} @catch (...) {
+        *status_out = -3;
+    }
+    if (*status_out != noErr) {
+        (void)release_decoder(d, NULL);
+        return NULL;
+    }
+    *hardware_out = 1;
     return d;
-failed:
-    (void)release_decoder(d);
-    *status_out = status;
-    return NULL;
 }
 int32_t union_decoder_submit(void *raw, const uint8_t *bytes, size_t length,
                              int64_t pts, int64_t duration, int32_t scale) {
@@ -106,26 +147,34 @@ int32_t union_decoder_submit(void *raw, const uint8_t *bytes, size_t length,
         pts < 0 || duration <= 0 || scale <= 0 || pts > INT64_MAX - duration) return -1;
     CMBlockBufferRef block = NULL;
     CMSampleBufferRef sample = NULL;
-    OSStatus status = CMBlockBufferCreateWithMemoryBlock(kCFAllocatorDefault, NULL, length, kCFAllocatorDefault, NULL, 0, length, 0, &block);
-    if (status != noErr) goto done;
-    // Copy: input Vec lifetime is never borrowed by an asynchronous decoder.
-    status = CMBlockBufferReplaceDataBytes(bytes, block, 0, length);
-    if (status != noErr) goto done;
-    CMSampleTimingInfo timing = { CMTimeMake(duration, scale), CMTimeMake(pts, scale), kCMTimeInvalid };
-    status = CMSampleBufferCreateReady(kCFAllocatorDefault, block, d->format, 1, 1, &timing, 1, &length, &sample);
-    if (status != noErr) goto done;
-    status = VTDecompressionSessionDecodeFrame(d->session, sample, kVTDecodeFrame_EnableAsynchronousDecompression, NULL, NULL);
-done:
-    if (sample) CFRelease(sample);
-    if (block) CFRelease(block);
-    return status;
+    @try { @autoreleasepool {
+        OSStatus status = CMBlockBufferCreateWithMemoryBlock(NULL, NULL, length, NULL, NULL, 0, length, 0, &block);
+        if (status != noErr) return status;
+        // Copy: input Vec lifetime is never borrowed by an asynchronous decoder.
+        status = CMBlockBufferReplaceDataBytes(bytes, block, 0, length);
+        if (status != noErr) return status;
+        CMSampleTimingInfo timing = { CMTimeMake(duration, scale), CMTimeMake(pts, scale), kCMTimeInvalid };
+        status = CMSampleBufferCreateReady(NULL, block, d->format, 1, 1, &timing, 1, &length, &sample);
+        if (status != noErr) return status;
+        return VTDecompressionSessionDecodeFrame(d->session, sample, kVTDecodeFrame_EnableAsynchronousDecompression, NULL, NULL);
+    }} @catch (...) {
+        return -3;
+    } @finally {
+        if (sample) CFRelease(sample);
+        if (block) CFRelease(block);
+    }
 }
 int32_t union_decoder_wait(void *raw) {
     UnionDecoder *d = raw;
-    return VTDecompressionSessionWaitForAsynchronousFrames(d->session);
+    @try {
+        return VTDecompressionSessionWaitForAsynchronousFrames(d->session);
+    } @catch (...) {
+        return -3;
+    }
 }
-int32_t union_decoder_destroy(void *raw) {
-    return release_decoder(raw);
+int32_t union_decoder_destroy(void *raw, int32_t *invalidated) {
+    *invalidated = 0;
+    return release_decoder(raw, invalidated);
 }
 void union_image_retain(void *image) { CVPixelBufferRetain(image); }
 void union_image_release(void *image) { CVPixelBufferRelease(image); }

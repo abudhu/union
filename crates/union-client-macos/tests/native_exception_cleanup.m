@@ -16,6 +16,7 @@ static unsigned format_creates, format_releases, sample_creates, sample_releases
 static unsigned pixel_final_releases, failures;
 
 static void check(BOOL condition, const char *message);
+static void fault(void);
 static void output_callback(void *, void *, OSStatus, VTDecodeInfoFlags, CVImageBufferRef, CMTime, CMTime);
 static CFTypeRef shim_session, shim_format;
 static void *shim_decoder;
@@ -23,6 +24,7 @@ static CMSampleBufferRef shim_sample;
 static CVPixelBufferRef shim_interrupted_image;
 static unsigned decoder_stage, decoder_callbacks;
 static OSStatus wait_result;
+static BOOL throw_after_drain;
 static const uint8_t expected_bytes[] = {17, 26, 42}; // storage test, not a coded sample
 
 static OSStatus shim_decode(VTDecompressionSessionRef session, CMSampleBufferRef sample,
@@ -53,6 +55,7 @@ static OSStatus shim_wait(VTDecompressionSessionRef session) {
         output_callback(shim_decoder, NULL, -9, kVTDecodeInfo_Asynchronous, NULL, pts, duration);
     }
     CFRelease(shim_sample); shim_sample = NULL;
+    if (throw_after_drain) fault();
     return wait_result;
 }
 static void shim_invalidate(VTDecompressionSessionRef session) {
@@ -696,9 +699,10 @@ static void shim_output(void *context, int32_t status, uint32_t flags, void *ima
     ++decoder_callbacks;
 }
 
-static void test_decoder_bridge(OSStatus drain_status) {
+static void test_decoder_bridge(OSStatus drain_status, BOOL raise) {
     decoder_stage = decoder_callbacks = 0;
     wait_result = drain_status;
+    throw_after_drain = raise;
     UnionDecoder *d = calloc(1, sizeof(*d));
     if (!d) { check(NO, "allocate isolated decoder wrapper"); return; }
     OSStatus status = CMVideoFormatDescriptionCreate(kCFAllocatorDefault, kCMVideoCodecType_H264,
@@ -721,12 +725,14 @@ static void test_decoder_bridge(OSStatus drain_status) {
         CFRelease(shim_session); CFRelease(d->format); free(d);
     } else {
         memset(source, 0, sizeof(source));
-        status = union_decoder_destroy(d);
-        check(status == drain_status && decoder_stage == 5 && !shim_sample,
-              "terminal path drains, invalidates and releases exactly once, preserving wait status");
+        int32_t invalidated = 0;
+        status = union_decoder_destroy(d, &invalidated);
+        check(status == (raise ? -3 : drain_status) && invalidated && decoder_stage == 5 && !shim_sample,
+              "terminal path drains, invalidates and releases exactly once, preserving wait failure");
     }
-    printf("{\"case\":\"decoder_bridge\",\"interrupted\":%d,\"wait_status\":%d,\"result\":%d,\"stage\":%u,\"callbacks\":%u}\n",
-           shim_interrupted_image != NULL, drain_status, status, decoder_stage, decoder_callbacks);
+    printf("{\"case\":\"decoder_bridge\",\"interrupted\":%d,\"wait_status\":%d,\"wait_exception\":%d,"
+           "\"result\":%d,\"stage\":%u,\"callbacks\":%u}\n",
+           shim_interrupted_image != NULL, drain_status, raise, status, decoder_stage, decoder_callbacks);
     shim_session = shim_format = NULL; shim_decoder = NULL;
 }
 
@@ -738,7 +744,7 @@ static void test_interrupted_decoder_bridge(void) {
         kCVPixelFormatType_32BGRA, pixels, 16 * 4, release_pixels, NULL, NULL, &shim_interrupted_image);
     check(status == kCVReturnSuccess && shim_interrupted_image, "create real interrupted callback image");
     if (!shim_interrupted_image) { free(pixels); return; }
-    test_decoder_bridge(noErr);
+    test_decoder_bridge(noErr, NO);
     check(pixel_final_releases == 0, "callback did not consume the borrowed image");
     CVPixelBufferRelease(shim_interrupted_image);
     shim_interrupted_image = NULL;
@@ -3609,8 +3615,9 @@ int main(int argc, char **argv) {
         test_stream_removal(NO, NO);
         test_stream_removal(YES, NO);
         test_stream_removal(NO, YES);
-        test_decoder_bridge(noErr);
-        test_decoder_bridge(-9);
+        test_decoder_bridge(noErr, NO);
+        test_decoder_bridge(-9, NO);
+        test_decoder_bridge(noErr, YES);
         test_union_keyboard();
         test_image_input();
         test_display_modes();
@@ -3624,7 +3631,7 @@ int main(int argc, char **argv) {
         viewer_physical_aux_tests(NO);
         check(NSApp == nil, "fault cases did not initialize NSApplication");
     }
-    printf("{\"native_exception_cases\":10,\"stream_removal_cases\":3,\"decoder_bridge_fault_cases\":3,"
+    printf("{\"native_exception_cases\":10,\"stream_removal_cases\":3,\"decoder_bridge_fault_cases\":4,"
            "\"live_chrome_cases\":4,\"failures\":%u,\"ui_windows_created\":0}\n", failures);
     return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

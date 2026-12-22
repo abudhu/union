@@ -1,4 +1,4 @@
-//! Native macOS H.264 decoding and the standalone Annex B validation probe.
+//! Native macOS H.264/HEVC streaming and the standalone H.264 Annex B probe.
 pub mod callback;
 #[cfg(target_os = "macos")]
 mod clipboard;

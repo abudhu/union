@@ -1,7 +1,7 @@
 //! Synthetic state and byte tests; none invoke Media Foundation.
 use crate::stream::*;
 use std::time::{Duration, Instant};
-use union_core::video::MAX_AU_BYTES;
+use union_core::video::{self, MAX_AU_BYTES, VideoCodec};
 
 fn stamp(capture_us: u64) -> Stamp {
     Stamp {
@@ -182,6 +182,161 @@ fn annex(nals: &[&[u8]]) -> Vec<u8> {
         .collect()
 }
 
+// Synthetic Main syntax only: two columns of one CTU, no decodable image.
+const VPS_H: &[u8] = &[
+    64, 1, 12, 1, 255, 255, 1, 96, 0, 0, 3, 0, 176, 0, 0, 3, 0, 0, 3, 0, 120, 172, 9,
+];
+const SPS_H: &[u8] = &[
+    66, 1, 1, 1, 96, 0, 0, 3, 0, 176, 0, 0, 3, 0, 0, 3, 0, 120, 160, 16, 32, 65, 101, 174, 228,
+    193, 46, 38, 160, 32, 32, 32, 16,
+];
+const PPS_H: &[u8] = &[68, 1, 192, 113, 132, 184, 72];
+const PPS_H_OTHER: &[u8] = &[68, 1, 193, 113, 132, 184, 72];
+const PPS_H_5: &[u8] = &[68, 1, 52, 7, 24, 75, 132, 128];
+const IDR_H: &[u8] = &[38, 1, 175, 128, 128];
+const IDR_H_2: &[u8] = &[38, 1, 41, 240, 128];
+const P_H: &[u8] = &[2, 1, 208, 13, 224, 128];
+const P_H_2: &[u8] = &[2, 1, 82, 1, 188, 128];
+
+#[test]
+fn hevc_bootstrap_selects_referenced_in_band_pps_and_retains_both_slices() {
+    let mut encoder = GenerationConfig::new_hevc(1, 128, 64).unwrap();
+    // A distinct, unused PPS ID is readable, but its body is not usable.
+    let stale = annex(&[VPS_H, SPS_H, &PPS_H_5[..3]]);
+    encoder.update_hevc_header(&stale).unwrap();
+    let initial = annex(&[VPS_H, SPS_H, PPS_H, IDR_H, IDR_H_2]);
+    let Produced::Bootstrap { config, first } =
+        encoder.sample(0, stamp(1), &initial, Some(true)).unwrap()
+    else {
+        panic!("lost HEVC bootstrap")
+    };
+    let config = config.record().unwrap();
+    assert_eq!(config.codec(), VideoCodec::Hevc);
+    assert_eq!(config.vps(), Some(VPS_H));
+    assert_eq!((config.sps(), config.pps()), (SPS_H, PPS_H));
+    let first = first.record().unwrap();
+    assert_eq!(first.codec(), VideoCodec::Hevc);
+    assert!(first.meta().keyframe);
+    assert_eq!(
+        first.avcc(),
+        [
+            0, 0, 0, 5, 38, 1, 175, 128, 128, 0, 0, 0, 5, 38, 1, 41, 240, 128
+        ]
+    );
+    encoder.update_hevc_header(&stale).unwrap();
+    let predicted = annex(&[P_H, P_H_2]);
+    let Produced::Frame(p) = encoder.sample(1, stamp(2), &predicted, None).unwrap() else {
+        panic!("expected HEVC P frame")
+    };
+    let p = p.record().unwrap();
+    assert!(!p.meta().keyframe);
+    assert_eq!(p.codec(), VideoCodec::Hevc);
+    assert_eq!(p.meta().sequence, 1);
+    let Produced::Frame(refresh) = encoder.sample(2, stamp(3), &initial, None).unwrap() else {
+        panic!("a periodic IDR must not repeat the bootstrap")
+    };
+    assert!(refresh.record().unwrap().meta().keyframe);
+    assert_eq!(refresh.record().unwrap().avcc(), first.avcc());
+    assert!(
+        encoder
+            .update_hevc_header(&annex(&[VPS_H, SPS_H, PPS_H]))
+            .is_err()
+    );
+    let changed = annex(&[VPS_H, SPS_H, PPS_H_OTHER, IDR_H, IDR_H_2]);
+    assert!(encoder.sample(3, stamp(4), &changed, None).is_err());
+    let mut next = GenerationConfig::new_hevc(2, 128, 64).unwrap();
+    assert!(
+        next.sample(0, stamp(5), &annex(&[IDR_H, IDR_H_2]), None)
+            .is_err()
+    );
+    let Produced::Bootstrap { config, .. } = next.sample(0, stamp(5), &initial, None).unwrap()
+    else {
+        panic!("new HEVC generation needs a fresh bootstrap")
+    };
+    assert_eq!(config.record().unwrap().meta().generation, 2);
+}
+
+#[test]
+fn hevc_rejects_wrong_codec_incomplete_conflicting_or_late_sets() {
+    let mut encoder = GenerationConfig::new_hevc(1, 128, 64).unwrap();
+    let header = annex(&[VPS_H, SPS_H, PPS_H]);
+    let avc = annex(&[SPS, PPS]);
+    let mut legacy = GenerationConfig::new(1, 128, 64).unwrap();
+    assert!(legacy.update_hevc_header(&header).is_err());
+    assert!(
+        encoder
+            .update_header(crate::codec::parse_config(&avc).unwrap())
+            .is_err()
+    );
+    encoder.update_hevc_header(&[]).unwrap();
+    for bad in [
+        avc,
+        annex(&[VPS_H, SPS_H]),
+        annex(&[VPS_H, SPS_H, PPS_H, PPS_H]),
+        annex(&[VPS_H, SPS_H, PPS_H, IDR_H]),
+        annex(&[VPS_H, SPS_H, &[68; video::MAX_PARAMETER_SET_BYTES + 1]]),
+    ] {
+        assert!(encoder.update_hevc_header(&bad).is_err());
+    }
+    encoder.update_hevc_header(&header).unwrap();
+    let idr = annex(&[IDR_H, IDR_H_2]);
+    for bad in [
+        annex(&[SPS, PPS, IDR]),
+        annex(&[VPS_H, SPS_H, PPS_H_OTHER, IDR_H, IDR_H_2]),
+        annex(&[VPS_H, SPS_H, PPS_H_5, IDR_H, IDR_H_2]),
+        annex(&[IDR_H, VPS_H, SPS_H, PPS_H, IDR_H_2]),
+        annex(&[PPS_H, IDR_H, IDR_H_2]),
+        annex(&[IDR_H, IDR_H]),
+        annex(&[IDR_H, P_H_2]),
+        annex(&[P_H, P_H_2]),
+        [idr.as_slice(), &[0, 0, 1]].concat(),
+        vec![0, 0, 0, 5, 38, 1, 175, 128, 128],
+    ] {
+        assert!(encoder.sample(0, stamp(1), &bad, None).is_err());
+    }
+    assert!(encoder.sample(0, stamp(1), &idr, Some(false)).is_err());
+    assert!(matches!(
+        encoder.sample(0, stamp(1), &idr, Some(true)),
+        Ok(Produced::Bootstrap { .. })
+    ));
+}
+
+#[test]
+fn hevc_rejects_stale_outputs_invalid_native_time_and_wrong_clean_points() {
+    let mut encoder = GenerationConfig::new_hevc(1, 128, 64).unwrap();
+    let initial = annex(&[VPS_H, SPS_H, PPS_H, IDR_H, IDR_H_2]);
+    encoder.sample(0, stamp(7), &initial, None).unwrap();
+    assert!(encoder.sample(0, stamp(8), &initial, None).is_err());
+    let p = annex(&[P_H, P_H_2]);
+    for (sequence, capture) in [(1, 6), (1, 7), (2, 8), (1, i64::MAX as u64)] {
+        assert!(encoder.sample(sequence, stamp(capture), &p, None).is_err());
+    }
+    let mut zero = stamp(8);
+    zero.duration_us = 0;
+    assert!(encoder.sample(1, zero, &p, None).is_err());
+    assert!(encoder.sample(1, stamp(8), &p, Some(true)).is_err());
+    assert!(matches!(
+        encoder.sample(1, stamp(8), &p, Some(false)),
+        Ok(Produced::Frame(_))
+    ));
+}
+
+#[test]
+fn hevc_caps_normalized_bytes_including_length_word_growth() {
+    let mut encoder = GenerationConfig::new_hevc(1, 128, 64).unwrap();
+    let header = annex(&[VPS_H, SPS_H, PPS_H]);
+    encoder.update_hevc_header(&header).unwrap();
+    let mut idr = [&[0, 0, 1][..], IDR_H, &[0, 0, 1], IDR_H_2].concat();
+    idr.resize(MAX_AU_BYTES - 1, 0xff);
+    // Both three-byte prefixes grow; this picture is one byte over the limit.
+    assert!(encoder.sample(0, stamp(1), &idr, None).is_err());
+    idr.pop();
+    let Produced::Bootstrap { first, .. } = encoder.sample(0, stamp(1), &idr, None).unwrap() else {
+        panic!("expected an inclusive HEVC size limit")
+    };
+    assert_eq!(first.description().1, MAX_AU_BYTES);
+}
+
 #[test]
 fn stream_bootstrap_pairs_config_with_retained_sequence_zero_idr() {
     let mut config = GenerationConfig::new(1, 640, 352).unwrap();
@@ -249,23 +404,27 @@ fn stream_bootstrap_pairs_config_with_retained_sequence_zero_idr() {
 
 #[test]
 fn stream_reports_exact_rejected_advertised_sample_size() {
-    assert!(validate_source_size(1).is_ok());
-    assert!(validate_source_size(MAX_SOURCE_BYTES).is_ok());
-    for (bytes, reason) in [(0, "zero"), (MAX_SOURCE_BYTES + 1, "above_cap")] {
-        assert_eq!(
-            validate_source_size(bytes).unwrap_err().to_string(),
-            format!(
-                "empty or oversized native H.264 sample: advertised_bytes={bytes}, reason={reason}, cap_bytes={MAX_SOURCE_BYTES}"
-            ),
-        );
+    for (codec, name) in [(VideoCodec::H264, "H.264"), (VideoCodec::Hevc, "HEVC")] {
+        let limit = max_source_bytes(codec);
+        assert!(validate_source_size(codec, 1).is_ok());
+        assert!(validate_source_size(codec, limit).is_ok());
+        for (bytes, reason) in [(0, "zero"), (limit + 1, "above_cap")] {
+            assert_eq!(
+                validate_source_size(codec, bytes).unwrap_err().to_string(),
+                format!(
+                    "empty or oversized native {name} sample: advertised_bytes={bytes}, reason={reason}, cap_bytes={limit}"
+                ),
+            );
+        }
     }
 }
 
 #[test]
 fn stream_checks_raw_bound_and_inclusive_avcc_size_after_stripping_config() {
-    assert!(validate_source_size(MAX_SOURCE_BYTES).is_ok());
-    assert!(validate_source_size(MAX_SOURCE_BYTES + 1).is_err());
-    assert!(validate_source_size(0).is_err());
+    let limit = MAX_AU_BYTES + 2 * (video::MAX_PARAMETER_SET_BYTES + 4);
+    assert!(validate_source_size(VideoCodec::H264, limit).is_ok());
+    assert!(validate_source_size(VideoCodec::H264, limit + 1).is_err());
+    assert!(validate_source_size(VideoCodec::H264, 0).is_err());
     let mut config = GenerationConfig::new(1, 640, 352).unwrap();
     let mut idr = IDR.to_vec();
     idr.resize(MAX_AU_BYTES - 4, 0xff);

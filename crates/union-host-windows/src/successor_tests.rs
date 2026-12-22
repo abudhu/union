@@ -510,12 +510,15 @@ fn submitted_successor_expiry_after_350_commits_can_retire() {
         second.trigger,
         super::super::RecoveryTrigger::Encoder { .. }
     ));
-    assert!(
-        second
-            .trigger
-            .recovery_error(2, "close failed".into())
-            .starts_with("generation 2 live hardware H.264:")
-    );
+    use union_core::video::VideoCodec;
+    for (codec, label) in [(VideoCodec::H264, "H.264"), (VideoCodec::Hevc, "HEVC Main")] {
+        assert!(
+            second
+                .trigger
+                .recovery_error(2, codec, "close failed".into())
+                .starts_with(&format!("generation 2 live hardware {label}:"))
+        );
+    }
 }
 
 #[test]

@@ -8,10 +8,36 @@ use tokio::time::{Instant, timeout};
 use union_core::{
     session::SessionInfo,
     video::{
-        AccessUnit, AuMeta, CodecConfig, ColorMatrix, ColorRange, ConfigMeta, Record, VideoSender,
+        AccessUnit, AuMeta, CodecConfig, ColorMatrix, ColorRange, ConfigMeta, Record, VideoCodec,
+        VideoSender,
     },
     wire::{CAP_INPUT, CAP_VIDEO},
 };
+
+// Structural pictures only. No native decoder runs in the virtual-time transport.
+fn config(generation: u64, codec: VideoCodec) -> CodecConfig<'static> {
+    let meta = ConfigMeta {
+        generation,
+        config_id: 1,
+        width: 2496,
+        height: 1664,
+        range: ColorRange::Limited,
+        matrix: ColorMatrix::Bt709,
+    };
+    match codec {
+        VideoCodec::H264 => CodecConfig::new(meta, &[0x67, 66, 0, 31], &[0x68, 1]),
+        VideoCodec::Hevc => CodecConfig::hevc(meta, &[64, 1, 8], &[66, 1, 8], &[68, 1, 8]),
+    }
+    .unwrap()
+}
+
+fn initial_idr(meta: AuMeta, codec: VideoCodec) -> AccessUnit<'static> {
+    match codec {
+        VideoCodec::H264 => AccessUnit::new(meta, &[0, 0, 0, 2, 0x65, 0x80]),
+        VideoCodec::Hevc => AccessUnit::hevc(meta, &[0, 0, 0, 3, 38, 1, 0xac]),
+    }
+    .unwrap()
+}
 
 async fn flight(
     delay: Duration,
@@ -19,6 +45,7 @@ async fn flight(
     size: usize,
     alpn: &[u8],
     successor: bool,
+    codec: VideoCodec,
 ) -> (Duration, Duration) {
     let (host_id, host_pin) = memory::identity(Role::Host).unwrap();
     let (viewer_id, viewer_pin) = memory::identity(Role::Client).unwrap();
@@ -55,19 +82,7 @@ async fn flight(
             .into_video(clock)
             .unwrap();
         let mut old_sender = VideoSender::new(old.scope()).unwrap();
-        let config = CodecConfig::new(
-            ConfigMeta {
-                generation: 1,
-                config_id: 1,
-                width: 2496,
-                height: 1664,
-                range: ColorRange::Limited,
-                matrix: ColorMatrix::Bt709,
-            },
-            &[0x67, 66, 0, 31],
-            &[0x68, 1],
-        )
-        .unwrap();
+        let config = config(1, codec);
         let stamp = clock.now_us().unwrap();
         old.send_bootstrap_config(&mut old_sender, config, stamp)
             .await
@@ -84,7 +99,7 @@ async fn flight(
             duration_us: 16_667,
             keyframe: true,
         };
-        let first_idr = AccessUnit::new(meta, &[0, 0, 0, 2, 0x65, 0x80]).unwrap();
+        let first_idr = initial_idr(meta, codec);
         old.send_au(&mut old_sender, first, first_idr)
             .await
             .unwrap();
@@ -97,7 +112,7 @@ async fn flight(
             reader.receive().await.unwrap().unwrap().record(),
             Record::AccessUnit(first_idr)
         );
-        let bytes = keyframe(1_773_034);
+        let bytes = keyframe(1_773_034, codec);
         let capture_us = clock.now_us().unwrap();
         old_sender.offer(old.scope(), capture_us, ()).unwrap();
         let ticket = old_sender
@@ -105,7 +120,8 @@ async fn flight(
             .unwrap()
             .unwrap()
             .0;
-        let idr = AccessUnit::new(
+        let idr = picture(
+            codec,
             AuMeta {
                 sequence: ticket.sequence(),
                 capture_us,
@@ -138,23 +154,15 @@ async fn flight(
     };
     let mut writer = lane.into_video(clock).unwrap();
     let mut sender = VideoSender::new(writer.scope()).unwrap();
-    let config = CodecConfig::new(
-        ConfigMeta {
-            generation,
-            config_id: 1,
-            width: 2496,
-            height: 1664,
-            range: ColorRange::Limited,
-            matrix: ColorMatrix::Bt709,
-        },
-        &[0x67, 66, 0, 31],
-        &[0x68, 1],
-    )
-    .unwrap();
-    let avcc = keyframe(size);
+    let config = config(generation, codec);
+    let avcc = keyframe(size, codec);
     let stamp = clock.now_us().unwrap();
     if successor {
-        tokio::time::sleep(Duration::from_micros(89_483)).await;
+        let spent_us = match codec {
+            VideoCodec::H264 => 89_483,
+            VideoCodec::Hevc => 117_534 + 7_342,
+        };
+        tokio::time::sleep(Duration::from_micros(spent_us)).await;
     }
     let mut start = Instant::now();
     let meta = AuMeta {
@@ -176,7 +184,7 @@ async fn flight(
     let mut established = None;
     let ticket = if alpn == INTERACTIVE_ALPN && !successor {
         // The failed large IDR followed an already delivered bootstrap.
-        let first = AccessUnit::new(meta, &[0, 0, 0, 2, 0x65, 0x80]).unwrap();
+        let first = initial_idr(meta, codec);
         writer.send_au(&mut sender, ticket, first).await.unwrap();
         let mut reader = incoming.accept().await.unwrap().into_video().unwrap();
         assert_eq!(
@@ -191,11 +199,17 @@ async fn flight(
         start = Instant::now();
         let capture = clock.now_us().unwrap();
         sender.offer(writer.scope(), capture, ()).unwrap();
-        sender.submit(writer.scope(), capture).unwrap().unwrap().0
+        let ticket = sender.submit(writer.scope(), capture).unwrap().unwrap().0;
+        if codec == VideoCodec::Hevc {
+            tokio::time::sleep(Duration::from_micros(66_698 + 1_869)).await;
+            start = Instant::now();
+        }
+        ticket
     } else {
         ticket
     };
-    let idr = AccessUnit::new(
+    let idr = picture(
+        codec,
         AuMeta {
             sequence: ticket.sequence(),
             capture_us: ticket.capture_us(),
@@ -247,10 +261,24 @@ async fn flight(
     )
 }
 
-fn keyframe(size: usize) -> Vec<u8> {
+fn picture(
+    codec: VideoCodec,
+    meta: AuMeta,
+    data: &[u8],
+) -> Result<AccessUnit<'_>, union_core::video::VideoError> {
+    match codec {
+        VideoCodec::H264 => AccessUnit::new(meta, data),
+        VideoCodec::Hevc => AccessUnit::hevc(meta, data),
+    }
+}
+
+fn keyframe(size: usize, codec: VideoCodec) -> Vec<u8> {
     let mut avcc = vec![1; size];
     avcc[..4].copy_from_slice(&((size - 4) as u32).to_be_bytes());
-    avcc[4] = 0x65;
+    match codec {
+        VideoCodec::H264 => avcc[4] = 0x65,
+        VideoCodec::Hevc => avcc[4..7].copy_from_slice(&[38, 1, 0xac]),
+    }
     avcc
 }
 
@@ -264,6 +292,7 @@ async fn interactive_successor_after_stalled_keyframe_has_fresh_credit_and_reach
             540_437,
             INTERACTIVE_ALPN,
             true,
+            VideoCodec::H264,
         )
         .await;
         eprintln!("successor one_way={ms}ms accepted={publish:?} received={receive:?}");
@@ -277,8 +306,15 @@ async fn interactive_successor_after_stalled_keyframe_has_fresh_credit_and_reach
 #[tokio::test(start_paused = true)]
 async fn view_bootstrap_delivers_large_idr_inside_remaining_source_budget() {
     for ms in [1, 2, 3, 4] {
-        let (publish, receive) =
-            flight(Duration::from_millis(ms), true, 422_539, UNION_ALPN, false).await;
+        let (publish, receive) = flight(
+            Duration::from_millis(ms),
+            true,
+            422_539,
+            UNION_ALPN,
+            false,
+            VideoCodec::H264,
+        )
+        .await;
         eprintln!("one_way={ms}ms accepted={publish:?} received={receive:?}");
         let available = Duration::from_nanos(167_860_700);
         assert!(
@@ -290,15 +326,51 @@ async fn view_bootstrap_delivers_large_idr_inside_remaining_source_budget() {
 
 #[tokio::test(start_paused = true)]
 async fn unread_view_keeps_backpressure_and_control_progress() {
-    flight(Duration::from_millis(3), false, 422_539, UNION_ALPN, false).await;
+    flight(
+        Duration::from_millis(3),
+        false,
+        422_539,
+        UNION_ALPN,
+        false,
+        VideoCodec::H264,
+    )
+    .await;
     flight(
         Duration::from_millis(3),
         false,
         1_773_034,
         INTERACTIVE_ALPN,
         false,
+        VideoCodec::H264,
     )
     .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn hevc_bursts_fit_remaining_age_on_lossless_interactive_path() {
+    // Surface synthetic 24 Mbps, frame 60 and frame 0. Reserve preparation
+    // and encoding separately; this is not an estimate of real Wi-Fi loss.
+    for (size, spent_us, successor) in [
+        (1_500_724, 66_698 + 1_869, false),
+        (1_022_073, 117_534 + 7_342, true),
+    ] {
+        let (publish, receive) = flight(
+            Duration::from_millis(4),
+            true,
+            size,
+            INTERACTIVE_ALPN,
+            successor,
+            VideoCodec::Hevc,
+        )
+        .await;
+        eprintln!(
+            "HEVC size={size} successor={successor} accepted={publish:?} received={receive:?}"
+        );
+        assert!(
+            receive + Duration::from_micros(spent_us)
+                < Duration::from_micros(union_core::video::FRAME_AGE_LIMIT_US)
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -311,6 +383,7 @@ async fn interactive_keyframe_reaches_reader_within_remaining_publish_budget() {
             1_845_492,
             INTERACTIVE_ALPN,
             false,
+            VideoCodec::H264,
         )
         .await;
         eprintln!("interactive one_way={ms}ms accepted={publish:?} received={receive:?}");

@@ -1,6 +1,7 @@
 use super::wire;
 use serde::{Deserialize, Serialize};
 use std::{
+    fmt,
     fs::{self, File},
     io::{self, BufRead, Read, Write},
     net::{Ipv4Addr, SocketAddrV4},
@@ -14,14 +15,72 @@ use std::{
     thread,
     time::{SystemTime, UNIX_EPOCH},
 };
+use union_core::video::VideoCodec;
 use union_net::{Fingerprint, Role, view_only};
 
 #[cfg(windows)]
 use std::path::PathBuf;
 
-#[cfg(windows)]
 pub const LIMIT: u8 = 8;
 const MAX_REPORT: u64 = 1_048_576 + 2;
+
+pub const CODECS: [VideoCodec; 2] = [VideoCodec::H264, VideoCodec::Hevc];
+pub const QUALITY: [&str; 3] = ["12", "16", "24"];
+pub const FRAME_RATE: [&str; 2] = ["30", "60"];
+pub const DEFAULT_VIDEO: [usize; 3] = [0, 2, 1];
+
+pub fn codec_label(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "H.264",
+        VideoCodec::Hevc => "HEVC",
+    }
+}
+
+// A review belongs to a single group. Never deserialize settings from the
+// profile, or consult the window again when starting a subsequent listener.
+#[derive(Clone, Copy, Debug)]
+pub struct Group {
+    codec: VideoCodec,
+    mbps: &'static str,
+    fps: &'static str,
+    pub clipboard: bool,
+    pub attempt: u8,
+}
+
+impl Group {
+    pub fn review(
+        [codec, quality, rate]: [usize; 3],
+        clipboard: bool,
+    ) -> Result<Self, &'static str> {
+        let missing = "Choose a video codec, quality and frame rate.";
+        Ok(Self {
+            codec: *CODECS.get(codec).ok_or(missing)?,
+            mbps: QUALITY.get(quality).ok_or(missing)?,
+            fps: FRAME_RATE.get(rate).ok_or(missing)?,
+            clipboard,
+            attempt: 1,
+        })
+    }
+
+    pub fn reconnect(self, stopped: bool) -> Option<Self> {
+        (!stopped && self.attempt < LIMIT).then_some(Self {
+            attempt: self.attempt + 1,
+            ..self
+        })
+    }
+}
+
+impl fmt::Display for Group {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}  ·  {} Mbps  ·  {} fps",
+            codec_label(self.codec),
+            self.mbps,
+            self.fps
+        )
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,7 +124,7 @@ impl Profile {
         .map_err(|_| "Check Downloads\\mac.union-peer and the Mac fingerprint. Sharing is off.")
     }
 
-    fn command(&self, host: &Path, peer: &Path, clipboard: bool) -> Command {
+    fn command(&self, host: &Path, peer: &Path, group: Group) -> Command {
         let mut cmd = Command::new(host);
         cmd.arg(wire::FLAG)
             .arg("--serve-control")
@@ -77,13 +136,15 @@ impl Profile {
                 "--monitor-index",
                 "0",
                 "--gpu-input",
+                "--codec",
+                group.codec.name(),
                 "--fps",
-                "60",
+                group.fps,
                 "--mbps",
-                "24",
+                group.mbps,
                 "--local-cursor",
             ]);
-        if clipboard {
+        if group.clipboard {
             cmd.args(["--clipboard", "both"]);
         }
         cmd.args(["--until-disconnect", "--json"]);
@@ -159,6 +220,7 @@ pub fn save(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
 
 #[cfg(windows)]
 pub struct Session {
+    pub group: Group,
     pub updates: Receiver<State>,
     pub done: thread::JoinHandle<Result<(), Failure>>,
     // This is the sole writer. Stop, window destruction and process exit
@@ -184,7 +246,7 @@ impl Session {
     pub fn start(
         profile: &Profile,
         peer: &Path,
-        clipboard: bool,
+        group: Group,
         local: PathBuf,
         shared: Option<PathBuf>,
     ) -> Result<Self, &'static str> {
@@ -192,7 +254,7 @@ impl Session {
         let host = std::env::current_exe()
             .map_err(|_| "Cannot find Union.")?
             .with_file_name("union-host.exe");
-        let mut cmd = profile.command(&host, peer, clipboard);
+        let mut cmd = profile.command(&host, peer, group);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -247,6 +309,7 @@ impl Session {
             })
             .map_err(|_| "Cannot start the session monitor.")?;
         Ok(Self {
+            group,
             updates,
             done,
             owner: Some(owner),
@@ -323,19 +386,73 @@ mod tests {
             ("mac", "8.8.8.8"),
             ("pin", "ab"),
             ("clipboard", "both"),
+            ("codec", "hevc"),
+            ("mbps", "12"),
+            ("fps", "30"),
             ("host", "other.exe"),
         ] {
             let mut input = profile();
             input[key] = value.into();
             assert!(Profile::parse(input.to_string().as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn review_requires_three_valid_selections() {
+        for invalid in [[usize::MAX, 0, 0], [0, 3, 0], [0, 0, 2]] {
+            assert!(Group::review(invalid, false).is_err());
+        }
+        let group = Group::review(DEFAULT_VIDEO, false).unwrap();
+        assert_eq!(group.to_string(), "H.264  ·  24 Mbps  ·  60 fps");
+    }
+
+    #[test]
+    fn reviewed_video_and_permissions_reach_every_approved_listener() {
         let p = Profile::parse(profile().to_string().as_bytes()).unwrap();
-        for sharing in [false, true] {
-            let c = p.command(Path::new("test"), Path::new("a b/mac.union-peer"), sharing);
-            let v: Vec<_> = c.get_args().collect();
-            assert_eq!(v[4], "a b/mac.union-peer");
-            assert_eq!(v.iter().any(|&a| a == "--clipboard"), sharing);
-            assert_eq!(v.iter().any(|&a| a == "both"), sharing);
+        for (i, (codec, label)) in [("h264", "H.264"), ("hevc", "HEVC")]
+            .into_iter()
+            .enumerate()
+        {
+            for (j, mbps) in ["12", "16", "24"].into_iter().enumerate() {
+                for (k, fps) in ["30", "60"].into_iter().enumerate() {
+                    for clipboard in [false, true] {
+                        let mut group = Group::review([i, j, k], clipboard).unwrap();
+                        let summary = format!("{label}  ·  {mbps} Mbps  ·  {fps} fps");
+                        let mut args = vec![
+                            "--monitor-index",
+                            "0",
+                            "--gpu-input",
+                            "--codec",
+                            codec,
+                            "--fps",
+                            fps,
+                            "--mbps",
+                            mbps,
+                            "--local-cursor",
+                        ];
+                        if clipboard {
+                            args.extend(["--clipboard", "both"]);
+                        }
+                        args.extend(["--until-disconnect", "--json"]);
+                        for attempt in 1..=LIMIT {
+                            assert_eq!(group.attempt, attempt);
+                            assert_eq!(group.to_string(), summary);
+                            let cmd = p.command(
+                                Path::new("test"),
+                                Path::new("a b/mac.union-peer"),
+                                group,
+                            );
+                            assert_eq!(cmd.get_args().nth(4).unwrap(), "a b/mac.union-peer");
+                            assert!(cmd.get_args().skip(6).eq(args.iter().copied()));
+                            assert!(group.reconnect(true).is_none());
+                            if attempt < LIMIT {
+                                group = group.reconnect(false).unwrap();
+                            }
+                        }
+                        assert!(group.reconnect(false).is_none());
+                    }
+                }
+            }
         }
     }
 

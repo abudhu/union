@@ -13,6 +13,7 @@ use crate::report::{
 use std::mem::size_of;
 use std::ptr;
 use std::time::{Duration, Instant};
+use union_core::video::VideoCodec;
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -235,18 +236,24 @@ pub(crate) fn benchmark(
 
 fn inventory<'owner>(
     report: &mut Report,
+    codec: VideoCodec,
     com: &'owner ComMta,
     mf: &'owner MediaFoundation,
 ) -> Result<Activations<'owner>> {
-    // Once under the startup permit, before capture. Keep only the count;
-    // release all HEVC references here, without reading attributes or activating.
+    // The separate registration-only diagnostic runs only in H.264 ServeView.
+    // ServeControl retains just the exact NV12 -> requested codec activations.
     report.hardware_nv12_hevc_inventory =
         crate::report::hevc_inventory::inventory(report.mode, || {
             enumerate_hardware_encoders(Some(MFVideoFormat_NV12), MFVideoFormat_HEVC, com, mf)
                 .map(|array| array.count)
                 .map_err(|error| error.code().0)
         });
-    let array = enumerate_hardware_encoders(Some(MFVideoFormat_NV12), MFVideoFormat_H264, com, mf)?;
+    let array = enumerate_hardware_encoders(
+        Some(MFVideoFormat_NV12),
+        encoder::output_format(codec).0,
+        com,
+        mf,
+    )?;
     let stream = matches!(
         report.mode,
         Mode::SyntheticStream | Mode::SyntheticVideoLoopback | Mode::ServeView | Mode::ServeControl
@@ -316,25 +323,31 @@ pub fn run(invocation: &Invocation, report: &mut Report) -> Option<Vec<u8>> {
         live::run(view, report);
         return None;
     }
-    with_media(report, None, |activations, report| match invocation {
-        Invocation::Probe(capture) => {
-            run_capture(capture, activations, report);
-            None
-        }
-        Invocation::SyntheticFixture(_) => encode_synthetic(activations, report),
-        Invocation::SyntheticStream | Invocation::SyntheticVideoLoopback => {
-            encoder::stream_encoder::probe(activations, report);
-            None
-        }
-        Invocation::InventoryOnly => None,
-        Invocation::ServeView(_) => unreachable!("live mode owns admission before media setup"),
-    })
+    with_media(
+        report,
+        VideoCodec::H264,
+        None,
+        |activations, report| match invocation {
+            Invocation::Probe(capture) => {
+                run_capture(capture, activations, report);
+                None
+            }
+            Invocation::SyntheticFixture(_) => encode_synthetic(activations, report),
+            Invocation::SyntheticStream | Invocation::SyntheticVideoLoopback => {
+                encoder::stream_encoder::probe(activations, report);
+                None
+            }
+            Invocation::InventoryOnly => None,
+            Invocation::ServeView(_) => unreachable!("live mode owns admission before media setup"),
+        },
+    )
     .flatten()
     .filter(|_| report.synthetic_ready())
 }
 
 fn with_media<T>(
     report: &mut Report,
+    codec: VideoCodec,
     startup: Option<Permit<'_>>,
     work: impl FnOnce(&mut Activations<'_>, &mut Report) -> T,
 ) -> Option<T> {
@@ -363,7 +376,7 @@ fn with_media<T>(
             "COM MTA and MFStartup(LITE); no networking subsystem requested"
         },
     );
-    let result = match inventory(report, &com, &mf) {
+    let result = match inventory(report, codec, &com, &mf) {
         Ok(mut activations) => {
             // Reserve synchronous startup only; streaming takes its own permits.
             drop(startup);
@@ -371,7 +384,11 @@ fn with_media<T>(
             // runtime ASYNC must be queried from the activated IMFTransform;
             // its absence on IMFActivate is not an inventory failure.
             report.inventory = Stage::succeeded(format!(
-                "MFTEnumEx hardware VIDEO_ENCODER NV12 -> H264: {} entries; optional activation attributes may be unavailable; enumeration alone is not encoding proof",
+                "MFTEnumEx hardware VIDEO_ENCODER NV12 -> {}: {} entries; optional activation attributes may be unavailable; enumeration alone is not encoding proof",
+                match codec {
+                    VideoCodec::H264 => "H264",
+                    VideoCodec::Hevc => "HEVC",
+                },
                 report.hardware_mfts.len()
             ));
             Some(work(&mut activations, report))

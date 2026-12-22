@@ -54,7 +54,7 @@ static void sharp_axis(SharpTap *table, SharpAxis axis, NSUInteger count, double
     }
 }
 
-// H.264 and the host's DXGI YCbCr format default to left, vertically centered.
+// H.264, HEVC and the host's DXGI YCbCr format default to left, vertically centered.
 // A cosited sample is displaced by a quarter of a chroma texel.
 static CGPoint sharp_chroma_phase(CVPixelBufferRef source) {
     id location = CFBridgingRelease(CVBufferCopyAttachment(source, kCVImageBufferChromaLocationTopFieldKey, NULL));

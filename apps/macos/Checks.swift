@@ -193,6 +193,12 @@ struct Checks {
         }
         let badGap = admission + #"{"mode":"connect_view","ok":true,"window_enqueued":2,"renderer_backpressure":-1,"viewer_timing":{"inter_enqueue":{"samples":2,"mean_us":10,"max_us":500000}}}"# + "\n"
         precondition(result(badGap) == .completed("2 enqueued"))
+        let idrs = admission + #"{"mode":"connect_view","ok":true,"codec":"hevc","decoded_idrs":3}"# + "\n"
+        precondition(result(idrs) == .completed("HEVC Main\nCurrent stream IDRs 3"))
+        for (codec, expected) in [("h264", "H.264 · "), ("hevc", "HEVC Main · "), ("untrusted text", "")] {
+            let receipt = admission + #"{"mode":"connect_view","ok":true,"codec":"\#(codec)","window_enqueued":2}"# + "\n"
+            precondition(result(receipt) == .completed(expected + "2 enqueued"))
+        }
         let missing = admission + #"{"mode":"connect_view","ok":false,"error":"untrusted text","failure_stage":"input"}"# + "\n"
         let noFrames = TrialResult(result(missing, status: 1), build: .trial)!
         precondition(noFrames.text.contains("Input handling failed") && noFrames.text.contains("No validated"))
@@ -219,6 +225,12 @@ struct Checks {
         func restart(_ stage: String, _ fields: String, testBuild: Bool = true) -> SessionEnd {
             let input = admission + #"{"mode":"connect_control","ok":false,"failure_stage":"\#(stage)","error":"private; cleanup: fake","restart_hover_waits":1,\#(fields)}"# + "\n"
             return result(input, status: 1, testBuild: testBuild, access: .control)
+        }
+        for (codec, label) in [("hevc", "HEVC Main"), ("private", "")] {
+            let fields = resetOnly.dropLast() + #","retired_codec":"\#(codec)","retired_decoded_idrs":7}"#
+            guard case .failed(_, let line?) = restart("restart_timeout", String(fields)),
+                  line.contains("Retired IDRs 7"), !line.contains("private"),
+                  label.isEmpty || line.contains(label) else { fatalError("Invalid retired codec summary") }
         }
         guard case .failed(let timeout, let pending?) = restart("restart_timeout", resetOnly),
               timeout.contains("restart timed out"), pending.contains("Reset seen · No verified notice"),

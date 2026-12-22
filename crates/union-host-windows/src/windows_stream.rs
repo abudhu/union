@@ -11,9 +11,11 @@ mod loopback;
 
 use super::{
     Activations, ActiveEncoder, InputPixels, MappedBgraRows, api, codec, copy_output_sample,
-    evidence, fixture, fixture_card, gpu::GpuInput, header_from_type, input_info, input_sample,
-    negotiate, output_event, preflight_output_sample, prepare_transform, set_camera_record,
-    unexpected, verify_camera_record,
+    evidence, fixture, fixture_card,
+    gpu::{GpuInput, exact},
+    header_from_type, input_info, input_sample, negotiate, output_event, output_format,
+    preflight_output_sample, prepare_transform, raw_header, set_camera_record, unexpected,
+    verify_camera_record,
 };
 use crate::report::{
     Report, STREAM_FRAMES, STREAM_GENERATIONS, STREAM_SOURCE, Stage, StreamProbe,
@@ -27,13 +29,13 @@ use crate::stream::{self, Deadline, Event, Flow, GenerationConfig, Produced, Sta
 use std::time::{Duration, Instant};
 use union_core::{
     session::{INITIAL_GENERATION, LAST_VIEW_GENERATION, ViewRate},
-    video::FRAME_AGE_LIMIT_US,
+    video::{FRAME_AGE_LIMIT_US, VideoCodec},
 };
 use windows::Win32::Foundation::E_NOTIMPL;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::core::{Error, GUID, Result};
+use windows::core::{Error, GUID, Interface, Result};
 
 const PHASE_BUDGET: Duration = Duration::from_secs(2);
 const MAX_EVENTS_PER_PHASE: u16 = 256;
@@ -138,7 +140,7 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
         overall: Instant,
         evidence: &mut EncoderEvidence,
         gpu_device: Option<&ID3D11Device>,
-        settings: (ViewRate, crate::cli::Bitrate),
+        settings: (ViewRate, crate::cli::Bitrate, VideoCodec),
     ) -> Result<Self> {
         Self::start_for(
             Activation::Next(owner),
@@ -157,16 +159,24 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
         size: (u16, u16),
         overall: Instant,
         evidence: &mut EncoderEvidence,
-        live: Option<(ViewRate, crate::cli::Bitrate)>,
+        live: Option<(ViewRate, crate::cli::Bitrate, VideoCodec)>,
         gpu_device: Option<&ID3D11Device>,
     ) -> Result<Self> {
         evidence.verified_rate = None;
         evidence.verified_bitrate_bps = None;
-        let (rate, bitrate) = live.unwrap_or_default();
+        evidence.camera_record_verified = false;
+        let (rate, bitrate, codec) = live.unwrap_or_default();
         let deadline = Deadline::new(Instant::now(), overall, PHASE_BUDGET);
         deadline.remaining(Instant::now()).map_err(unexpected)?;
         let (width, height) = size;
-        let config = GenerationConfig::new(generation, width, height).map_err(unsupported)?;
+        let config = match codec {
+            VideoCodec::H264 => GenerationConfig::new(generation, width, height),
+            VideoCodec::Hevc if gpu_device.is_some() => {
+                GenerationConfig::new_hevc(generation, width, height)
+            }
+            VideoCodec::Hevc => return Err(unsupported("live HEVC requires DXGI NV12 input")),
+        }
+        .map_err(unsupported)?;
         let (w, h) = (u32::from(width), u32::from(height));
         let size = w
             .checked_mul(h)
@@ -207,6 +217,17 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
         };
         let setup = (|| {
             prepare_transform(&this.active.transform, &mut evidence.async_runtime)?;
+            let low_latency = if codec == VideoCodec::Hevc {
+                let attributes = api("HEVC GetAttributes", unsafe {
+                    this.active.transform.GetAttributes()
+                })?;
+                api("set HEVC MF_LOW_LATENCY", unsafe {
+                    attributes.SetUINT32(&MF_LOW_LATENCY, 1)
+                })?;
+                Some(attributes)
+            } else {
+                None
+            };
             if let Some(device) = gpu_device {
                 this.active.gpu = Some(GpuInput::attach(
                     &this.active.transform,
@@ -222,14 +243,24 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
             let verified = &mut evidence.camera_record_verified;
             codec::start_stream_encoder(
                 &mut this,
-                if live.is_some() {
-                    codec::Scenario::LiveH264
-                } else {
-                    codec::Scenario::Default
+                match live {
+                    Some((_, _, VideoCodec::H264)) => codec::Scenario::LiveH264,
+                    Some((_, _, VideoCodec::Hevc)) => codec::Scenario::LiveHevc,
+                    None => codec::Scenario::Default,
                 },
                 clsid,
                 |this| set_camera_record(&this.active.transform),
-                |this| this.negotiate_types(w, h),
+                |this| {
+                    this.negotiate_types(w, h)?;
+                    if let Some(attributes) = low_latency
+                        && api("read HEVC MF_LOW_LATENCY", unsafe {
+                            attributes.GetUINT32(&MF_LOW_LATENCY)
+                        })? != 1
+                    {
+                        return Err(unsupported("MFT did not retain HEVC MF_LOW_LATENCY"));
+                    }
+                    Ok(())
+                },
                 |_, camera| verify_camera_record(camera, cleanup_errors),
                 |this, camera_record_verified| {
                     *verified = camera_record_verified;
@@ -244,10 +275,10 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
             this.close(evidence);
             return Err(error);
         }
-        if rate == ViewRate::Hz60 {
+        if codec == VideoCodec::Hevc || rate == ViewRate::Hz60 {
             evidence.verified_rate = Some(rate);
         }
-        if bitrate != crate::cli::Bitrate::BASELINE {
+        if codec == VideoCodec::Hevc || bitrate != crate::cli::Bitrate::BASELINE {
             evidence.verified_bitrate_bps = Some(bitrate.bits_per_second());
         }
         Ok(this)
@@ -259,6 +290,7 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
             (self.size, w, h),
             self.rate,
             self.bitrate,
+            self.config.codec(),
         )?;
         self.events = Some(events);
         self.input = input;
@@ -283,12 +315,23 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
     }
 
     fn check_type(&self, media: &IMFMediaType, subtype: &GUID) -> Result<()> {
-        VideoType {
+        let video = VideoType {
             width: self.width.into(),
             height: self.height.into(),
             rate: self.rate,
+        };
+        if self.config.codec() == VideoCodec::Hevc {
+            if self.rate == ViewRate::Hz30 {
+                video.check_rate(media)?;
+            }
+            match unsafe { media.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO) } {
+                Ok(ratio) if ratio != 0 && ratio >> 32 == ratio & 0xffff_ffff => (),
+                Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => (),
+                Ok(_) => return Err(unsupported("MFT changed HEVC pixel aspect ratio")),
+                Err(error) => return api("read HEVC pixel aspect ratio", Err(error)),
+            }
         }
-        .check(media, subtype)
+        video.check(media, subtype)
     }
 }
 
@@ -299,15 +342,17 @@ struct VideoType {
 }
 
 impl VideoType {
+    fn check_rate(&self, media: &IMFMediaType) -> Result<()> {
+        let packed = api("read negotiated MF_MT_FRAME_RATE", unsafe {
+            media.GetUINT64(&MF_MT_FRAME_RATE)
+        })?;
+        stream::check_frame_rate(self.rate, packed).map_err(unsupported)
+    }
+
     fn check(&self, media: &IMFMediaType, subtype: &GUID) -> Result<()> {
-        // The new mode must not degrade to 30 Hz at negotiation or after
-        // the MFT publishes its output type. Legacy probes did not require
-        // a rate attribute to survive negotiation.
+        // Legacy 30 Hz H.264 probes did not require this attribute to survive.
         if self.rate == ViewRate::Hz60 {
-            let packed = api("read negotiated MF_MT_FRAME_RATE", unsafe {
-                media.GetUINT64(&MF_MT_FRAME_RATE)
-            })?;
-            stream::check_frame_rate(self.rate, packed).map_err(unsupported)?;
+            self.check_rate(media)?;
         }
         let expected_size = (u64::from(self.width) << 32) | u64::from(self.height);
         if api("MF_MT_MAJOR_TYPE", unsafe {
@@ -358,10 +403,19 @@ impl HardwareEncoder<'_, '_> {
         let output = api("GetOutputCurrentType", unsafe {
             self.active.transform.GetOutputCurrentType(self.output)
         })?;
-        self.check_type(&output, &MFVideoFormat_H264)?;
-        // Preserve the proven default. For a quality override, require the
-        // selected MFT to retain it on negotiation and subsequent type changes.
-        if self.bitrate != crate::cli::Bitrate::BASELINE {
+        let codec = self.config.codec();
+        let (subtype, profile) = output_format(codec);
+        self.check_type(&output, &subtype)?;
+        if codec == VideoCodec::Hevc
+            && api("negotiated HEVC profile", unsafe {
+                output.GetUINT32(&MF_MT_MPEG2_PROFILE)
+            })? != profile
+        {
+            return Err(unsupported(
+                "hardware encoder did not retain HEVC Main 8-bit",
+            ));
+        }
+        if codec == VideoCodec::Hevc || self.bitrate != crate::cli::Bitrate::BASELINE {
             let actual = api("negotiated MF_MT_AVG_BITRATE", unsafe {
                 output.GetUINT32(&MF_MT_AVG_BITRATE)
             })?;
@@ -369,8 +423,19 @@ impl HardwareEncoder<'_, '_> {
                 return Err(unsupported("hardware encoder changed requested bitrate"));
             }
         }
-        if let Some(header) = header_from_type(&output)? {
-            self.config.update_header(header).map_err(unsupported)?;
+        match codec {
+            VideoCodec::H264 => {
+                if let Some(header) = header_from_type(&output)? {
+                    self.config.update_header(header).map_err(unsupported)?;
+                }
+            }
+            VideoCodec::Hevc => {
+                if let Some(header) = raw_header(&output)? {
+                    self.config
+                        .update_hevc_header(&header)
+                        .map_err(unsupported)?;
+                }
+            }
         }
         Ok(())
     }
@@ -569,8 +634,10 @@ impl HardwareEncoder<'_, '_> {
         {
             let _permit = admit_submission()?;
             let start = Instant::now();
-            api("ProcessInput(NeedInput NV12)", unsafe {
-                self.active.transform.ProcessInput(self.input, &input, 0)
+            let transform = &self.active.transform;
+            // SAFETY: the owned NV12 sample remains live through ProcessInput.
+            exact("ProcessInput(NeedInput NV12)", unsafe {
+                (transform.vtable().ProcessInput)(transform.as_raw(), self.input, input.as_raw(), 0)
             })?;
             evidence.last_input = Some((start, Instant::now()));
         }
@@ -594,7 +661,7 @@ impl HardwareEncoder<'_, '_> {
             output_event(
                 &self.active.transform,
                 self.output,
-                stream::MAX_SOURCE_BYTES,
+                stream::max_source_bytes(self.config.codec()),
                 true,
             )?
         };
@@ -610,6 +677,14 @@ impl HardwareEncoder<'_, '_> {
         self.flow
             .check_output((time, duration))
             .map_err(unsupported)?;
+        if self.config.codec() == VideoCodec::Hevc {
+            match unsafe { sample.GetUINT64(&MFSampleExtension_DecodeTimestamp) } {
+                Ok(dts) if dts == time as u64 => (),
+                Ok(_) => return Err(unsupported("HEVC output DTS differs from input PTS").into()),
+                Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => (),
+                Err(error) => api("read HEVC output DTS", Err(error))?,
+            }
+        }
         let clean = match unsafe { sample.GetUINT32(&MFSampleExtension_CleanPoint) } {
             Ok(value) => Some(value != 0),
             Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => None,
@@ -617,7 +692,7 @@ impl HardwareEncoder<'_, '_> {
         };
         match unsafe { sample.GetUINT32(&MFSampleExtension_Discontinuity) } {
             Ok(value) if value != 0 && sequence != 0 => {
-                return Err(unsupported("H.264 output discontinuity within generation").into());
+                return Err(unsupported("encoder output discontinuity within generation").into());
             }
             Ok(_) => (),
             Err(error) if error.code() == MF_E_ATTRIBUTENOTFOUND => (),
@@ -625,7 +700,7 @@ impl HardwareEncoder<'_, '_> {
         }
         self.refresh_output_type()?;
         let len = preflight_output_sample(sample, |bytes| {
-            stream::validate_source_size(bytes)
+            stream::validate_source_size(self.config.codec(), bytes)
                 .map_err(|error| unsupported(&format!("IMFSample.GetTotalLength: {error}")))
         })?;
         let bytes = copy_output_sample(sample, len, &mut evidence.cleanup_errors)?;
@@ -790,7 +865,7 @@ impl<'a, 'owner> HardwareEncoder<'a, 'owner> {
         let eligible = (INITIAL_GENERATION + 1..=LAST_VIEW_GENERATION).contains(&generation)
             && generation == self.owner.stream_generation;
         let size = (self.width, self.height);
-        let settings = (self.rate, self.bitrate);
+        let settings = (self.rate, self.bitrate, self.config.codec());
         let closed = self.discard(
             eligible,
             recovery.deadline().min(Instant::now() + PHASE_BUDGET),
@@ -972,15 +1047,24 @@ pub(in crate::windows_probe) fn measure_output(
     sequence: u64,
     stamp: Stamp,
     produced: &Produced,
-) -> Result<usize> {
+) -> Result<(bool, usize)> {
+    let codec = report
+        .live_view
+        .as_ref()
+        .map_or(VideoCodec::H264, |live| live.codec);
     let owned = match produced {
         Produced::Bootstrap { config, first } if sequence == 0 => {
             let config = config.record().map_err(unexpected)?;
-            if config.meta().generation != generation {
-                return Err(unexpected("bootstrap config generation mismatch"));
+            if config.meta().generation != generation || config.codec() != codec {
+                return Err(unexpected("bootstrap config generation or codec mismatch"));
             }
-            report.h264_sps_bytes = vec![config.sps().len()];
-            report.h264_pps_bytes = vec![config.pps().len()];
+            if let Some(vps) = config.vps() {
+                report.hevc_parameter_set_bytes =
+                    Some([vps.len(), config.sps().len(), config.pps().len()]);
+            } else {
+                report.h264_sps_bytes = vec![config.sps().len()];
+                report.h264_pps_bytes = vec![config.pps().len()];
+            }
             if let Some(stream) = &mut report.synthetic_stream {
                 stream.bootstraps += 1;
             }
@@ -991,7 +1075,8 @@ pub(in crate::windows_probe) fn measure_output(
     };
     let au = owned.record().map_err(unexpected)?;
     let meta = au.meta();
-    if meta.generation != generation
+    if au.codec() != codec
+        || meta.generation != generation
         || meta.sequence != sequence
         || meta.capture_us != stamp.capture_us
         || meta.duration_us != stamp.duration_us
@@ -1002,9 +1087,12 @@ pub(in crate::windows_probe) fn measure_output(
         ));
     }
     report.encoded_samples += 1;
-    report.validated_h264_samples += 1;
+    match codec {
+        VideoCodec::H264 => report.validated_h264_samples += 1,
+        VideoCodec::Hevc => report.validated_hevc_samples += 1,
+    }
     report.encoded_bytes += au.avcc().len() as u64;
-    Ok(au.avcc().len())
+    Ok((meta.keyframe, au.avcc().len()))
 }
 
 fn run_probe(

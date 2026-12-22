@@ -471,9 +471,16 @@ pub fn validate_need_input_stream(
     match advertised_id {
         Some(id) if id == negotiated_id => Ok(()),
         Some(_) => Err("NeedInput stream ID mismatch"),
-        // The Surface's Qualcomm H.264 transform omitted the required ID.
-        // Route only to the uniquely negotiated input of that exact MFT.
-        None if input_count == 1 && encoder_clsid == SURFACE_QUALCOMM_H264_CLSID => Ok(()),
+        // The Surface Qualcomm family can omit the required ID. Only the
+        // uniquely negotiated input of a known hardware transform is safe.
+        None if input_count == 1
+            && matches!(
+                encoder_clsid,
+                SURFACE_QUALCOMM_H264_CLSID | SURFACE_QUALCOMM_HEVC_CLSID
+            ) =>
+        {
+            Ok(())
+        }
         None => Err("NeedInput missing required input stream ID"),
     }
 }
@@ -512,6 +519,7 @@ pub fn validate_camera_record_readback(value: CameraRecordReadback) -> Result<()
 pub enum Scenario {
     Default,
     LiveH264,
+    LiveHevc,
     Benchmark(union_core::codec_bench::Codec),
 }
 
@@ -521,7 +529,9 @@ impl Scenario {
         match self {
             Self::Default => false,
             Self::LiveH264 | Self::Benchmark(Codec::H264) => clsid == SURFACE_QUALCOMM_H264_CLSID,
-            Self::Benchmark(Codec::Hevc | Codec::Main10) => clsid == SURFACE_QUALCOMM_HEVC_CLSID,
+            Self::LiveHevc | Self::Benchmark(Codec::Hevc | Codec::Main10) => {
+                clsid == SURFACE_QUALCOMM_HEVC_CLSID
+            }
         }
     }
 }
@@ -767,6 +777,19 @@ mod tests {
             assert!(surface.steps.ends_with(&["GetValue", "VariantClear"]));
             assert_eq!(surface.streaming, None);
         }
+    }
+
+    #[test]
+    fn live_hevc_scenario_and_missing_input_id_require_exact_hardware() {
+        let id = SURFACE_QUALCOMM_HEVC_CLSID;
+        let mut mft = CameraRecordDouble::default();
+        mft.start(Scenario::LiveHevc, id).unwrap();
+        assert_eq!(mft.streaming, Some(true));
+        assert!(!Scenario::LiveHevc.camera_record(SURFACE_QUALCOMM_H264_CLSID));
+        assert!(validate_need_input_stream(id, 1, 7, None).is_ok());
+        assert!(validate_need_input_stream(id, 2, 7, None).is_err());
+        assert!(validate_need_input_stream(id ^ 1, 1, 7, None).is_err());
+        assert!(validate_need_input_stream(id, 1, 7, Some(8)).is_err());
     }
 
     const SURFACE_QCOM_H264: u128 = 0x7790_EE16_08E3_426D_AADA_F967_7430_8EA1;
