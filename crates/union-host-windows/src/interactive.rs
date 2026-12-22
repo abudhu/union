@@ -146,8 +146,14 @@ fn modifier(input: HeldInput) -> bool {
     )
 }
 
+fn control(input: HeldInput) -> bool {
+    matches!(input, HeldInput::Key(Key { scan: 0x1d, .. }))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Record {
+    /// A request to the shell, not an INPUT record. It owes no release.
+    Start,
     Move(NormalizedPointer),
     Wheel {
         at: NormalizedPointer,
@@ -244,6 +250,10 @@ const V: HeldInput = HeldInput::Key(Key {
     scan: 0x2f,
     extended: false,
 });
+const ESCAPE: HeldInput = HeldInput::Key(Key {
+    scan: 0x01,
+    extended: false,
+});
 
 /// Repeats share a physical press. In particular, a refused V down must
 /// never become an ordinary V when Control is released or a copy arrives.
@@ -285,8 +295,14 @@ impl PastePress {
 struct Ledger {
     // Unique, in press order, bounded by the allowed scans and five buttons.
     held: Vec<HeldInput>,
+    // Released, but Windows may have dropped the up. Unique, same bound.
+    released: Vec<HeldInput>,
+    repeated: u64,
     packet: Option<u16>,
     pointer: Option<NormalizedPointer>,
+    // The physical Escape that requested Start has not come up yet.
+    starting: bool,
+    starts: u64,
     inserted: u64,
     cleaned: u64,
 }
@@ -298,6 +314,47 @@ impl Ledger {
             self.cleaned,
             self.held.len() + usize::from(self.packet.is_some()),
         )
+    }
+
+    /// Releases repeated, and those Windows has not been seen to apply.
+    fn releases(&self) -> (u64, usize) {
+        (self.repeated, self.released.len())
+    }
+
+    fn note_release(&mut self, input: HeldInput) {
+        if !self.released.contains(&input) {
+            self.released.push(input);
+        }
+    }
+
+    /// Settle releases once input and key state are both usable. Never
+    /// repeats a press, and touches only inputs this session released.
+    fn confirm(
+        &mut self,
+        reachable: impl Fn() -> bool,
+        down: impl Fn(HeldInput) -> bool,
+        mut insert: impl FnMut(Record) -> bool,
+    ) {
+        if self.released.is_empty() || !reachable() {
+            return;
+        }
+        for &input in &self.released {
+            if down(input) {
+                if !insert(Record::Physical {
+                    input,
+                    down: false,
+                    repeat: false,
+                    at: None,
+                }) {
+                    return;
+                }
+                self.repeated += 1;
+            }
+        }
+        // Focus can move during the pass, so both samples must agree.
+        if reachable() {
+            self.released.clear();
+        }
     }
 
     fn apply_guarded(
@@ -330,22 +387,33 @@ impl Ledger {
         layout: Layout,
         mut insert: impl FnMut(Record) -> bool,
     ) -> bool {
+        // The viewer precedes every button/wheel event with its own point.
+        // Anchor the action in the same native record, never at an arbitrary
+        // current cursor position, and never reuse a previous action's point.
+        let pointer = self.pointer.take();
+        // Windows' own Start shortcut. Injected, it never reaches the shell
+        // while an elevated window has focus. Request Start once instead;
+        // the rest of that press must not arrive as an Escape and close it.
+        if self.starting && matches!(event, InputEvent::Down(ESCAPE) | InputEvent::Up(ESCAPE)) {
+            self.starting = event == InputEvent::Down(ESCAPE);
+            return true;
+        }
+        if event == InputEvent::Down(ESCAPE)
+            && !self.held.is_empty()
+            && self.held.iter().copied().all(control)
+        {
+            self.starting = insert(Record::Start);
+            self.starts += u64::from(self.starting);
+            return self.starting;
+        }
         let mut send = |record| {
             let accepted = insert(record);
             self.inserted += u64::from(accepted);
             accepted
         };
-        // The viewer precedes every button/wheel event with its own point.
-        // Anchor the action in the same native record, never at an arbitrary
-        // current cursor position, and never reuse a previous action's point.
-        let pointer = self.pointer.take();
         let event = match event {
             InputEvent::Paste(_) => {
-                if !self
-                    .held
-                    .iter()
-                    .any(|key| matches!(key, HeldInput::Key(Key { scan: 0x1d, .. })))
-                {
+                if !self.held.iter().copied().any(control) {
                     return true;
                 }
                 InputEvent::Down(V)
@@ -380,11 +448,16 @@ impl Ledger {
                 if held.is_none() {
                     // Do not allocate between an accepted down and recording it.
                     self.held.reserve(1);
+                } else if !down {
+                    self.released.reserve(1);
                 }
+                // A key still down only because its up was lost is ours, not
+                // a local hold that must refuse this press.
+                let ours = repeat || self.released.contains(&input);
                 if !send(Record::Physical {
                     input,
                     down,
-                    repeat,
+                    repeat: ours,
                     at,
                 }) {
                     return false;
@@ -392,9 +465,11 @@ impl Ledger {
                 if let Some(index) = held {
                     if !down {
                         self.held.remove(index);
+                        self.note_release(input);
                     }
                 } else {
                     self.held.push(input);
+                    self.released.retain(|&released| released != input);
                 }
             }
             InputEvent::Text(ch) => {
@@ -437,6 +512,8 @@ impl Ledger {
 
     fn release(&mut self, mut insert: impl FnMut(Record) -> bool) -> bool {
         self.pointer = None;
+        self.starting = false;
+        self.released.reserve(self.held.len());
         if let Some(unit) = self.packet
             && insert(Record::Unicode { unit, down: false })
         {
@@ -457,6 +534,7 @@ impl Ledger {
                     })
                 {
                     self.held.remove(index);
+                    self.note_release(input);
                     self.cleaned += 1;
                 }
             }

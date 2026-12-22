@@ -106,6 +106,167 @@ fn stamped_paste_requires_held_control_and_owes_one_physical_v_up() {
 }
 
 #[test]
+fn control_escape_requests_start_once_and_never_leaks_a_bare_escape() {
+    let mut ledger = Ledger::default();
+    let mut records = Vec::new();
+    for event in [
+        InputEvent::Down(CTRL),
+        InputEvent::Down(ESCAPE),
+        InputEvent::Down(ESCAPE),
+        InputEvent::Up(CTRL),
+        // Still the same physical press. A literal Escape would close Start.
+        InputEvent::Down(ESCAPE),
+        InputEvent::Up(ESCAPE),
+        InputEvent::Down(ESCAPE),
+        InputEvent::Up(ESCAPE),
+    ] {
+        assert!(ledger.apply(event, LAYOUT, |record| {
+            records.push(record);
+            true
+        }));
+    }
+    let down = |input| Record::Physical {
+        input,
+        down: true,
+        repeat: false,
+        at: None,
+    };
+    assert_eq!(
+        records,
+        [
+            down(CTRL),
+            Record::Start,
+            up(CTRL),
+            down(ESCAPE),
+            up(ESCAPE)
+        ]
+    );
+    assert_eq!(ledger.starts, 1);
+    assert_eq!(ledger.counts(), (4, 0, 0), "Start is not an INPUT record");
+}
+
+#[test]
+fn only_a_fresh_escape_with_control_alone_requests_start() {
+    let shift = HeldInput::Key(Key {
+        scan: 0x2a,
+        extended: false,
+    });
+    for held in [
+        vec![],
+        vec![CTRL, shift],
+        vec![CTRL, KEY],
+        vec![CTRL, BUTTON],
+        vec![ESCAPE, CTRL],
+    ] {
+        let mut ledger = Ledger {
+            held,
+            ..Ledger::default()
+        };
+        assert!(ledger.apply(InputEvent::Down(ESCAPE), LAYOUT, |record| {
+            matches!(record, Record::Physical { input: ESCAPE, .. })
+        }));
+        assert_eq!(ledger.starts, 0);
+    }
+}
+
+#[test]
+fn refused_or_released_start_owes_nothing_and_does_not_swallow_the_next_escape() {
+    for outcome in [Delivery::Suspended, Delivery::Failed, Delivery::Accepted] {
+        let mut ledger = Ledger::default();
+        assert!(ledger.apply(InputEvent::Down(CTRL), LAYOUT, |_| true));
+        assert_eq!(
+            ledger.apply_guarded(InputEvent::Down(ESCAPE), LAYOUT, |_| outcome),
+            outcome
+        );
+        assert_eq!(ledger.starts, u64::from(outcome == Delivery::Accepted));
+        assert!(ledger.release(|record| record == up(CTRL)));
+        assert_eq!(ledger.counts(), (1, 1, 0));
+        assert!(ledger.apply(InputEvent::Down(ESCAPE), LAYOUT, |record| {
+            matches!(record, Record::Physical { input: ESCAPE, .. })
+        }));
+        assert_eq!(ledger.counts(), (2, 1, 1), "a real press, not swallowed");
+    }
+}
+
+#[test]
+fn release_lost_to_an_elevated_window_is_repeated_once_when_input_works_again() {
+    for by_lease in [false, true] {
+        let mut ledger = Ledger::default();
+        for input in [KEY, CTRL] {
+            assert!(ledger.apply(InputEvent::Down(input), LAYOUT, |_| true));
+        }
+        // Windows accepts these ups and drops them.
+        if by_lease {
+            assert!(ledger.release(|_| true));
+        } else {
+            for input in [KEY, CTRL] {
+                assert!(ledger.apply(InputEvent::Up(input), LAYOUT, |_| true));
+            }
+        }
+        assert_eq!(ledger.releases(), (0, 2));
+        let counts = ledger.counts();
+        // Key state is not evidence while the elevated window has focus.
+        ledger.confirm(|| false, |_| panic!("unreadable"), |_| panic!("dropped"));
+        assert_eq!(ledger.releases(), (0, 2));
+        let mut sent = Vec::new();
+        ledger.confirm(
+            || true,
+            |input| input == CTRL,
+            |record| {
+                sent.push(record);
+                true
+            },
+        );
+        assert_eq!(sent, [up(CTRL)], "never repeat a release Windows applied");
+        assert_eq!(ledger.releases(), (1, 0));
+        assert_eq!(ledger.counts(), counts);
+        // A local press of the same key afterwards is not ours to release.
+        ledger.confirm(|| true, |_| true, |_| panic!("already settled"));
+    }
+}
+
+// The host refuses a fresh press of a key that already reads as down, except
+// for a repeat. Our own lost release must not look like someone else's hold.
+#[test]
+fn a_press_over_our_own_lost_release_is_not_treated_as_a_local_hold() {
+    let press = |ledger: &mut Ledger, expected| {
+        assert!(ledger.apply(InputEvent::Down(CTRL), LAYOUT, |record| {
+            matches!(record, Record::Physical { down: true, repeat, .. } if repeat == expected)
+        }));
+    };
+    let mut ledger = Ledger::default();
+    press(&mut ledger, false);
+    assert!(ledger.apply(InputEvent::Up(CTRL), LAYOUT, |_| true));
+    press(&mut ledger, true);
+    assert_eq!(ledger.counts(), (3, 0, 1));
+    // Once settled, a down belongs to someone else again.
+    assert!(ledger.apply(InputEvent::Up(CTRL), LAYOUT, |_| true));
+    ledger.confirm(|| true, |_| false, |_| panic!("observed up"));
+    press(&mut ledger, false);
+}
+
+#[test]
+fn unconfirmed_release_survives_lost_focus_or_refusal_but_not_a_new_press() {
+    let mut ledger = Ledger::default();
+    for event in [InputEvent::Down(CTRL), InputEvent::Up(CTRL)] {
+        assert!(ledger.apply(event, LAYOUT, |_| true));
+    }
+    let reachable = std::cell::Cell::new(true);
+    ledger.confirm(
+        || reachable.replace(false),
+        |_| false,
+        |_| panic!("observed up"),
+    );
+    assert_eq!(ledger.releases(), (0, 1), "focus moved during the check");
+    ledger.confirm(|| true, |_| true, |_| false);
+    assert_eq!(ledger.releases(), (0, 1), "refused");
+    assert!(ledger.apply(InputEvent::Down(CTRL), LAYOUT, |_| true));
+    assert_eq!(ledger.releases(), (0, 0));
+    ledger.confirm(|| true, |_| true, |_| panic!("the new press is held"));
+    assert_eq!(ledger.counts().2, 1);
+}
+
+#[test]
 fn desktop_switch_allows_only_clean_custody_and_requires_new_layout_proof() {
     let mut ledger = Ledger::default();
     assert!(ledger.apply(POINT, LAYOUT, |_| true));

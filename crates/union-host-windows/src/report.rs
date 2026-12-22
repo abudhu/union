@@ -311,6 +311,16 @@ pub struct InputReport {
     pub desktop_returns: u64,
     #[serde(default)]
     pub inserted_after_return: u64,
+    /// Control-Escape requests for Start, not proof that it opened.
+    #[serde(default)]
+    pub start_requests: u64,
+    /// Key or button ups sent again after Windows dropped the first.
+    #[serde(default)]
+    pub repeated_releases: u64,
+    /// Ups never confirmed, usually because an elevated window had focus.
+    /// Windows can still hold these inputs down.
+    #[serde(default)]
+    pub unconfirmed_releases: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_effects: Option<ReturnEffects>,
 }
@@ -1315,6 +1325,9 @@ mod tests {
             desktop_pauses: 0,
             desktop_returns: 0,
             inserted_after_return: 0,
+            start_requests: 0,
+            repeated_releases: 0,
+            unconfirmed_releases: 0,
             return_effects: None,
         });
         r
@@ -1582,6 +1595,9 @@ mod tests {
             desktop_pauses: 0,
             desktop_returns: 0,
             inserted_after_return: 0,
+            start_requests: 0,
+            repeated_releases: 0,
+            unconfirmed_releases: 0,
             return_effects: None,
         });
         assert_eq!(r.exit_code(), 1, "video success cannot hide a stuck key");

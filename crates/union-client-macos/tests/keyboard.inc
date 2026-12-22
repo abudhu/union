@@ -117,6 +117,15 @@ static void test_union_keyboard(void) {
           "releasing Control first does not lose the shortcut's physical up");
 
     calls = 0;
+    [view routeKey:test_key(NSEventTypeFlagsChanged, kVK_RightControl, control, NO)];
+    check([view routeKey:test_key(NSEventTypeKeyDown, kVK_Escape, control, NO)] &&
+          calls == 2 && last.kind == 1 && last.code == kVK_Escape && last.mods == 8 && view.acceptingKeys,
+          "Control-Escape reaches Windows as its Start shortcut, unlike the local pause chord");
+    [view routeKey:test_key(NSEventTypeKeyUp, kVK_Escape, control, NO)];
+    [view routeKey:test_key(NSEventTypeFlagsChanged, kVK_RightControl, 0, NO)];
+    check(calls == 4 && last.kind == 2 && [view idleForHover], "the shortcut leaves no local key behind");
+
+    calls = 0;
     [view routeKey:test_key(NSEventTypeKeyDown, kVK_Delete, 0, NO)];
     check(calls == 1 && last.kind == 1 && last.code == kVK_Delete, "ordinary Backspace is physical");
     check(![view routeKey:test_key(NSEventTypeKeyDown, kVK_ANSI_W, NSEventModifierFlagCommand, NO)] &&

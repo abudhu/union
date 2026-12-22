@@ -159,7 +159,9 @@ fresh picture appears, move the mouse inside the already focused picture
 or click once to request control. A stationary pointer never resumes input.
 If focus changed, move out and back in. Wait for green before clicking or
 typing. The old grant cannot resume automatically. Test with an ordinary
-window such as Notepad; an elevated app can reject ordinary Windows input.
+window such as Notepad. While an elevated app has focus, Windows ignores
+all input from Union. Press **Control–Escape** on the Mac to open Start,
+then select an ordinary window. Union still cannot control the elevated app.
 The trial report separates requests, grants and input frames sent after
 the last desktop pause. Compare with Windows `inserted_after_return`;
 insertion is not proof that a particular app received an event.
@@ -351,10 +353,11 @@ Fit, Command–2 for Pixel Perfect and Command–3 for Sharper Fit):
   request control instead. That click and its double-click continuation
   stay local. **Green means control is granted**, not that the foreground
   app received input. **Red with a prohibited pointer** means repeated
-  Windows cursor samples did not match. Input is still sent. Stop typing,
-  check the Surface and select an ordinary window there if an elevated app
-  has focus. This warning cannot identify elevation and may also follow local
-  mouse movement. After Control–Option–Escape,
+  Windows cursor samples did not match. Input is still sent. Stop typing.
+  If an elevated app has focus, press **Control–Escape** to open Start and
+  select an ordinary window. This recovery is new and not yet verified on
+  the Surface. The warning cannot identify elevation and may also follow
+  local mouse movement. After Control–Option–Escape,
   leave and re-enter or choose **Resume Control on Next Move** and move over
   the picture within five seconds with all buttons and modifiers released.
 - **Union → Toggle Window Chrome** changes between bordered and borderless.
@@ -522,6 +525,10 @@ not UAC prompts. Windows `live_view.input.desktop_pauses` and
 the Mac had no grant. **Hover waits canceled** counts interrupted automatic
 recovery attempts; **Grant timeouts** counts initial grant responses that
 missed the local deadline, not missed heartbeat renewals.
+Windows `start_requests` counts Control–Escape requests, not proof that
+Start opened. `repeated_releases` counts keys or buttons Windows still held
+after ignoring the first release. Nonzero `unconfirmed_releases` means a key
+may still be down on Windows; press and release it there.
 **Focus losses** counts key-window resignations while the Mac owned the
 picture or was waiting to renew control. It excludes normal handoffs and
 does not identify why focus changed. **Picture waits** counts neutral hovers

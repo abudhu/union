@@ -55,9 +55,9 @@ struct SessionRequest {
         guard access == .control else {
             return "Windows admitted this session. Keyboard and mouse input stay on this Mac. Clipboard off."
         }
-        var input = "Wait for green in the viewer. It means Windows granted control, not that an app received input. If an elevated app blocks input, select a regular window on Windows."
+        var input = "Wait for green in the viewer. It means Windows granted control, not that an app received input. If an elevated app blocks input, press Control–Escape for Start, then select a regular window."
         if build == .desktop {
-            input += "\nRed border: Windows pointer position is unconfirmed. Input is still sent. Stop typing and check the Surface."
+            input += "\nRed border: Windows pointer position is unconfirmed. Input is still sent. Stop typing. Try Control–Escape, then check the Surface."
         }
         guard let clipboard else {
             return input + "\nClipboard off. Control–Option–Escape pauses input." + build.reconnectNotice

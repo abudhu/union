@@ -647,8 +647,15 @@ async fn session(
             .as_ref()
             .map(crate::interactive::Desktop::counts)
             .unwrap_or_default();
+        let (repeated_releases, unconfirmed_releases) = input
+            .desktop
+            .as_ref()
+            .map(crate::interactive::Desktop::releases)
+            .unwrap_or_default();
         let epoch = live.desktop_epoch();
         summary.input = Some(InputReport {
+            repeated_releases,
+            unconfirmed_releases,
             inserted,
             cleanup_inserted,
             unresolved,
@@ -656,6 +663,7 @@ async fn session(
             desktop_pauses: epoch.div_ceil(2),
             desktop_returns: epoch / 2,
             return_effects: input.desktop.as_ref().and_then(|d| d.return_effects(epoch)),
+            start_requests: input.desktop.as_ref().map_or(0, |d| d.start_requests()),
             inserted_after_return: input
                 .return_baseline
                 .filter(|&(current, _)| epoch == current)

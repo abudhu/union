@@ -29,6 +29,13 @@ use windows::Win32::{
 #[path = "../ordinary.rs"]
 mod ordinary;
 pub(crate) use ordinary::ordinary_process;
+#[path = "foreground.rs"]
+mod foreground;
+#[path = "start.rs"]
+mod start;
+
+// Bounds a repeated release between leases, where no lease cutoff applies.
+const CONFIRM_LIMIT: std::time::Duration = std::time::Duration::from_millis(100);
 
 struct DpiScope(DPI_AWARENESS_CONTEXT);
 
@@ -158,8 +165,9 @@ fn mouse(at: Option<NormalizedPointer>, flags: MOUSE_EVENT_FLAGS, data: u32) -> 
     }
 }
 
-fn encode(record: Record) -> INPUT {
-    match record {
+fn encode(record: Record) -> Option<INPUT> {
+    Some(match record {
+        Record::Start => return None,
         Record::Move(at) => mouse(Some(at), MOUSE_EVENT_FLAGS::default(), 0),
         Record::Wheel {
             at,
@@ -201,7 +209,7 @@ fn encode(record: Record) -> INPUT {
             };
             mouse(at, if down { press } else { release }, u32::from(data))
         }
-    }
+    })
 }
 
 struct Guard<'a> {
@@ -268,10 +276,14 @@ impl Guard<'_> {
         {
             return Delivery::Failed;
         }
-        // SAFETY: one initialized INPUT with its exact ABI size. These guards
-        // are observations, not an OS fence. SendInput is desktop-wide, not
-        // HWND-scoped, and its return count proves insertion only.
-        if unsafe { SendInput(&[input], size_of::<INPUT>() as i32) } == 1 {
+        let accepted = match input {
+            // SAFETY: one initialized INPUT with its exact ABI size. These guards
+            // are observations, not an OS fence. SendInput is desktop-wide, not
+            // HWND-scoped, and its return count proves insertion only.
+            Some(input) => (unsafe { SendInput(&[input], size_of::<INPUT>() as i32) }) == 1,
+            None => start::open(),
+        };
+        if accepted {
             if !cleanup {
                 self.probe.inserted(record);
             }
@@ -333,6 +345,29 @@ impl<'a> Desktop<'a> {
         self.ledger.counts()
     }
 
+    pub(crate) fn start_requests(&self) -> u64 {
+        self.ledger.starts
+    }
+
+    pub(crate) fn releases(&self) -> (u64, usize) {
+        self.ledger.releases()
+    }
+
+    // Windows drops an up inserted while an elevated window has focus, and
+    // the key then stays down for ordinary windows. Repeat it when it lands.
+    // Cleanup, so like any other up it may follow the end of a lease.
+    fn confirm_releases(&mut self) {
+        let Self { guard, ledger, .. } = self;
+        let (admission, epoch) = (guard.admission, guard.epoch);
+        let cutoff = Instant::now() + CONFIRM_LIMIT;
+        let current = || !admission.desktop_blocked(Some(epoch));
+        ledger.confirm(
+            foreground::accepts_input,
+            |input| !available(input),
+            |record| guard.insert(record, Some((cutoff, &current))) == Delivery::Accepted,
+        );
+    }
+
     pub(crate) fn pointer_unconfirmed(&self) -> bool {
         self.guard.probe.unconfirmed()
     }
@@ -362,6 +397,7 @@ impl<'a> Desktop<'a> {
                     unsafe { GetCursorPos(&mut point) }.ok()?;
                     Some((point.x, point.y))
                 });
+            self.confirm_releases();
         }
         self.guard.access.settle(outcome, &mut self.ledger)
     }
@@ -411,6 +447,8 @@ impl<'a> Desktop<'a> {
                 .release(|record| self.guard.insert(record, None) == Delivery::Accepted);
             if self.cleanup_failed {
                 self.guard.access.settle(Delivery::Failed, &mut self.ledger);
+            } else if self.guard.access == Access::Ready {
+                self.confirm_releases();
             }
         }
         !self.cleanup_failed
