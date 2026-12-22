@@ -22,11 +22,19 @@ fn drag_copy_offscreen_appkit_adapters() {
 }
 
 #[test]
-fn drag_gate_macos_build_and_check_map_without_window() {
+fn drag_gate_macos_build_and_check_map_and_fixture_paths_without_window() {
     let executable = compile("tests/drag/live.m", "union-drag-gate-macos");
     assert!(
-        std::process::Command::new(executable)
+        std::process::Command::new(&executable)
             .arg("--check-map")
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new(executable)
+            .arg("--check-fixture-paths")
+            .arg(std::env::temp_dir())
             .status()
             .unwrap()
             .success()

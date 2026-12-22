@@ -1,6 +1,7 @@
 // Standalone operator opt-in, not compiled into Union.app.
 #import "../../native/drag.m"
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +30,58 @@ static BOOL empty(NSURL *folder) {
                                                         includingPropertiesForKeys:nil options:0 error:NULL];
     // Finder may leave its view settings in this disposable folder.
     return items && (items.count == 0 || (items.count == 1 && [items.firstObject.lastPathComponent isEqualToString:@".DS_Store"]));
+}
+
+// Normalize only the two macOS system spellings of a local path. Never resolve
+// a dragged URL through arbitrary links or open a file chosen by the peer.
+static NSString *fixturePath(NSURL *url) {
+    if (!url.isFileURL || (url.host.length && ![url.host isEqualToString:@"localhost"]) ||
+        ![url.path hasPrefix:@"/"]) return nil;
+    NSString *path = url.path;
+    if ([path hasPrefix:@"/var/"] || [path hasPrefix:@"/tmp/"])
+        path = [@"/private" stringByAppendingString:path];
+    return path.precomposedStringWithCanonicalMapping;
+}
+
+static BOOL exactFixtureURL(NSURL *url, NSURL *expected) {
+    NSString *path = fixturePath(url);
+    return path && [path isEqualToString:fixturePath(expected)];
+}
+
+// Resolve only paths constructed inside the probe's private fixture. Compare
+// back to the known spelling to reject replaced ancestor directories as well
+// as replaced leaf links.
+static NSURL *canonicalLocalDirectory(NSURL *directory) {
+    char path[PATH_MAX];
+    struct statfs volume;
+    if (!directory || !realpath(directory.fileSystemRepresentation, path) ||
+        statfs(path, &volume) || !(volume.f_flags & MNT_LOCAL)) return nil;
+    return [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+}
+
+static BOOL fixtureNode(NSURL *url, mode_t type) {
+    struct stat st;
+    struct statfs volume;
+    char path[PATH_MAX];
+    if (!fixturePath(url) || lstat(url.fileSystemRepresentation, &st) ||
+        (st.st_mode & S_IFMT) != type || !realpath(url.fileSystemRepresentation, path) ||
+        statfs(path, &volume) || !(volume.f_flags & MNT_LOCAL)) return NO;
+    NSURL *resolved = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:type == S_IFDIR relativeToURL:nil];
+    return exactFixtureURL(url, resolved);
+}
+
+static BOOL fixtureRoots(NSArray<NSURL *> *expected) {
+    return expected.count == 2 && fixtureNode(expected[0], S_IFREG) && fixtureNode(expected[1], S_IFDIR);
+}
+
+static BOOL matchesFixture(NSArray<NSURL *> *offered, NSArray<NSURL *> *expected) {
+    if (offered.count != 2 || !fixtureRoots(expected)) return NO;
+    return (exactFixtureURL(offered[0], expected[0]) && exactFixtureURL(offered[1], expected[1])) ||
+        (exactFixtureURL(offered[0], expected[1]) && exactFixtureURL(offered[1], expected[0]));
+}
+
+static BOOL promiseDestination(NSURL *url, NSURL *expected, NSURL *directory) {
+    return expected && exactFixtureURL(url, expected) && fixtureNode(directory, S_IFDIR);
 }
 
 // Synthetic 640x360 surface, aspect fitted inside an explicit local test view.
@@ -85,8 +138,7 @@ static BOOL map(NSRect image, NSPoint local, int *x, int *y) {
     NSString *name = [self filePromiseProvider:item fileNameForType:item.fileType];
     NSUInteger bit = [name isEqualToString:FileName] ? 1 : [name isEqualToString:DirName] ? 2 : 0;
     NSURL *expected = bit ? [self.targetFolder URLByAppendingPathComponent:name] : nil;
-    if (!expected || !url.isFileURL ||
-        ![url.path.stringByStandardizingPath isEqualToString:expected.path.stringByStandardizingPath] ||
+    if (!promiseDestination(url, expected, self.targetFolder) ||
         (_requests & bit) || (NSProcessInfo.processInfo.systemUptime >= self.deadline)) {
         [self cancel];
         complete([NSError errorWithDomain:NSPOSIXErrorDomain code:ECANCELED userInfo:nil]);
@@ -95,7 +147,7 @@ static BOOL map(NSRect image, NSPoint local, int *x, int *y) {
     }
     // Provider uses the same serial background queue for both promised roots.
     _requests |= bit;
-    [super filePromiseProvider:item writePromiseToURL:url completionHandler:^(NSError *error) {
+    [super filePromiseProvider:item writePromiseToURL:expected completionHandler:^(NSError *error) {
         complete(error);
         dispatch_async(dispatch_get_main_queue(), ^{
             printf("PROMISE_COMPLETION=%s\n", error ? "failed" : "success");
@@ -167,11 +219,7 @@ static BOOL map(NSRect image, NSPoint local, int *x, int *y) {
     NSPasteboard *board = sender.draggingPasteboard;
     NSInteger before = board.changeCount;
     NSArray<NSURL *> *got = dragSelection(board, sender.draggingSourceOperationMask);
-    if (got.count != 2 || board.changeCount != before) return NSDragOperationNone;
-    NSMutableSet<NSString *> *paths = [NSMutableSet set];
-    for (NSURL *url in got) [paths addObject:url.path.precomposedStringWithCanonicalMapping];
-    for (NSURL *url in self.expected)
-        if (![paths containsObject:url.path.precomposedStringWithCanonicalMapping]) return NSDragOperationNone;
+    if (board.changeCount != before || !matchesFixture(got, self.expected)) return NSDragOperationNone;
     _boardStamp = before;
     _entered = YES;
     _lastX = x;
@@ -221,11 +269,11 @@ static BOOL map(NSRect image, NSPoint local, int *x, int *y) {
 - (void)draggingEnded:(id<NSDraggingInfo>)sender { [self draggingExited:sender]; }
 - (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
     int x, y;
-    return [self currentDrop:sender x:&x y:&y];
+    return [self currentDrop:sender x:&x y:&y] && fixtureRoots(self.expected);
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
     int x, y;
-    if (![self currentDrop:sender x:&x y:&y]) return NO;
+    if (![self currentDrop:sender x:&x y:&y] || !fixtureRoots(self.expected)) return NO;
     _entered = NO;
     printf("FINDER_DROP_IMAGE_X=%d Y=%d MAPPED_MOVES=%lu\n", x, y, (unsigned long)_updates);
     if (!_updates) return NO;
@@ -275,7 +323,64 @@ static BOOL map(NSRect image, NSPoint local, int *x, int *y) {
 }
 @end
 
+static NSURL *testAlias(NSURL *url) {
+    NSString *path = url.path;
+    assert([path hasPrefix:@"/private/var/"] || [path hasPrefix:@"/private/tmp/"]);
+    return [NSURL fileURLWithPath:[path substringFromIndex:[@"/private" length]]];
+}
+
+static void checkFixturePaths(NSURL *temporaryDirectory) {
+    NSFileManager *fs = NSFileManager.defaultManager;
+    NSURL *temp = canonicalLocalDirectory(temporaryDirectory);
+    assert(temp);
+    NSURL *root = [temp URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+    NSURL *source = [root URLByAppendingPathComponent:@"Source" isDirectory:YES];
+    NSURL *file = [source URLByAppendingPathComponent:FileName];
+    NSURL *folder = [source URLByAppendingPathComponent:DirName isDirectory:YES];
+    NSURL *elsewhere = [root URLByAppendingPathComponent:FileName];
+    NSURL *target = [root URLByAppendingPathComponent:@"Destination" isDirectory:YES];
+    NSURL *requested = [target URLByAppendingPathComponent:FileName];
+    assert([fs createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:NULL]);
+    assert([fs createDirectoryAtURL:target withIntermediateDirectories:NO attributes:nil error:NULL]);
+    assert([FileText writeToURL:file atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
+    assert([FileText writeToURL:elsewhere atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
+    NSArray<NSURL *> *expected = @[file, folder];
+    NSURL *alias = testAlias(file);
+    assert(![alias.path isEqualToString:file.path]);
+    struct stat original, systemAlias;
+    assert(!lstat(file.fileSystemRepresentation, &original) && !lstat(alias.fileSystemRepresentation, &systemAlias));
+    assert(original.st_dev == systemAlias.st_dev && original.st_ino == systemAlias.st_ino);
+    assert(matchesFixture(expected, expected));
+    assert(matchesFixture(@[testAlias(folder), alias], expected));
+    assert(!matchesFixture(@[elsewhere, folder], expected));
+    assert(!matchesFixture(@[file, alias], expected));
+    NSURLComponents *remote = [NSURLComponents componentsWithURL:file resolvingAgainstBaseURL:NO];
+    remote.host = @"example.invalid";
+    assert(!matchesFixture(@[remote.URL, folder], expected));
+    assert(promiseDestination(testAlias(requested), requested, target));
+    assert(!promiseDestination(elsewhere, requested, target));
+    assert([fs removeItemAtURL:target error:NULL]);
+    assert([fs createSymbolicLinkAtURL:target withDestinationURL:source error:NULL]);
+    assert(!promiseDestination(requested, requested, target));
+    assert([fs removeItemAtURL:file error:NULL]);
+    assert([fs createSymbolicLinkAtURL:file withDestinationURL:elsewhere error:NULL]);
+    assert(!matchesFixture(@[alias, testAlias(folder)], expected));
+    assert([fs removeItemAtURL:file error:NULL]);
+    assert([FileText writeToURL:file atomically:NO encoding:NSUTF8StringEncoding error:NULL]);
+    NSURL *moved = [root URLByAppendingPathComponent:@"Moved" isDirectory:YES];
+    assert([fs moveItemAtURL:source toURL:moved error:NULL]);
+    assert([fs createSymbolicLinkAtURL:source withDestinationURL:moved error:NULL]);
+    assert(!matchesFixture(expected, expected));
+    assert([fs removeItemAtURL:root error:NULL]);
+}
+
 int main(int argc, const char *argv[]) {
+    if (argc == 3 && !strcmp(argv[1], "--check-fixture-paths")) {
+        @autoreleasepool {
+            checkFixturePaths([NSURL fileURLWithFileSystemRepresentation:argv[2] isDirectory:YES relativeToURL:nil]);
+        }
+        return 0;
+    }
     if (argc != 2) finish(2, "usage: union-drag-gate-macos receive|promise");
     if (!strcmp(argv[1], "--check-map")) {
         int x, y;
@@ -291,9 +396,8 @@ int main(int argc, const char *argv[]) {
     if (!receive && strcmp(argv[1], "promise")) finish(2, "usage: union-drag-gate-macos receive|promise");
     @autoreleasepool {
         NSFileManager *fs = NSFileManager.defaultManager;
-        NSURL *temp = fs.temporaryDirectory;
-        struct statfs volume;
-        if (statfs(temp.fileSystemRepresentation, &volume) || !(volume.f_flags & MNT_LOCAL)) finish(1, "local temporary volume required");
+        NSURL *temp = canonicalLocalDirectory(fs.temporaryDirectory);
+        if (!temp) finish(1, "local temporary volume required");
         NSURL *root = [temp URLByAppendingPathComponent:[@"UnionDragGate-" stringByAppendingString:NSUUID.UUID.UUIDString] isDirectory:YES];
         NSURL *source = [root URLByAppendingPathComponent:@"Source" isDirectory:YES];
         NSURL *target = [root URLByAppendingPathComponent:@"Destination" isDirectory:YES];
