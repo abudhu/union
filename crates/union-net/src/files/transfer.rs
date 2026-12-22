@@ -1,10 +1,11 @@
 use std::{
     io::{Read, Write},
     path::PathBuf,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 use union_core::clipboard::Directions;
 
 use super::{
@@ -16,7 +17,40 @@ use super::{
 pub(in crate::files) mod tests;
 
 const REVIEW: Duration = Duration::from_secs(90);
-const TRANSFER: Duration = Duration::from_secs(30 * 60);
+const COPY_STALL: Duration = Duration::from_secs(30);
+// A 1 GiB offer needs 131,072 full chunks: ~33 minutes at 15 ms per
+// turn, or ~3.6 hours at 100 ms. Still bound slow-drip resource retention.
+const COPY_LIFETIME: Duration = Duration::from_hours(4);
+
+struct Deadline {
+    until: Instant,
+    hard: Instant,
+}
+
+impl Deadline {
+    fn review(now: Instant) -> Self {
+        let until = now + REVIEW;
+        Self { until, hard: until }
+    }
+
+    fn approved(now: Instant) -> Self {
+        Self {
+            until: now + COPY_STALL,
+            hard: now + COPY_LIFETIME,
+        }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        now >= self.until
+    }
+
+    fn progressed(&mut self, now: Instant) {
+        // Both directions expire before dispatch; late progress cannot revive
+        // an expired offer. The hard limit never moves.
+        debug_assert!(!self.expired(now));
+        self.until = (now + COPY_STALL).min(self.hard);
+    }
+}
 
 /// A local selection (clipboard or drag). No peer-supplied paths reach this
 /// interface. Implementations open only entries from the validated manifest.
@@ -96,7 +130,7 @@ enum Input {
 
 struct Incoming {
     id: u64,
-    until: Instant,
+    deadline: Deadline,
     state: Input,
 }
 
@@ -187,9 +221,10 @@ impl Drop for Download {
 
 struct Upload {
     id: u64,
-    until: Instant,
+    deadline: Deadline,
     source: Box<dyn Source>,
     state: Output,
+    awaiting_progress_receipt: bool,
 }
 
 enum Output {
@@ -207,7 +242,7 @@ struct Reading {
 }
 
 impl Upload {
-    fn step(&mut self, progress: &mut Snapshot) -> Result<Record, FileError> {
+    fn step(&mut self, now: Instant, progress: &mut Snapshot) -> Result<Record, FileError> {
         let id = self.id;
         let entries = self.source.manifest().entries();
         Ok(match &mut self.state {
@@ -234,7 +269,7 @@ impl Upload {
                 let hash = std::mem::take(hash).finalize().into();
                 self.state = Output::Offered;
                 progress.phase = Phase::AwaitingApproval;
-                self.until = Instant::now() + REVIEW;
+                self.deadline = Deadline::review(now);
                 Record::End { offer: id, hash }
             }
             Output::Offered | Output::Confirming => Record::Idle,
@@ -337,9 +372,10 @@ impl FileEngine {
         };
         self.outgoing = Some(Upload {
             id: self.out_id,
-            until: Instant::now() + REVIEW,
+            deadline: Deadline::review(Instant::now()),
             source,
             state: Output::Begin,
+            awaiting_progress_receipt: false,
         });
         Ok(self.out_id)
     }
@@ -349,7 +385,7 @@ impl FileEngine {
         let Input::Offered(manifest) = &incoming.state else {
             return None;
         };
-        (Instant::now() < incoming.until).then_some(Offer {
+        (!incoming.deadline.expired(Instant::now())).then_some(Offer {
             id: incoming.id,
             manifest,
         })
@@ -391,7 +427,7 @@ impl FileEngine {
         }
         self.incoming = Some(Incoming {
             id,
-            until: Instant::now() + TRANSFER,
+            deadline: Deadline::approved(Instant::now()),
             state: Input::Copying(download),
         });
         self.in_status.phase = Phase::Copying;
@@ -430,22 +466,40 @@ impl FileEngine {
         self.in_status.phase = phase;
     }
 
-    pub(super) fn outbound(&mut self) -> Record {
-        let now = Instant::now();
-        if self.incoming.as_ref().is_some_and(|i| now >= i.until) {
+    fn expire(&mut self, now: Instant) {
+        if self
+            .incoming
+            .as_ref()
+            .is_some_and(|i| i.deadline.expired(now))
+        {
             self.cancel_download();
         }
-        if self.outgoing.as_ref().is_some_and(|o| now >= o.until) {
+        if self
+            .outgoing
+            .as_ref()
+            .is_some_and(|o| o.deadline.expired(now))
+        {
             self.cancel_upload();
         }
+    }
+
+    pub(super) fn outbound(&mut self) -> Record {
+        let now = Instant::now();
+        self.expire(now);
         if let Some(record) = self.in_reply.take().or_else(|| self.out_reply.take()) {
             return record;
         }
         let Some(upload) = &mut self.outgoing else {
             return Record::Idle;
         };
-        match upload.step(&mut self.out_status) {
-            Ok(record) => record,
+        match upload.step(now, &mut self.out_status) {
+            Ok(record) => {
+                upload.awaiting_progress_receipt = matches!(
+                    record,
+                    Record::Chunk { .. } | Record::FileEnd { .. } | Record::Finish(_)
+                );
+                record
+            }
             Err(_) => {
                 let id = upload.id;
                 self.outgoing = None;
@@ -456,6 +510,23 @@ impl FileEngine {
     }
 
     pub(super) fn inbound(&mut self, record: Record) -> Result<(), FileError> {
+        let now = Instant::now();
+        self.expire(now);
+        // FileLane admits just one record per exact turn. The next accepted
+        // peer turn acknowledges the last send, even if its body is Idle.
+        // Neither another Idle nor unacknowledged local I/O can extend it.
+        let receipt = self
+            .outgoing
+            .as_mut()
+            .is_some_and(|o| std::mem::take(&mut o.awaiting_progress_receipt));
+        self.apply_inbound(record, now)?;
+        if receipt && let Some(upload) = &mut self.outgoing {
+            upload.deadline.progressed(now);
+        }
+        Ok(())
+    }
+
+    fn apply_inbound(&mut self, record: Record, now: Instant) -> Result<(), FileError> {
         match record {
             Record::Idle => Ok(()),
             Record::Begin {
@@ -484,7 +555,7 @@ impl FileEngine {
                 };
                 self.incoming = Some(Incoming {
                     id: offer,
-                    until: Instant::now() + REVIEW,
+                    deadline: Deadline::review(now),
                     state: Input::Pages {
                         count,
                         bytes,
@@ -503,7 +574,7 @@ impl FileEngine {
                         next: 0,
                         file: None,
                     };
-                    o.until = Instant::now() + TRANSFER;
+                    o.deadline = Deadline::approved(now);
                     self.out_status.phase = Phase::Copying;
                     Ok(())
                 } else if id <= self.out_id {
@@ -556,11 +627,7 @@ impl FileEngine {
                     self.incoming = Some(input);
                     return Ok(());
                 }
-                if Instant::now() >= input.until {
-                    self.reject_in(offer, Phase::Cancelled);
-                    return Ok(());
-                }
-                match self.download_step(&mut input, record) {
+                match self.download_step(&mut input, record, now) {
                     Ok(true) => self.incoming = Some(input),
                     Ok(false) => (),
                     Err(FileError::Protocol) => return Err(FileError::Protocol),
@@ -571,7 +638,12 @@ impl FileEngine {
         }
     }
 
-    fn download_step(&mut self, input: &mut Incoming, record: Record) -> Result<bool, FileError> {
+    fn download_step(
+        &mut self,
+        input: &mut Incoming,
+        record: Record,
+        now: Instant,
+    ) -> Result<bool, FileError> {
         match (&mut input.state, record) {
             (
                 Input::Pages {
@@ -600,14 +672,18 @@ impl FileEngine {
                     return Err(FileError::Integrity);
                 }
                 input.state = Input::Offered(Manifest::validate(std::mem::take(entries), *bytes)?);
-                input.until = Instant::now() + REVIEW;
+                input.deadline = Deadline::review(now);
                 self.in_status.phase = Phase::AwaitingApproval;
             }
             (Input::Copying(d), Record::Chunk { file, data, .. }) => {
                 d.chunk(file, &data)?;
                 self.in_status.bytes += data.len() as u64;
+                input.deadline.progressed(now);
             }
-            (Input::Copying(d), Record::FileEnd { file, hash, .. }) => d.file_end(file, hash)?,
+            (Input::Copying(d), Record::FileEnd { file, hash, .. }) => {
+                d.file_end(file, hash)?;
+                input.deadline.progressed(now);
+            }
             (Input::Copying(d), Record::Finish(id)) => {
                 if d.next != d.manifest.entries().len() || d.file.is_some() {
                     return Err(FileError::Integrity);

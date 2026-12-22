@@ -362,6 +362,9 @@ totals (1,024 entries, 1 GiB, depth 32), before offering local approval. No
 absolute path crosses the wire. Only the authorized transfer can open staging.
 A chunk contains an offer ID, file ID and at most 8 KiB; completion requires
 exact byte count and SHA-256 per file, durable close, and a verified tree.
+An approved copy expires after 30 seconds without progress or four hours in
+all. Only newly received file bytes, verified file completions, and ordered
+receipts for new outbound copy records extend the stall deadline.
 Cancel, a stalled turn or a retired session/generation discards incomplete
 staging. There is no retry or resume across sessions. Clipboard publication of
 verified local copies remains a separate local action.
