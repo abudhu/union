@@ -270,16 +270,19 @@ Windows or policy blocks it, stop. Do not change protections to continue.
    **Share clipboard** off or explicitly opt into plain text. Choose
    **Review sharing**. Review the desktop, clipboard and report destinations.
    The approved video settings are remembered; clipboard permission is
-   locked only for this group. The Mac opts in per connection. Declining
-   or ending the group resets it. Confirm only while supervising both devices.
+   available only for the first admitted session, and only if the Mac opts in.
+   Choose **Bounded sessions** (up to eight sessions, two minutes to connect
+   each time) or **While Union is open** (no session-count or idle cutoff).
+   This choice is not saved. Confirm only while supervising both devices.
    Wait for **Waiting for Mac**
    before connecting in Union.app. A paired Mac can control the entire desktop.
 4. **Stop sharing** or close the Windows window to end the group. Minimizing is not
    stopping. Click the Union notification icon to restore the window. Each
-   clean Mac disconnect permits another connection within two minutes, up to
-   eight sessions per Windows approval. Each needs fresh approval on the Mac.
-   A failed session or report save stops the group. Check any unconfirmed exit
-   on Windows before retrying. If Windows shows UAC, respond on the Surface.
+   connection needs fresh approval on the Mac. To share clipboard in another
+   session, stop and review on Windows again. An unresolved input release,
+   desktop change during the session, failed authentication or failed report save
+   prevents automatic recovery. Check any unconfirmed exit on Windows before
+   retrying. If Windows shows UAC, respond on the Surface.
 5. `%LOCALAPPDATA%\Union` holds the profile, `Last Trial.txt` (last admitted
    session), `Previous Trial.txt` and `Last Listener.txt` (no admission). Choosing a profile also
    enables `Windows Trial.txt` and `Windows Listener.txt` in the selected
@@ -312,26 +315,31 @@ Glass for session controls, never over the remote picture.
 ### Supervised desktop sessions
 
 The installed Windows app starts a foreground host without a five-minute
-cutoff. The initial connection and each fresh connection have up to two minutes
-for admission. Stay present and keep the Windows app open. The Mac starts
+cutoff. **While Union is open** keeps the approved, paired listener available
+while you stay present. This is not unattended access. The Mac starts
 each connection with both clipboard directions off.
 
 - **Reconnect…** in the Mac launcher or Session menu disconnects first,
   then asks for fresh approval with clipboard off. **Cancel Reconnect**
-  cancels the follow-up, not the disconnect. To choose sharing again, use
-  **Disconnect**, select the directions, then connect manually.
+  cancels the follow-up, not the disconnect. To choose clipboard sharing
+  again, start a new approval on Windows and select directions on the Mac.
 - With the Mac title bar on, use the yellow button or Command–M to minimize.
   The session stays connected and clipboard settings stay in effect. Keyboard
   and mouse control are released. Restore from the Dock and move back into
   the picture or click to request control again.
 - **Disconnect**, closing the viewer, or quitting it normally (Command–Q or
   Dock → Quit) never starts another viewer. Reopen Union to reconnect.
-  Force Quit or a network failure can still end sharing. On Windows the
-  launcher starts a fresh listener only after a verified clean disconnect
-  and successful report saves, for up to eight sessions per approval. Wait
-  for **Waiting for Mac** before confirming. A failed session, failed
-  preflight or expired admission ends the group. Choose **Stop sharing** on
-  Windows to stop waiting. There is no service, automatic sign-in or autostart.
+  Mac sleep requests disconnect and cancels pending reconnects. After a
+  verified transport timeout, the launcher can offer a fresh confirmation;
+  it never dials on its own. Wait for **Waiting for Mac** before confirming.
+  In **While Union is open** mode, Windows can reopen the listener after a
+  verified transport timeout or resume, with at most five retries (1, 2, 4,
+  8 and 8 seconds) without a clean disconnect. The Windows app must remain
+  open and the original ordinary desktop and built-in display must be
+  available. A forced host exit is not verified teardown. There is no
+  service, automatic sign-in or autostart. Long idle, Wi-Fi interruption,
+  abrupt exit, and sleep/resume with the Surface lid shut still need a
+  supervised check on the matched builds.
 - Test past both the five- and twelve-minute marks, with movement and idle
   stretches. Reconnect once and verify the old session cannot send input,
   the selected display mode and window return, and clipboard is off.

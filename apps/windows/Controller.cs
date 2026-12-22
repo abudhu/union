@@ -7,7 +7,7 @@ using System.Text.Json.Serialization;
 namespace Union;
 
 internal sealed record Snapshot(string State, string Message, string Mac, string Pin, string Bind,
-    string Codec, int Mbps, int Fps, bool Clipboard, int Remaining, string Reports, bool Saved);
+    string Codec, int Mbps, int Fps, bool Clipboard, int? Remaining, string Reports, bool Saved);
 
 // Only the Rust controller owns the reviewed group and the host's stop handle.
 // The window owns its stdin; closing it revokes the group even during startup.
@@ -44,7 +44,7 @@ internal sealed class Controller : IDisposable
                 if (closed) return;
                 var report = JsonSerializer.Deserialize<Snapshot>(line, Json) ?? throw new JsonException();
                 if (report.State is not ("idle" or "import" or "review" or "starting" or "ready" or "connected"
-                    or "saving" or "stopping" or "fatal")) throw new JsonException();
+                    or "saving" or "retry" or "stopping" or "fatal")) throw new JsonException();
                 render(report);
                 if (report.State == "fatal") return;
             }

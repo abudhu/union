@@ -15,7 +15,7 @@ internal sealed partial class DesktopWindow : Window
     private readonly Tray tray;
     private readonly Grid root;
     private readonly Button import, forget, action;
-    private readonly ComboBox codec, bitrate, frames;
+    private readonly ComboBox codec, bitrate, frames, availability;
     private readonly ToggleSwitch clipboard;
     private readonly Expander details, video;
     private Snapshot? current;
@@ -37,6 +37,7 @@ internal sealed partial class DesktopWindow : Window
         action = Find<Button>("Action");
         details = Find<Expander>("Details");
         clipboard = Find<ToggleSwitch>("Clipboard");
+        availability = Find<ComboBox>("Availability");
         video = Find<Expander>("Video");
         // Expanding fires before the new controls contribute to the scroll extent.
         foreach (var section in new[] { details, video })
@@ -60,7 +61,8 @@ internal sealed partial class DesktopWindow : Window
         {
             if (current?.State == "idle")
                 await Send(new { op = "review", codec = codec.SelectedIndex == 0 ? "h264" : "hevc",
-                    mbps = Rates[bitrate.SelectedIndex], fps = frames.SelectedIndex == 0 ? 30 : 60, clipboard = clipboard.IsOn });
+                    mbps = Rates[bitrate.SelectedIndex], fps = frames.SelectedIndex == 0 ? 30 : 60,
+                    clipboard = clipboard.IsOn, while_open = availability.SelectedIndex == 1 });
             else await Send(new { op = "stop" });
         };
         var hwnd = WinRT.Interop.WindowNative.GetWindowHandle(this);
@@ -154,13 +156,13 @@ internal sealed partial class DesktopWindow : Window
     private void EnableActions()
     {
         bool idle = !waiting && current?.State == "idle";
-        import.IsEnabled = forget.IsEnabled = clipboard.IsEnabled = video.IsEnabled = idle;
-        action.IsEnabled = idle && current!.Mac.Length > 0 || !waiting && current?.State is "ready" or "starting" or "connected" or "saving";
+        import.IsEnabled = forget.IsEnabled = clipboard.IsEnabled = video.IsEnabled = availability.IsEnabled = idle;
+        action.IsEnabled = idle && current!.Mac.Length > 0 || !waiting && current?.State is "ready" or "starting" or "connected" or "saving" or "retry";
     }
 
     private void Lost(string message)
     {
-        bool mayBeSharing = current?.State is "starting" or "ready" or "connected" or "saving" or "stopping"
+        bool mayBeSharing = current?.State is "starting" or "ready" or "connected" or "saving" or "retry" or "stopping"
             || (waiting && current?.State == "review");
         current = null;
         dialog?.Hide();
@@ -195,6 +197,7 @@ internal sealed partial class DesktopWindow : Window
         {
             "import" => "Confirm Mac", "review" => "Review sharing", "starting" => "Starting…", "ready" => "Waiting for Mac",
             "connected" => "Sharing with Mac", "saving" => "Saving report…", "stopping" => "Stopping…",
+            "retry" => "Preparing to reconnect…",
             _ => "Sharing is off"
         };
         Label("Status", status);
@@ -205,7 +208,9 @@ internal sealed partial class DesktopWindow : Window
         Label("Address", paired ? $"This PC: {snapshot.Bind}" : "Use the Mac certificate in Downloads.");
         Label("Pin", paired ? snapshot.Pin : "No verified Mac. Clear the saved files or import a profile.");
         Label("Reports", snapshot.Reports.Length == 0 ? "Local only" : snapshot.Reports);
-        Label("Scope", idle || reviewing ? "This display, keyboard and mouse" : $"{snapshot.Remaining} sessions including this one");
+        Label("Scope", idle || reviewing ? "This display, keyboard and mouse"
+            : snapshot.Remaining is int count ? $"{count} sessions including this one" : "Available while Union stays open");
+        if (idle) availability.SelectedIndex = 0;
         details.Visibility = snapshot.Saved ? Visibility.Visible : Visibility.Collapsed;
         if (!snapshot.Saved) details.IsExpanded = false;
         forget.Content = paired ? "Forget this Mac" : "Clear saved files";

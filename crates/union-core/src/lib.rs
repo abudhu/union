@@ -1,6 +1,7 @@
 //! Portable protocol and safety decisions. No operating-system or network I/O.
 #![forbid(unsafe_code)]
 
+pub mod availability;
 pub mod cadence;
 pub mod clipboard;
 pub mod codec_bench;

@@ -11,7 +11,8 @@ struct Checks {
     static let both = SessionRequest(.control, toMac: true, toWindows: true)
     static let clipboard = #""clipboard":{"paired":true,"failed":false,"sent":3,"received":2,"rejected":1,"text":"private"}"#
     static let shared = "Clipboard · paired · 3 sent · 2 received · 1 rejected"
-    static let disconnect = #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested","window_enqueued":1}"# + "\n"
+    static let teardown = #""decoder_joined":true,"window_disposed":true,"shutdown_quiescent":true,"local_endpoint_idle":true,"desktop_pauses":0"#
+    static let disconnect = #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested","window_enqueued":1,\#(teardown)}"# + "\n"
 
     static func main() throws {
         let peer = try Peer(host: "192.168.1.2", port: "54321", local: "172.16.0.9",
@@ -27,7 +28,7 @@ struct Checks {
             try FileHandle.standardOutput.write(contentsOf: Data(admission.utf8))
             let byte = try FileHandle.standardInput.read(upToCount: 1)
             precondition(byte?.isEmpty != false)
-            let stopped = #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested","window_enqueued":1,\#(clipboard)}"# + "\n"
+            let stopped = #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested","window_enqueued":1,\#(clipboard),\#(teardown)}"# + "\n"
             try FileHandle.standardOutput.write(contentsOf: Data(stopped.utf8))
             exit(1)
         }
@@ -78,7 +79,7 @@ struct Checks {
             precondition(consent.contains(direction) && consent.contains("plain text"))
             precondition(connected.contains(direction) && connected.contains("requested"))
             precondition(connected.contains("unconfirmed") && connected.contains("still sent"))
-            precondition(consent.contains("2 minutes") && connected.contains("2 minutes"))
+            precondition(consent.contains("fresh approval") && connected.contains("fresh approval"))
         }
         trial = packaged.preferences
         trial["clipboard"] = "both"
@@ -97,15 +98,25 @@ struct Checks {
         }
         let success = #"{"mode":"connect_view","ok":true,"error":null}"# + "\n"
         func result(_ input: String, status: Int32 = 0, signal: Bool = false, forced: Bool = false,
-                    testBuild: Bool = true, access: Access = .view, request: SessionRequest? = nil) -> SessionEnd {
+                    testBuild: Bool = true, access: Access = .view, request: SessionRequest? = nil,
+                    foreground: Bool = false) -> SessionEnd {
             var report = Transcript(request ?? SessionRequest(access))
             for byte in input.utf8 { report.consume(Data([byte])) {} }
-            return report.end(status: status, signal: signal, forced: forced, testBuild: testBuild)
+            return report.end(status: status, signal: signal, forced: forced, testBuild: testBuild, foreground: foreground)
         }
         precondition(result(admission + success) == .completed(nil))
-        let clean = result(admission + disconnect, status: 1, request: both)
+        let clean = result(admission + disconnect, status: 1, request: both, foreground: true)
+        let timeout = #"{"mode":"connect_control","ok":false,"error":"control stream failed","window_enqueued":1,"transport_timeout":true,\#(teardown)}"# + "\n"
+        let transportLoss = result(admission + timeout, status: 1, request: both, foreground: true)
+        guard case .interrupted = transportLoss else { fatalError("verified transport timeout did not offer reconnect") }
+        for field in ["decoder_joined", "window_disposed", "shutdown_quiescent", "local_endpoint_idle"] {
+            let refused = timeout.replacingOccurrences(of: "\"\(field)\":true", with: "\"\(field)\":false")
+            guard case .failed = result(admission + refused, status: 1, request: both, foreground: true) else { fatalError(field) }
+        }
+        let changedDesktop = timeout.replacingOccurrences(of: "\"desktop_pauses\":0", with: "\"desktop_pauses\":1")
+        guard case .failed = result(admission + changedDesktop, status: 1, request: both, foreground: true) else { fatalError("desktop changed") }
         let closed = admission + #"{"mode":"connect_control","ok":false,"error":"view window closed or no longer visible; trial incomplete"}"# + "\n"
-        checkReconnect(peer, clean: clean, other: [
+        checkReconnect(peer, clean: clean, interrupted: transportLoss, other: [
             result(admission + #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested","window_enqueued":0}"# + "\n", status: 1, request: both),
             result(admission + #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested"}"# + "\n", status: 1, request: both),
             result(admission + #"{"mode":"connect_control","ok":false,"error":"desktop disconnect requested","window_enqueued":true}"# + "\n", status: 1, request: both),
@@ -353,12 +364,13 @@ struct Checks {
         precondition(workday.peer == packaged && !workday.isReconnect && workday.access == .control)
     }
 
-    static func checkReconnect(_ peer: Peer, clean: SessionEnd, other: [SessionEnd]) {
+    static func checkReconnect(_ peer: Peer, clean: SessionEnd, interrupted: SessionEnd, other: [SessionEnd]) {
+        let now: TimeInterval = 9 * 60 * 60
         var state = Reconnect.idle
         for (build, access) in [(LauncherBuild.standard, Access.control), (.trial, .control), (.desktop, .view)] {
             state.admitted(access, build: build)
             state.stop(reconnect: true)
-            precondition(state.ended(clean) == nil)
+            precondition(state.ended(clean, now: now) == nil)
         }
         func requestStop() {
             state.admitted(.control, build: .desktop)
@@ -366,29 +378,39 @@ struct Checks {
         }
         for outcome in other {
             requestStop()
-            precondition(state.ended(outcome) == nil && !state.pending)
+            precondition(state.ended(outcome, now: now) == nil && !state.pending)
         }
         state.admitted(.control, build: .desktop)
         state.stop(reconnect: false)
-        precondition(state.ended(clean) == nil)
+        precondition(state.ended(clean, now: now) == nil)
         requestStop()
-        precondition(state.confirmation(UUID()) == nil)
+        precondition(state.confirmation(UUID(), now: now) == nil)
         state.stop(reconnect: false) // Quit or cancel during teardown.
-        precondition(state.ended(clean) == nil)
+        precondition(state.ended(clean, now: now) == nil)
         requestStop()
-        precondition(clean.notice(for: .desktop).contains("2 minutes"))
-        precondition(!SessionEnd.closed(nil).notice(for: .desktop).contains("2 minutes"))
+        precondition(clean.notice(for: .desktop).contains("Windows is waiting"))
+        precondition(!SessionEnd.closed(nil).notice(for: .desktop).contains("Windows is waiting"))
         precondition(!SessionEnd.completed("many timings").notice(for: .trial).contains("many timings"))
         precondition(SessionEnd.failed("Network error", partial: "many timings").notice(for: .desktop) == "Network error")
-        let canceled = state.ended(clean)!
+        let canceled = state.ended(clean, now: now)!.token
         state.stop(reconnect: false) // Cancel during the delay.
         requestStop()
-        let current = state.ended(clean)!
-        precondition(state.confirmation(canceled) == nil)
-        let fresh = state.confirmation(current)!
+        let current = state.ended(clean, now: now)!.token
+        precondition(state.confirmation(canceled, now: now + 1) == nil)
+        precondition(state.confirmation(current, now: now + 0.999) == nil)
+        let fresh = state.confirmation(current, now: now + 1)!
         precondition(fresh.access == .control && !peer.arguments(for: fresh).contains("--clipboard"))
         precondition(fresh.confirmation(for: .desktop).contains("Clipboard off"))
-        precondition(state.confirmation(current) == nil && state.ended(clean) == nil)
+        precondition(state.confirmation(current, now: now + 1) == nil && state.ended(clean, now: now) == nil)
+        state.admitted(.control, build: .desktop)
+        let retry = state.ended(interrupted, now: now)!
+        precondition(retry.delay == 2 && state.confirmation(retry.token, now: now + 1) == nil)
+        state.stop(reconnect: false)
+        precondition(state.confirmation(retry.token, now: now + 2) == nil)
+        state.admitted(.control, build: .desktop)
+        let afterLoss = state.ended(interrupted, now: now)!
+        let afterLossRequest = state.confirmation(afterLoss.token, now: now + 2)!
+        precondition(afterLossRequest.access == .control && afterLossRequest.clipboard == nil && !state.pending)
     }
 
     static func checkPersistence(_ report: TrialResult, replacement: TrialResult) throws {
@@ -431,11 +453,11 @@ struct Checks {
                 case .ended(.disconnected(let summary)):
                     precondition(admitted && viewer?.stopping == true)
                     if build == .trial {
-                        precondition(summary == Checks.shared + "\n1 enqueued")
+                        precondition(summary?.contains(Checks.shared) == true && summary?.contains("1 enqueued") == true)
                         try! start(peer, build: .desktop, request: SessionRequest(.control))
                         return
                     }
-                    precondition(summary == "1 enqueued")
+                    precondition(summary?.contains("1 enqueued") == true && summary?.contains("Clipboard") == false)
                     print("Union offline launcher checks passed")
                     exit(0)
                 default: fatalError("Unexpected viewer lifecycle")

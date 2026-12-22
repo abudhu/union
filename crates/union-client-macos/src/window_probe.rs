@@ -81,6 +81,7 @@ pub(crate) struct ViewReport {
     pub(crate) decoder_joined: bool,
     pub(crate) endpoint_idle: bool,
     pub(crate) cleanup_failed: bool,
+    pub(crate) transport_timeout: bool,
 }
 
 // Set only at the failing operation, never from the presence of a recovery
@@ -545,6 +546,10 @@ pub(crate) async fn run_live(
         report.timing.final_quic_rtt = Some(control.transport_rtt());
         result
     }.await;
+    report.transport_timeout = desktop.is_some()
+        && mode == ConnectMode::Control
+        && work.is_err()
+        && control.transport_timed_out();
     let local_disconnect = desktop.is_some()
         && work.as_ref().is_err_and(|e| {
             e == DISCONNECT || e == "view window closed or no longer visible; trial incomplete"
