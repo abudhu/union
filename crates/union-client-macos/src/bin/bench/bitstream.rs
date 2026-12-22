@@ -1,5 +1,6 @@
 //! Bounded Media Foundation sample normalization for the offline reader.
-//! A parameter set change requires a new recording, never a decoder reset.
+//! Select HEVC's referenced PPS before creating the decoder. Parameter sets
+//! are immutable thereafter; a change requires a new recording.
 use union_core::codec_bench::{Codec, HEIGHT, MAX_FRAME, MAX_HEADER, WIDTH};
 
 type Result<T, E = &'static str> = std::result::Result<T, E>;
@@ -17,7 +18,7 @@ fn size(src: &mut &[u8], n: usize) -> Result<usize> {
         .fold(0, |a, &b| (a << 8) | usize::from(b)))
 }
 
-fn annex_b(src: &[u8], mut accept: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+fn annex_b<'a>(src: &'a [u8], mut accept: impl FnMut(&'a [u8]) -> Result<()>) -> Result<()> {
     let mut start = None;
     let mut zeros = 0;
     for (i, &b) in src.iter().enumerate() {
@@ -53,11 +54,51 @@ fn kind(codec: Codec, nal: &[u8]) -> Result<u8> {
     }
 }
 
+// The first two HEVC PPS fields are ue(v) IDs (0..63 and 0..15).
+// Slice headers have one flag, plus a second flag for IRAP, before the
+// PPS ID. These bounded prefixes cannot span 16 consecutive zero bits,
+// so no emulation-prevention removal or whole-slice allocation is needed.
+fn prefix_id(payload: &[u8], offset: &mut usize, limit: u32) -> Result<u32> {
+    let mut bit = || {
+        let byte = payload
+            .get(*offset / 8)
+            .ok_or("truncated HEVC parameter ID")?;
+        let v = (byte >> (7 - *offset % 8)) & 1;
+        *offset += 1;
+        Ok(u32::from(v))
+    };
+    let mut zeros = 0;
+    while bit()? == 0 {
+        zeros += 1;
+        if zeros > 6 {
+            return Err("oversized HEVC parameter ID");
+        }
+    }
+    let mut code = 1;
+    for _ in 0..zeros {
+        code = (code << 1) | bit()?;
+    }
+    if code - 1 > limit {
+        return Err("HEVC parameter ID out of range");
+    }
+    Ok(code - 1)
+}
+
+fn pps_ids(nal: &[u8]) -> Result<(u32, u32)> {
+    let mut offset = 0;
+    let payload = nal.get(2..).ok_or("missing HEVC PPS")?;
+    Ok((
+        prefix_id(payload, &mut offset, 63)?,
+        prefix_id(payload, &mut offset, 15)?,
+    ))
+}
+
 pub struct Stream {
     codec: Codec,
     pub sets: Vec<Vec<u8>>,
     length: Option<usize>,
     started: bool,
+    active_pps: Option<u32>,
 }
 
 impl Stream {
@@ -103,6 +144,7 @@ impl Stream {
             sets: vec![vec![]; if h264 { 2 } else { 3 }],
             length: None,
             started: false,
+            active_pps: None,
         };
         if header.is_empty() {
             return Ok(s);
@@ -134,21 +176,58 @@ impl Stream {
         Ok(s)
     }
 
+    fn reference_pps(&mut self, id: u32, in_band: Option<&[u8]>) -> Result<()> {
+        if let Some(active) = self.active_pps {
+            return if active == id {
+                Ok(())
+            } else {
+                Err("changed HEVC slice PPS ID")
+            };
+        }
+        // Media Foundation can advertise a different, unused PPS in the
+        // sequence header. Only a distinct ID before the first slice may
+        // supersede it, and only if the slice actually references that ID.
+        let configured = &mut self.sets[2];
+        if let Some(nal) = in_band {
+            let (candidate, _) = pps_ids(nal)?;
+            if !configured.is_empty() && configured != nal && pps_ids(configured)?.0 == candidate {
+                return Err("conflicting HEVC PPS for the same ID");
+            }
+            if candidate == id && configured != nal {
+                configured.clear();
+                configured.extend_from_slice(nal);
+            }
+        }
+        if pps_ids(configured)?.0 != id {
+            return Err("HEVC slice references an unknown PPS");
+        }
+        self.active_pps = Some(id);
+        Ok(())
+    }
+
     /// Normalize one picture into a reused 4-byte length-prefixed buffer.
-    pub fn picture(&mut self, mut src: &[u8], dst: &mut Vec<u8>) -> Result<bool> {
+    pub fn picture<'a>(&mut self, mut src: &'a [u8], dst: &mut Vec<u8>) -> Result<bool> {
         dst.clear();
         let mut count = 0;
         let mut key = None;
         let length = self.length;
-        let mut accept = |nal: &[u8]| {
+        let mut in_band_pps = None;
+        let mut accept = |nal: &'a [u8]| {
             count += 1;
             if count > 1024 {
                 return Err("excessive NAL count");
             }
+            let k = kind(self.codec, nal)?;
+            if self.codec != Codec::H264 && k == 34 && !self.started && key.is_none() {
+                if nal.len() > MAX_HEADER || in_band_pps.is_some_and(|previous| previous != nal) {
+                    return Err("oversized or conflicting initial HEVC PPS");
+                }
+                in_band_pps = Some(nal);
+                return Ok(());
+            }
             if self.parameter(nal)? {
                 return Ok(());
             }
-            let k = kind(self.codec, nal)?;
             let slice = match (self.codec, k) {
                 (Codec::H264, 1 | 5) => Some(k == 5),
                 (Codec::H264, 6 | 9..=12) => None,
@@ -166,6 +245,11 @@ impl Stream {
                 }
                 if key.is_some_and(|prior| prior != is_key) {
                     return Err("mixed random access and predicted slices");
+                }
+                if self.codec != Codec::H264 {
+                    let mut offset = if is_key { 2 } else { 1 };
+                    let id = prefix_id(&nal[2..], &mut offset, 63)?;
+                    self.reference_pps(id, in_band_pps)?;
                 }
                 key = Some(is_key);
             }
@@ -208,7 +292,10 @@ impl Stream {
                     |_| "expected live-compatible AVC Baseline parameters and dimensions",
                 )?;
             } else {
-                hevc_dimensions(self.codec, &self.sets[1])?;
+                let sps_id = hevc_dimensions(self.codec, &self.sets[1])?;
+                if pps_ids(&self.sets[2])?.1 != sps_id {
+                    return Err("HEVC PPS references an unknown SPS");
+                }
             }
             self.started = true;
         }
@@ -218,7 +305,7 @@ impl Stream {
 
 // HEVC 7.3.2.2.1: validate the emitted SPS, not merely the requested
 // profile or the decoded pixel format, which VT can convert automatically.
-fn hevc_dimensions(codec: Codec, sps: &[u8]) -> Result<()> {
+fn hevc_dimensions(codec: Codec, sps: &[u8]) -> Result<u32> {
     let mut rbsp = Vec::with_capacity(sps.len());
     let mut zeros = 0;
     for &b in &sps[2..] {
@@ -267,7 +354,8 @@ fn hevc_dimensions(codec: Codec, sps: &[u8]) -> Result<()> {
         }
         Ok((1 << n) - 1 + read(n)?)
     }
-    if ue(&mut read)? > 15 || ue(&mut read)? != 1 {
+    let sps_id = ue(&mut read)?;
+    if sps_id > 15 || ue(&mut read)? != 1 {
         return Err("expected 4:2:0 HEVC");
     }
     let (width, height) = (ue(&mut read)?, ue(&mut read)?);
@@ -282,7 +370,7 @@ fn hevc_dimensions(codec: Codec, sps: &[u8]) -> Result<()> {
     if ue(&mut read)? != expected || ue(&mut read)? != expected {
         return Err("wrong HEVC component depth");
     }
-    Ok(())
+    Ok(sps_id)
 }
 
 #[cfg(test)]
@@ -313,7 +401,7 @@ mod tests {
         for (codec, first, tail) in [
             (
                 Codec::Hevc,
-                &[0, 0, 1, 2, 1, 0x83][..],
+                &[0, 0, 1, 2, 1, 0xc3][..],
                 &[0, 0, 1, 2, 1, 0x42][..],
             ),
             (
@@ -324,10 +412,42 @@ mod tests {
         ] {
             let mut s = Stream::new(codec, &[]).unwrap();
             s.started = true;
+            if codec == Codec::Hevc {
+                s.active_pps = Some(0);
+            }
             let mut dst = Vec::new();
             assert!(s.picture(tail, &mut dst).is_err());
             assert!(s.picture(&[first, first].concat(), &mut dst).is_err());
             assert!(!s.picture(&[first, tail].concat(), &mut dst).unwrap());
+        }
+    }
+
+    #[test]
+    fn first_slice_selects_a_distinct_in_band_pps_then_locks_the_decoder_config() {
+        // ue(5),ue(0) in metadata; ue(0),ue(0) in the access unit.
+        let metadata = [0, 0, 1, 68, 1, 0x34];
+        let mut s = Stream::new(Codec::Hevc, &metadata).unwrap();
+        let in_band = [68, 1, 0xc0];
+        s.reference_pps(0, Some(&in_band)).unwrap();
+        assert_eq!(s.sets[2], in_band);
+        assert!(s.reference_pps(5, None).is_err());
+        assert!(s.parameter(&metadata[3..]).is_err());
+        let mut s = Stream::new(Codec::Hevc, &metadata).unwrap();
+        s.reference_pps(5, Some(&in_band)).unwrap();
+        assert_eq!(s.sets[2], metadata[3..]);
+    }
+
+    #[test]
+    fn invalid_pps_references_never_select_a_decoder_config() {
+        for (id, pps) in [
+            (1, &[68, 1, 0xc0][..]),
+            (5, &[68, 1, 0x35]),
+            (0, &[68, 1, 0]),
+            (0, &[68, 1, 0x02, 0x08]),
+        ] {
+            let mut s = Stream::new(Codec::Hevc, &[0, 0, 1, 68, 1, 0x34]).unwrap();
+            assert!(s.reference_pps(id, Some(pps)).is_err());
+            assert_eq!(s.active_pps, None);
         }
     }
 
