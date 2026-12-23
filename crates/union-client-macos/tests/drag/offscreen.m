@@ -30,13 +30,21 @@ static int stagedProbe(const char *argv[]) {
     UnionDragSource *source = [[UnionDragSource alloc] initWithStagedRoots:@[file, folder]];
     assert(source.items.count == 2);
     assert([source operationForContext:NSDraggingContextOutsideApplication] == NSDragOperationCopy);
+    NSURL *early = [parent URLByAppendingPathComponent:@"early"];
+    assert(writePromise(source, source.items[0], early).code == ECANCELED);
+    assert(![NSFileManager.defaultManager fileExistsAtPath:early.path]);
     puts("prepared");
     fflush(stdout);
     char command[16];
     assert(fgets(command, sizeof(command), stdin));
     BOOL commit = !strcmp(command, "commit\n");
     assert(commit || !strcmp(command, "cancel\n"));
-    if (!commit) [source cancel];
+    if (commit) {
+        assert([source authorizeDrop]);
+    } else {
+        [source cancel];
+        assert(![source authorizeDrop]);
+    }
     for (NSFilePromiseProvider *item in source.items) {
         NSString *name = [source filePromiseProvider:item fileNameForType:item.fileType];
         NSURL *requested = [parent URLByAppendingPathComponent:name];
@@ -84,11 +92,22 @@ int main(int argc, const char *argv[]) {
         assert([source operationForContext:NSDraggingContextWithinApplication] == NSDragOperationNone);
         NSURL *target = [temp URLByAppendingPathComponent:@"requested.txt"];
         NSURL *folder = [temp URLByAppendingPathComponent:@"requested-directory"];
+        UnionDragSource *other = [[UnionDragSource alloc] initWithStagedRoots:@[file, dir]];
+        assert([source authorizeDrop]);
+        assert(writePromise(source, other.items[0], target).code == ECANCELED);
+        assert(![fs fileExistsAtPath:target.path]);
         assert(!writePromise(source, source.items[0], target));
+        NSURL *duplicate = [temp URLByAppendingPathComponent:@"duplicate"];
+        assert(writePromise(source, source.items[0], duplicate).code == ECANCELED);
+        assert(![fs fileExistsAtPath:duplicate.path]);
         assert(!writePromise(source, source.items[1], folder));
+        assert(![source authorizeDrop]);
         assert([[NSString stringWithContentsOfURL:target encoding:NSUTF8StringEncoding error:NULL] isEqualToString:@"file"]);
         assert([[NSString stringWithContentsOfURL:[folder URLByAppendingPathComponent:@"nested"] encoding:NSUTF8StringEncoding error:NULL] isEqualToString:@"directory"]);
-        assert(writePromise(source, source.items[1], target));
+        assert([other authorizeDrop]);
+        assert(writePromise(other, other.items[0], target).code == EEXIST);
+        [other cancel];
+        assert(writePromise(other, other.items[1], duplicate).code == ECANCELED);
         assert([[NSString stringWithContentsOfURL:target encoding:NSUTF8StringEncoding error:NULL] isEqualToString:@"file"]);
         [source cancel];
         NSURL *late = [temp URLByAppendingPathComponent:@"late"];

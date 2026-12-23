@@ -31,11 +31,14 @@ static NSArray<NSURL *> *dragSelection(NSPasteboard *board, NSDragOperation offe
 @property(nonatomic, readonly) NSArray<NSFilePromiseProvider *> *items;
 - (instancetype)initWithStagedRoots:(NSArray<NSURL *> *)roots;
 - (NSDragOperation)operationForContext:(NSDraggingContext)context;
+- (BOOL)authorizeDrop;
 - (void)cancel;
 @end
 
 @implementation UnionDragSource {
     NSOperationQueue *_queue;
+    NSArray<NSURL *> *_roots;
+    NSMutableIndexSet *_remaining;
     BOOL _cancelled;
 }
 - (instancetype)initWithStagedRoots:(NSArray<NSURL *> *)roots {
@@ -52,8 +55,26 @@ static NSArray<NSURL *> *dragSelection(NSPasteboard *board, NSDragOperation offe
         item.userInfo = root;
         [items addObject:item];
     }
+    _roots = [roots copy];
     _items = [items copy];
     return self;
+}
+// One source per gesture. Advertising Copy and staging roots do not authorize
+// a write. Only the owner of the accepted drop may release the promises.
+- (BOOL)authorizeDrop {
+    @synchronized (self) {
+        if (_cancelled || _remaining) return NO;
+        _remaining = [NSMutableIndexSet indexSetWithIndexesInRange:NSMakeRange(0, _items.count)];
+        return YES;
+    }
+}
+- (NSURL *)claimRoot:(NSFilePromiseProvider *)item {
+    NSUInteger index = [_items indexOfObjectIdenticalTo:item];
+    @synchronized (self) {
+        if (_cancelled || index == NSNotFound || ![_remaining containsIndex:index]) return nil;
+        [_remaining removeIndex:index];
+        return _roots[index];
+    }
 }
 - (void)cancel { @synchronized (self) { _cancelled = YES; } }
 - (BOOL)cancelled { @synchronized (self) { return _cancelled; } }
@@ -130,7 +151,9 @@ static int copyStatus(int what, int stage, copyfile_state_t state, const char *s
 - (void)filePromiseProvider:(NSFilePromiseProvider *)item writePromiseToURL:(NSURL *)url completionHandler:(void (^)(NSError *))complete {
     NSError *error;
     @try {
-        error = [self copyRoot:item.userInfo toURL:url];
+        NSURL *root = [self claimRoot:item];
+        error = root ? [self copyRoot:root toURL:url]
+                     : [NSError errorWithDomain:NSPOSIXErrorDomain code:ECANCELED userInfo:nil];
     } @catch (NSException *exception) {
         (void)exception;
         error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EIO userInfo:nil];

@@ -109,7 +109,7 @@ static BOOL map(NSRect image, NSPoint local, int *x, int *y) {
 @end
 
 @implementation GatePromise {
-    NSUInteger _requests;
+    BOOL _localDrop;
     NSUInteger _writes;
     BOOL _endedCopy;
     BOOL _failed;
@@ -138,16 +138,19 @@ static BOOL map(NSRect image, NSPoint local, int *x, int *y) {
     NSString *name = [self filePromiseProvider:item fileNameForType:item.fileType];
     NSUInteger bit = [name isEqualToString:FileName] ? 1 : [name isEqualToString:DirName] ? 2 : 0;
     NSURL *expected = bit ? [self.targetFolder URLByAppendingPathComponent:name] : nil;
+    // In this local-only probe, Finder's first request for the exact fixture
+    // destination is the drop. A paired drag requires a peer release instead.
     if (!promiseDestination(url, expected, self.targetFolder) ||
-        (_requests & bit) || (NSProcessInfo.processInfo.systemUptime >= self.deadline)) {
+        NSProcessInfo.processInfo.systemUptime >= self.deadline ||
+        (!_localDrop && ![self authorizeDrop])) {
         [self cancel];
         complete([NSError errorWithDomain:NSPOSIXErrorDomain code:ECANCELED userInfo:nil]);
         dispatch_async(dispatch_get_main_queue(), ^{ finish(1, "REFUSED_UNEXPECTED_OR_STALE_PROMISE_URL"); });
         return;
     }
     // Provider uses the same serial background queue for both promised roots.
-    _requests |= bit;
-    [super filePromiseProvider:item writePromiseToURL:expected completionHandler:^(NSError *error) {
+    _localDrop = YES;
+    [super filePromiseProvider:item writePromiseToURL:url completionHandler:^(NSError *error) {
         complete(error);
         dispatch_async(dispatch_get_main_queue(), ^{
             printf("PROMISE_COMPLETION=%s\n", error ? "failed" : "success");

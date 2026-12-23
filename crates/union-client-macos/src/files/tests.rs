@@ -245,8 +245,9 @@ async fn drag_copy_authenticated_lane_to_offscreen_appkit_promises() {
             send.cancel();
             tokio::try_join!(send.exchange(|| true), receive.exchange(|| true)).unwrap();
         }
-        assert_eq!(receive.request_drop(accepted, local), commit);
-        native.resolve(commit);
+        let authorized = receive.request_drop(accepted, local);
+        assert_eq!(authorized, commit);
+        native.resolve(authorized);
         if commit {
             assert_eq!(fs::read(target.join("file.txt")).unwrap(), b"small file\n");
             assert_eq!(fs::read(target.join("folder/entry.bin")).unwrap(), payload);
