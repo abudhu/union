@@ -60,8 +60,13 @@ pub(crate) struct Admission {
     // Odd while the ordinary desktop is unavailable. Even after reopening,
     // a pre-switch lease must never be revived by a newer picture.
     desktop_epoch: AtomicU64,
+    // The even epoch that shows a Windows consent prompt, not the ordinary
+    // desktop. Zero for none. Only the capture owner writes it.
+    prompt_epoch: AtomicU64,
     // Highest source stamp that could still be emitted by the encoder.
     capture_fence_us: AtomicU64,
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    pub(crate) prompt: crate::prompt::Prompt,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -84,7 +89,10 @@ impl Admission {
             picture_expirations: AtomicU64::new(0),
             clipboard_active: None,
             desktop_epoch: AtomicU64::new(0),
+            prompt_epoch: AtomicU64::new(0),
             capture_fence_us: AtomicU64::new(0),
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            prompt: Default::default(),
         }
     }
 
@@ -175,6 +183,7 @@ impl Admission {
             && self.clipboard_active.as_ref()?.load(Ordering::Acquire)
             && self.monitor.get().is_some()
             && !self.desktop_blocked(Some(epoch))
+            && !self.is_prompt(epoch)
             && self.is_live())
         .then_some(epoch)
     }
@@ -195,6 +204,20 @@ impl Admission {
         self.suspend_input();
     }
 
+    /// The input owner's lease lost its desktop. If the capture owner has
+    /// already moved on to a newer one, that one is not lost.
+    #[cfg(any(test, all(windows, target_arch = "aarch64")))]
+    pub(crate) fn pause_lease(&self, lease: Option<u64>) {
+        if let Some(epoch) = lease
+            && self
+                .desktop_epoch
+                .compare_exchange(epoch, epoch | 1, Ordering::SeqCst, Ordering::Acquire)
+                .is_ok()
+        {
+            self.suspend_input();
+        }
+    }
+
     // Order the last possible reservation against the pause and its notice.
     // Either this sample is included in the fence or it cannot be submitted.
     pub(crate) fn reserve_picture(&self, capture_us: u64) -> bool {
@@ -206,8 +229,29 @@ impl Admission {
         self.capture_fence_us.load(Ordering::SeqCst)
     }
 
+    pub(crate) fn is_prompt(&self, epoch: u64) -> bool {
+        epoch != 0 && self.prompt_epoch.load(Ordering::Acquire) == epoch
+    }
+
+    pub(crate) fn prompt_open(&self) -> bool {
+        self.is_prompt(self.desktop_epoch())
+    }
+
     pub(crate) fn reopen_desktop(&self, paused: u64) -> bool {
+        self.reopen(paused, 0)
+    }
+
+    /// Continue with a consent prompt instead. It is a new desktop to every
+    /// lease: earlier input never reaches it, and its own never outlives it.
+    #[cfg(any(test, all(windows, target_arch = "aarch64")))]
+    pub(crate) fn reopen_prompt(&self, paused: u64) -> bool {
+        self.reopen(paused, paused + 1)
+    }
+
+    fn reopen(&self, paused: u64, prompt: u64) -> bool {
         self.suspend_input();
+        // Before the epoch opens, so no reader can mistake one for the other.
+        self.prompt_epoch.store(prompt, Ordering::Release);
         paused & 1 != 0
             && self.production_open()
             && self
@@ -469,6 +513,61 @@ mod initial_media_tests {
         );
         live.revoke();
         assert!(!live.reopen_desktop(live.desktop_epoch()));
+    }
+
+    #[test]
+    fn a_prompt_is_a_separate_desktop_and_never_shares_the_clipboard() {
+        use std::time::Duration;
+        let mut live = super::Admission::new();
+        live.enable_clipboard();
+        assert!(live.activate());
+        live.publish_monitor(
+            &crate::report::MonitorInfo {
+                index: 0,
+                primary: true,
+                left: 0,
+                top: 0,
+                right: 2496,
+                bottom: 1664,
+            },
+            12,
+            (2496, 1664),
+        )
+        .unwrap();
+        let start = live.input_epoch;
+        let stop = start + Duration::from_secs(300);
+        let fresh = start + Duration::from_millis(250);
+        live.publish_at(start, fresh, stop);
+        let ordinary = live.desktop_epoch();
+        assert!(live.clipboard_epoch(start).is_some());
+        assert!(!live.prompt_open());
+
+        live.pause_desktop();
+        assert!(!live.prompt_open());
+        assert!(live.reopen_prompt(live.desktop_epoch()));
+        let prompt = live.desktop_epoch();
+        assert!(live.prompt_open() && live.is_prompt(prompt));
+        assert!(live.desktop_blocked(Some(ordinary)), "old lease");
+        assert!(!live.input_enabled_at(start), "needs its own picture");
+        live.publish_at(start, fresh, stop);
+        assert!(live.input_enabled_at(start));
+        assert_eq!(live.clipboard_epoch(start), None);
+
+        live.pause_desktop();
+        assert!(!live.prompt_open());
+        assert!(live.reopen_desktop(live.desktop_epoch()));
+        assert!(!live.prompt_open());
+        assert!(!live.is_prompt(live.desktop_epoch()));
+        assert!(live.desktop_blocked(Some(prompt)), "answered prompt");
+        live.publish_at(start, fresh, stop);
+        assert!(live.clipboard_epoch(start).is_some());
+
+        let current = live.desktop_epoch();
+        live.pause_lease(Some(prompt));
+        assert_eq!(live.desktop_epoch(), current, "a late answer");
+        assert!(live.input_enabled_at(start));
+        live.pause_lease(Some(current));
+        assert!(live.desktop_blocked(None) && !live.input_enabled_at(start));
     }
 
     #[test]

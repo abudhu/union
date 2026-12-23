@@ -218,6 +218,8 @@ fn supervise_session(
                     } else {
                         None
                     },
+                    #[cfg(target_arch = "aarch64")]
+                    screen: Default::default(),
                     runtime: &native_runtime,
                     live: &live,
                     before_epoch,
@@ -424,7 +426,7 @@ impl union_net::InteractiveInput for LiveDesktop<'_> {
             },
         };
         if desktop.paused() {
-            self.admission.pause_desktop();
+            self.admission.pause_lease(self.desktop_epoch);
         } else if epoch != 0
             && epoch & 1 == 0
             && self.return_baseline.is_none_or(|(old, _)| old != epoch)
@@ -470,7 +472,7 @@ impl union_net::InteractiveInput for LiveDesktop<'_> {
                 allowed
             });
             if desktop.paused() {
-                self.admission.pause_desktop();
+                self.admission.pause_lease(self.desktop_epoch);
             }
             settled
         })
@@ -487,10 +489,13 @@ impl union_net::InteractiveInput for LiveDesktop<'_> {
                 // release debt allowed by the original desktop guard.
                 desktop.release();
                 return false;
-            } else if desktop.paused() {
-                self.admission.pause_desktop();
             }
-            desktop.release()
+            let released = desktop.release();
+            // Also a switch first seen between two ups.
+            if desktop.paused() {
+                self.admission.pause_lease(self.desktop_epoch);
+            }
+            released
         });
         // Keep the old desktop snapshot for the post-drain receipt, even
         // across a fast pause/return. Only a fresh admission replaces it.
@@ -642,6 +647,10 @@ async fn session(
     // sampling native debt. An early stop must not erase that evidence.
     #[cfg(target_arch = "aarch64")]
     if args.access == Access::Control {
+        let epoch = live.desktop_epoch();
+        if let Some(desktop) = &mut input.desktop {
+            desktop.confirm_deferred(epoch);
+        }
         let (inserted, cleanup_inserted, unresolved) = input
             .desktop
             .as_ref()
@@ -652,7 +661,6 @@ async fn session(
             .as_ref()
             .map(crate::interactive::Desktop::releases)
             .unwrap_or_default();
-        let epoch = live.desktop_epoch();
         summary.input = Some(InputReport {
             repeated_releases,
             unconfirmed_releases,
@@ -668,6 +676,7 @@ async fn session(
                 .return_baseline
                 .filter(|&(current, _)| epoch == current)
                 .map_or(0, |(_, before)| inserted - before),
+            consent: live.prompt.report(),
         });
         if unresolved != 0 {
             summary
@@ -690,6 +699,8 @@ struct Native<'a> {
     access: Access,
     #[cfg(target_arch = "aarch64")]
     original: Option<windows::Win32::Foundation::HANDLE>,
+    #[cfg(target_arch = "aarch64")]
+    screen: std::cell::RefCell<Option<crate::prompt::Screen<'a>>>,
     runtime: &'a tokio::runtime::Runtime,
     live: &'a Admission,
     before_epoch: Instant,
@@ -767,15 +778,15 @@ fn close_capture(
     })
 }
 
-struct Running<'n, 't> {
-    native: &'n Native<'n>,
+struct Running<'n, 'a, 't> {
+    native: &'n Native<'a>,
     trial: Trial<'t>,
     source: CaptureSource,
     size: (u16, u16),
     progress: CaptureProgress,
 }
 
-impl<'a, 'owner> LaneDriver<HardwareEncoder<'a, 'owner>, ProducerWriter> for Running<'_, '_> {
+impl<'a, 'owner> LaneDriver<HardwareEncoder<'a, 'owner>, ProducerWriter> for Running<'_, '_, '_> {
     type Closed = ClosedEncoder<'a, 'owner>;
     type Output = ViewFinished;
 
@@ -944,12 +955,14 @@ impl Native<'_> {
 
     // Poll only the capture thread's original, borrowed Default desktop.
     // Never open the alternate desktop, inspect its windows or switch to it.
+    // While the helper shows a prompt, the ordinary desktop must stay without
+    // input; its return ends the prompt like any other switch.
     fn desktop_available(&self) -> windows::core::Result<bool> {
         #[cfg(target_arch = "aarch64")]
         if let Some(original) = self.original {
             match desktop::input_state(original) {
-                Some(true) => {}
-                Some(false) => self.live.pause_desktop(),
+                Some(ordinary) if ordinary != self.live.prompt_open() => {}
+                Some(_) => self.live.pause_desktop(),
                 None => return Err(unexpected("ordinary desktop input state unknown")),
             }
         }
@@ -981,6 +994,9 @@ impl Native<'_> {
         match desktop::input_state(original) {
             Some(true) => {}
             Some(false) => {
+                if Instant::now() < stop && self.open_prompt(paused, progress)? {
+                    return Ok(());
+                }
                 // Yield to the normal trial deadline and foreground watchdog.
                 let remaining = stop.saturating_duration_since(Instant::now());
                 std::thread::sleep(remaining.min(Duration::from_millis(40)));
@@ -993,22 +1009,131 @@ impl Native<'_> {
             return Ok(());
         }
         self.check_panel()?;
+        if let Some(screen) = self.screen.borrow_mut().as_mut() {
+            screen.close();
+        }
         if !self.live.reopen_desktop(paused) {
             return Err(unexpected("desktop pause no longer current"));
         }
-        // A concurrent FALSE coalesced into the previous odd epoch until
-        // reopen. Only a sample after that transition fences every such loss.
-        progress.last_source_time = Some(
-            self.source_epoch
-                .resume_watermark(qpc()?, progress.last_source_time)
-                .ok_or_else(|| unexpected("invalid desktop return timestamp"))?,
-        );
+        self.fence_source(progress)?;
         // Replace the closed pool, retaining the item, device, timestamp
         // watermark and encoder. Never dequeue a buffered pre-switch frame.
         if self.refresh_capture(source, stop, report)? {
             progress.pace.desktop_returned();
         }
         Ok(())
+    }
+
+    // A concurrent FALSE coalesced into the previous odd epoch until
+    // reopen. Only a sample after that transition fences every such loss.
+    #[cfg(target_arch = "aarch64")]
+    fn fence_source(&self, progress: &mut CaptureProgress) -> windows::core::Result<()> {
+        progress.last_source_time = Some(
+            self.source_epoch
+                .resume_watermark(qpc()?, progress.last_source_time)
+                .ok_or_else(|| unexpected("invalid desktop return timestamp"))?,
+        );
+        Ok(())
+    }
+
+    /// Another desktop has input. If it shows a Windows consent prompt and
+    /// the optional helper is installed, continue the session with that
+    /// prompt. A lock, sign-in or Control-Alt-Delete screen stays a pause.
+    #[cfg(target_arch = "aarch64")]
+    fn open_prompt(
+        &self,
+        paused: u64,
+        progress: &mut CaptureProgress,
+    ) -> windows::core::Result<bool> {
+        // Published with the first complete picture, so the texture exists.
+        let Some(monitor) = self.live.captured_monitor() else {
+            return Ok(false);
+        };
+        let mut screen = self.screen.borrow_mut();
+        let screen = screen
+            .get_or_insert_with(|| crate::prompt::Screen::new(&self.live.prompt, monitor.bounds));
+        let Some(shot) = screen.poll() else {
+            return Ok(false);
+        };
+        if !screen.open(paused + 1, &shot) {
+            return Ok(false);
+        }
+        if !self.live.reopen_prompt(paused) {
+            return Err(unexpected("desktop pause no longer current"));
+        }
+        self.fence_source(progress)?;
+        progress.pace.desktop_returned();
+        Ok(true)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn poll_prompt(
+        &self,
+        source: &mut CaptureSource,
+        report: &mut Report,
+        prior: Option<i64>,
+        plan: &CapturePlan,
+        window: &CaptureWindow<'_>,
+    ) -> windows::core::Result<LivePoll<CapturedFrame>> {
+        report.poll_live_frame(
+            || Instant::now() < window.stop,
+            |report| {
+                let mut screen = self.screen.borrow_mut();
+                let screen = screen
+                    .as_mut()
+                    .ok_or_else(|| unexpected("missing consent helper"))?;
+                let Some(shot) = screen.poll() else {
+                    if !screen.connected() {
+                        self.live.pause_desktop();
+                    }
+                    return Ok(None);
+                };
+                let acquired = Instant::now();
+                if !desktop::session_active() {
+                    return Err(unexpected("active session lost"));
+                }
+                // Another prompt needs its own epoch, picture and grant.
+                if !screen.shows(&shot) {
+                    self.live.pause_desktop();
+                    return Ok(Some(LiveCandidate::PastCaptureWindow));
+                }
+                let counter = qpc()?;
+                let timing = match self.source_epoch.check_dequeued(
+                    window,
+                    DequeuedFrame {
+                        relative: shot.stamp,
+                        prior,
+                        qpc: counter,
+                        at: Instant::now(),
+                    },
+                    qpc,
+                    Instant::now,
+                    std::thread::sleep,
+                )? {
+                    Ok(timing) => timing,
+                    Err(reason) => return reject_frame(reason),
+                };
+                if plan.skip_queued(timing.frame_end, Instant::now) {
+                    return Ok(Some(LiveCandidate::SourceTimeRejected(
+                        SourceTimeRejection::InsufficientBootstrapTime,
+                    )));
+                }
+                let _permit = match timing.admit_copy(window, Instant::now) {
+                    Ok(permit) => permit,
+                    Err(reason) => return reject_frame(reason),
+                };
+                let (pixels, pitch) = screen
+                    .pixels()
+                    .ok_or_else(|| unexpected("missing consent picture"))?;
+                source.upload(pixels, pitch, report)?;
+                Ok(Some(LiveCandidate::Copied(CapturedFrame {
+                    relative: shot.stamp,
+                    acquired,
+                    capture_us: timing.capture_us,
+                    frame_end: timing.frame_end,
+                })))
+            },
+        )
     }
 
     fn refresh_capture(
@@ -1299,6 +1424,10 @@ impl Native<'_> {
         plan: &CapturePlan,
         window: &CaptureWindow<'_>,
     ) -> windows::core::Result<LivePoll<CapturedFrame>> {
+        #[cfg(target_arch = "aarch64")]
+        if self.live.prompt_open() {
+            return self.poll_prompt(source, report, prior, plan, window);
+        }
         report.poll_live_frame(
             || Instant::now() < window.stop,
             |report| {
@@ -1425,6 +1554,7 @@ impl Native<'_> {
                 && self
                     .desktop_available()
                     .map_err(|e| self.capture_error(report, e))?
+                && !self.live.prompt_open()
             {
                 self.check_panel()
                     .map_err(|e| self.capture_error(report, e))?;
@@ -1504,7 +1634,10 @@ impl Native<'_> {
                                 )
                                 .into());
                             }
-                            if view(report).capture_empty_polls != empty_before {
+                            // A prompt has no WGC pool to solicit.
+                            if view(report).capture_empty_polls != empty_before
+                                && !self.live.prompt_open()
+                            {
                                 let action = progress.pace.empty(now, stop);
                                 self.quiet_capture(source, action, stop, progress, report)
                                     .map_err(|error| self.capture_error(report, error))?;

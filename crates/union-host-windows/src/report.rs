@@ -323,6 +323,19 @@ pub struct InputReport {
     pub unconfirmed_releases: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub return_effects: Option<ReturnEffects>,
+    /// Present once Windows switched to its secure desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent: Option<ConsentReport>,
+}
+
+/// The optional consent helper. Never a window title, program or answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsentReport {
+    pub prompts_shown: u64,
+    pub inserted: u64,
+    /// The latest reason that a prompt could not be shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -1329,6 +1342,7 @@ mod tests {
             repeated_releases: 0,
             unconfirmed_releases: 0,
             return_effects: None,
+            consent: None,
         });
         r
     }
@@ -1599,6 +1613,7 @@ mod tests {
             repeated_releases: 0,
             unconfirmed_releases: 0,
             return_effects: None,
+            consent: None,
         });
         assert_eq!(r.exit_code(), 1, "video success cannot hide a stuck key");
         r.live_view

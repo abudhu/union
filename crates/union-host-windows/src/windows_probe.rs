@@ -642,6 +642,9 @@ struct CaptureSource {
     close_notice: Option<(i64, std::sync::mpsc::Receiver<()>)>,
     size: windows::Graphics::SizeInt32,
     owned: Option<ID3D11Texture2D>,
+    /// Takes consent pictures from memory. Allocated for the first prompt.
+    #[cfg(target_arch = "aarch64")]
+    uploaded: Option<ID3D11Texture2D>,
     query: ID3D11Query,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -757,6 +760,8 @@ impl CaptureSource {
                 size,
                 close_notice: None,
                 owned: None,
+                #[cfg(target_arch = "aarch64")]
+                uploaded: None,
                 query,
                 device,
                 context,
@@ -857,6 +862,57 @@ impl CaptureSource {
             },
             handle,
         )
+    }
+
+    /// A complete BGRA picture from the consent helper, into the texture that
+    /// WGC copies normally fill. Synchronous for the caller's memory.
+    #[cfg(target_arch = "aarch64")]
+    fn upload(&mut self, pixels: &[u8], pitch: usize, report: &mut Report) -> Result<()> {
+        let texture = self
+            .owned
+            .as_ref()
+            .filter(|_| pixels.len() == pitch * self.size.Height as usize)
+            .ok_or_else(|| unexpected("consent picture does not match the captured display"))?;
+        // UpdateSubresource silently leaves the CPU path's mappable texture
+        // unchanged, which would pass off the last desktop picture as the
+        // prompt. Both paths therefore copy from non-mappable memory.
+        if self.uploaded.is_none() {
+            let mut description = D3D11_TEXTURE2D_DESC::default();
+            // SAFETY: a live texture, a complete description and one output.
+            unsafe {
+                texture.GetDesc(&mut description);
+                description.Usage = D3D11_USAGE_DEFAULT;
+                description.BindFlags = 0;
+                description.CPUAccessFlags = 0;
+                self.device
+                    .CreateTexture2D(&description, None, Some(&mut self.uploaded))?;
+            }
+        }
+        let uploaded = self
+            .uploaded
+            .as_ref()
+            .ok_or_else(|| unexpected("CreateTexture2D returned no consent texture"))?;
+        // SAFETY: the checked slice covers every row of these same-sized
+        // BGRA8 textures. The serial immediate context orders both copies
+        // after any conversion still reading the previous picture.
+        unsafe {
+            self.context.UpdateSubresource(
+                uploaded,
+                0,
+                None,
+                pixels.as_ptr().cast(),
+                pitch as u32,
+                0,
+            );
+            self.context.CopyResource(texture, uploaded);
+            self.context.Flush();
+        }
+        // Same accounting as one leased, copied and released capture frame.
+        report.capture_frames_received += 1;
+        report.capture_frames_released += 1;
+        report.capture_frames_copied += 1;
+        report.copy_gpu_completions += 1;
+        Ok(())
     }
 
     fn copy<P>(

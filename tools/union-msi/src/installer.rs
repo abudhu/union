@@ -2,7 +2,7 @@ use std::error::Error;
 use std::fs::{self, File};
 use std::path::Path;
 
-use embala_msi::{MsiArch, MsiSpec};
+use embala_msi::{MsiArch, MsiSpec, ServiceSpec, ServiceStart};
 use msi::{Expr, Package, Select, Update, Value};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
@@ -47,7 +47,7 @@ fn finalize(staged: &mut File) -> std::io::Result<()> {
     package.flush()
 }
 
-pub(super) fn build(payload: &Path, output: &Path) -> Result<(), Box<dyn Error>> {
+pub(super) fn build(payload: &Path, output: &Path, consent: bool) -> Result<(), Box<dyn Error>> {
     if !output
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("msi"))
@@ -58,10 +58,13 @@ pub(super) fn build(payload: &Path, output: &Path) -> Result<(), Box<dyn Error>>
         return Err(format!("refusing to overwrite {}", output.display()).into());
     }
 
+    // The suffix gives each variant its own ProductCode, so that either one
+    // replaces the other at the same ProductVersion.
+    let suffix = if consent { "+consent" } else { "" };
     let spec = MsiSpec {
         name: "Union".into(),
         display_name: "Union".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: format!("{}{suffix}", env!("CARGO_PKG_VERSION")),
         // Permanent seed for the UpgradeCode and per-file component GUIDs.
         identifier: "org.union-remote-desktop.Union.windows.arm64".into(),
         publisher: "Union".into(),
@@ -69,8 +72,19 @@ pub(super) fn build(payload: &Path, output: &Path) -> Result<(), Box<dyn Error>>
         homepage: None,
         arch: MsiArch::Aarch64,
         main_executable: payload::LAUNCHER.into(),
-        files: payload::files(payload)?,
-        service: None,
+        files: payload::files(payload, consent)?,
+        // Starts now and with Windows, stops and goes with the package.
+        service: consent.then(|| ServiceSpec {
+            name: "UnionConsent".into(),
+            display_name: Some("Union permission prompts".into()),
+            description: Some(
+                "Shows Windows permission prompts in a Union session so that you can answer them."
+                    .into(),
+            ),
+            start: ServiceStart::Auto,
+            arguments: None,
+            executable: Some(payload::CONSENT.into()),
+        }),
         add_to_path: false,
         registry: vec![],
     };

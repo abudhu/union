@@ -9,6 +9,7 @@ use object::read::{ReadCache, ReadRef};
 use object::{LittleEndian as LE, pe};
 
 pub(super) const LAUNCHER: &str = "UI/Union.exe";
+pub(super) const CONSENT: &str = "union-consent.exe";
 const HOST: &str = "union-host.exe";
 const CONTROLLER: &str = "union-desktop.exe";
 const REQUIRED: &[&str] = &[
@@ -118,7 +119,7 @@ fn validate_file(src: &Path, dest: &str, size: u64) -> Result<()> {
         return Err("empty file".into());
     }
     match dest {
-        HOST | CONTROLLER | "UI/createdump.exe" => {
+        HOST | CONTROLLER | CONSENT | "UI/createdump.exe" => {
             validate_image(src, size, Some(pe::IMAGE_SUBSYSTEM_WINDOWS_CUI))
         }
         LAUNCHER | "UI/Union.dll" => {
@@ -209,7 +210,7 @@ fn collect(dir: &Path, prefix: &str, files: &mut Vec<FileSpec>, remaining: &mut 
     Ok(())
 }
 
-pub(super) fn files(root: &Path) -> Result<Vec<FileSpec>> {
+pub(super) fn files(root: &Path, consent: bool) -> Result<Vec<FileSpec>> {
     let root = root.components().as_path();
     let metadata = fs::symlink_metadata(root)?;
     if is_link(&metadata) || !metadata.is_dir() {
@@ -223,6 +224,9 @@ pub(super) fn files(root: &Path) -> Result<Vec<FileSpec>> {
         if !files.iter().any(|f| f.dest.eq_ignore_ascii_case(required)) {
             return Err(format!("missing required payload file: {required}").into());
         }
+    }
+    if files.iter().any(|f| f.dest == CONSENT) != consent {
+        return Err(format!("{CONSENT} and --consent-service must be used together").into());
     }
     Ok(files)
 }

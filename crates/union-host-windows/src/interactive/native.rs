@@ -1,4 +1,4 @@
-use super::{Access, Delivery, Layout, Ledger, Record, ReturnProbe};
+use super::{Access, Delivery, Layout, Ledger, Record, ReturnProbe, answers_prompt, prompt_input};
 use crate::host_lifecycle::windows_desktop::native as desktop;
 use crate::report::live_boundary::{Admission, CapturedMonitor};
 use tokio::time::Instant;
@@ -215,6 +215,9 @@ fn encode(record: Record) -> Option<INPUT> {
 struct Guard<'a> {
     admission: &'a Admission,
     epoch: u64,
+    // This lease answers a consent prompt through the helper. It never
+    // inserts on the ordinary desktop, and an ordinary lease only there.
+    prompt: bool,
     original: HANDLE,
     displays: Displays,
     access: Access,
@@ -222,12 +225,17 @@ struct Guard<'a> {
 }
 
 impl Guard<'_> {
+    // A prompt can have input only while the ordinary desktop does not.
+    fn receives_input(&self) -> Option<bool> {
+        desktop::input_state(self.original).map(|ordinary| ordinary != self.prompt)
+    }
+
     fn current(&mut self, cleanup: bool) -> Delivery {
         let input = if self.access != Access::Lost
             && desktop::session_active()
             && desktop::ordinary_desktop() == Some(self.original)
         {
-            desktop::input_state(self.original)
+            self.receives_input()
         } else {
             None
         };
@@ -249,15 +257,15 @@ impl Guard<'_> {
             repeat: false,
             ..
         } = record
+            && !self.prompt
             && !available(input)
         {
             return Delivery::Failed;
         }
         // Layout was just checked. Sample input again after native inspection
         // and before the media callback so it cannot mask a desktop failure.
-        let edge = self
-            .access
-            .check(desktop::input_state(self.original), cleanup, || true);
+        let receives_input = self.receives_input();
+        let edge = self.access.check(receives_input, cleanup, || true);
         if edge != Delivery::Accepted {
             return edge;
         }
@@ -275,6 +283,18 @@ impl Guard<'_> {
             .cleanup_current(self.admission.desktop_blocked(Some(self.epoch)))
         {
             return Delivery::Failed;
+        }
+        if self.prompt {
+            let Some(input) = prompt_input(record, self.displays.layout) else {
+                return Delivery::Failed;
+            };
+            if self.admission.prompt.insert(self.epoch, input) {
+                return Delivery::Accepted;
+            }
+            // Answered, expired or replaced. The capture owner decides what
+            // is showing now; this lease is over either way.
+            self.access = Access::Paused;
+            return Delivery::Suspended;
         }
         let accepted = match input {
             // SAFETY: one initialized INPUT with its exact ABI size. These guards
@@ -326,6 +346,7 @@ impl<'a> Desktop<'a> {
             guard: Guard {
                 admission,
                 epoch,
+                prompt: admission.is_prompt(epoch),
                 original,
                 displays,
                 access: Access::Ready,
@@ -382,8 +403,12 @@ impl<'a> Desktop<'a> {
             return false;
         }
         self.guard.epoch = epoch;
+        self.guard.prompt = self.guard.admission.is_prompt(epoch);
         let outcome = self.guard.current(false);
-        if outcome == Delivery::Accepted && !self.guard.admission.desktop_blocked(Some(epoch)) {
+        if outcome == Delivery::Accepted
+            && !self.guard.prompt
+            && !self.guard.admission.desktop_blocked(Some(epoch))
+        {
             self.guard.probe.begin(epoch);
             self.guard
                 .probe
@@ -419,6 +444,9 @@ impl<'a> Desktop<'a> {
         if self.paused() || !current() {
             return self.release();
         }
+        if self.guard.prompt && !answers_prompt(event) {
+            return true;
+        }
         let outcome = self
             .ledger
             .apply_guarded(event, self.guard.displays.layout, |record| {
@@ -439,15 +467,31 @@ impl<'a> Desktop<'a> {
         }
     }
 
+    /// At the end of a session, for ups that a desktop switch deferred and no
+    /// later lease confirmed. Only once the ordinary desktop has input again.
+    pub(crate) fn confirm_deferred(&mut self, epoch: u64) {
+        if self.paused() && epoch & 1 == 0 && !self.guard.admission.is_prompt(epoch) {
+            self.eligible(epoch);
+        }
+    }
+
     pub(crate) fn release(&mut self) -> bool {
         self.guard.probe.release();
         if !self.cleanup_failed {
-            self.cleanup_failed = !self
+            let mut settled = self
                 .ledger
                 .release(|record| self.guard.insert(record, None) == Delivery::Accepted);
+            if !settled && self.paused() {
+                // A switch between two ups defers the rest.
+                settled = self
+                    .guard
+                    .access
+                    .settle(Delivery::Suspended, &mut self.ledger);
+            }
+            self.cleanup_failed = !settled;
             if self.cleanup_failed {
                 self.guard.access.settle(Delivery::Failed, &mut self.ledger);
-            } else if self.guard.access == Access::Ready {
+            } else if self.guard.access == Access::Ready && !self.guard.prompt {
                 self.confirm_releases();
             }
         }

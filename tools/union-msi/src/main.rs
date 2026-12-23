@@ -7,11 +7,18 @@ mod installer;
 mod payload;
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let mut args = env::args_os().skip(1);
-    let (Some(payload), Some(output), None) = (args.next(), args.next(), args.next()) else {
-        return Err("usage: union-msi <payload-dir> <new-output.msi>".into());
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    let (payload, output, consent) = match args.as_slice() {
+        [payload, output] => (payload, output, false),
+        // Installs a LocalSystem service, so never inferred from the payload.
+        [payload, output, flag] if flag == "--consent-service" => (payload, output, true),
+        _ => {
+            return Err(
+                "usage: union-msi <payload-dir> <new-output.msi> [--consent-service]".into(),
+            );
+        }
     };
-    installer::build(Path::new(&payload), Path::new(&output))
+    installer::build(Path::new(payload), Path::new(output), consent)
 }
 
 fn main() -> ExitCode {

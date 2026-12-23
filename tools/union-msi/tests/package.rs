@@ -287,6 +287,64 @@ fn installs_the_complete_runtime_tree_and_links_only_the_gui() {
 }
 
 #[test]
+fn consent_service_needs_both_the_program_and_the_explicit_option() {
+    let build = |dir: &Path, output: &Path| {
+        Command::new(env!("CARGO_BIN_EXE_union-msi"))
+            .arg(dir)
+            .arg(output)
+            .arg("--consent-service")
+            .output()
+            .unwrap()
+    };
+    let dir = payload();
+    let out = dir.path().join("Union.msi");
+    assert!(!build(dir.path(), &out).status.success(), "no program");
+    let program = dir.path().join("union-consent.exe");
+    fs::write(&program, image(pe::IMAGE_SUBSYSTEM_WINDOWS_GUI)).unwrap();
+    assert!(!build(dir.path(), &out).status.success(), "not a service");
+    fs::write(&program, image(pe::IMAGE_SUBSYSTEM_WINDOWS_CUI)).unwrap();
+    assert!(!self::build(dir.path(), &out).status.success(), "no option");
+    assert!(!out.exists());
+    assert!(build(dir.path(), &out).status.success());
+
+    let mut package = msi::open(out).unwrap();
+    let service = only_row(&mut package, "ServiceInstall");
+    assert_eq!(service["Name"].as_str(), Some("UnionConsent"));
+    assert_eq!(service["ServiceType"], Value::Int(16)); // own process, not interactive
+    assert_eq!(service["StartType"], Value::Int(2)); // with Windows
+    assert_eq!(service["StartName"], Value::Null); // LocalSystem
+    assert_eq!(service["Arguments"], Value::Null);
+    let control = only_row(&mut package, "ServiceControl");
+    assert_eq!(control["Name"].as_str(), Some("UnionConsent"));
+    // Start on install; stop on both; delete on uninstall.
+    assert_eq!(control["Event"], Value::Int(1 | 2 | 0x20 | 0x80));
+    let components = rows(&mut package, "Component");
+    let files = rows(&mut package, "File");
+    for row in [&service, &control] {
+        let id = row["Component_"].as_str().unwrap();
+        let key = &find(&components, "Component", id)["KeyPath"];
+        let file = find(&files, "File", key.as_str().unwrap());
+        assert_eq!(long_name(&file["FileName"]), "union-consent.exe");
+    }
+    assert!(!package.has_table("CustomAction"));
+
+    // Turning the option on or off at one version replaces the other package.
+    let dir = payload();
+    let plain = dir.path().join("Union.msi");
+    assert!(self::build(dir.path(), &plain).status.success());
+    let mut other = msi::open(plain).unwrap();
+    let [with, without] = [&mut package, &mut other].map(|package| rows(package, "Property"));
+    for (name, same) in [
+        ("ProductCode", false),
+        ("ProductVersion", true),
+        ("UpgradeCode", true),
+    ] {
+        let [a, b] = [&with, &without].map(|rows| &find(rows, "Property", name)["Value"]);
+        assert_eq!(a == b, same, "{name}");
+    }
+}
+
+#[test]
 fn machine_install_can_be_removed_or_upgraded_but_not_downgraded() {
     let dir = payload();
     let out = dir.path().join("Union.msi");

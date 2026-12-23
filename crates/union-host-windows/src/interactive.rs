@@ -4,9 +4,10 @@
 
 use union_core::{
     geometry::{NormalizedPointer, PixelBounds, normalize_host_pointer},
-    lease::{HeldInput, Key},
+    lease::{HeldInput, Key, MouseButton},
     session::InputEvent,
 };
+use union_host_windows::consent::Input;
 
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod native;
@@ -172,6 +173,42 @@ enum Record {
     },
 }
 
+/// Everything else is dropped before the ledger sees it.
+fn answers_prompt(event: InputEvent) -> bool {
+    match event {
+        InputEvent::Pointer { .. }
+        | InputEvent::Down(HeldInput::Button(MouseButton::Left))
+        | InputEvent::Up(HeldInput::Button(MouseButton::Left)) => true,
+        InputEvent::Down(HeldInput::Key(key)) | InputEvent::Up(HeldInput::Key(key)) => {
+            Input::key(key, true).is_some()
+        }
+        _ => false,
+    }
+}
+
+/// Cleanup has no position of its own. Let go in the corner: a lease that
+/// ends mid-press must not complete a click on whatever is under the pointer.
+fn prompt_input(record: Record, layout: Layout) -> Option<Input> {
+    match record {
+        Record::Move(at) => Some(Input::Move(at)),
+        Record::Physical {
+            input: HeldInput::Button(MouseButton::Left),
+            down,
+            at,
+            ..
+        } => Some(Input::Left {
+            at: at.or_else(|| layout.point(0, 0))?,
+            down,
+        }),
+        Record::Physical {
+            input: HeldInput::Key(key),
+            down,
+            ..
+        } => Input::key(key, down),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Delivery {
     Accepted,
@@ -203,10 +240,17 @@ impl Access {
         if *self == Self::Lost || (!cleanup && self.terminal()) {
             return Delivery::Failed;
         }
+        if cleanup && *self == Self::Paused {
+            return Delivery::Suspended;
+        }
         match input {
-            // Cleanup implies outstanding debt. A switch here cannot pause
-            // and must veto every remaining up, even after a quick return.
+            // A switch during cleanup vetoes every remaining up, even after
+            // a quick return. `settle` then defers that debt.
             Some(true) if cleanup => return Delivery::Accepted,
+            Some(false) if cleanup && *self == Self::Ready => {
+                *self = Self::Paused;
+                return Delivery::Suspended;
+            }
             Some(active) if !cleanup && layout_matches() => {
                 if active {
                     *self = Self::Ready;
@@ -225,9 +269,13 @@ impl Access {
     // the cancellation/drop path. Default can be interactive again by now.
     fn cleanup_current(&mut self, switched: bool) -> bool {
         if switched {
-            *self = Self::Lost;
+            *self = if self.terminal() {
+                Self::Lost
+            } else {
+                Self::Paused
+            };
         }
-        *self != Self::Lost
+        !matches!(self, Self::Paused | Self::Lost)
     }
 
     // A refused edge may follow an accepted prefix of a compound event.
@@ -236,11 +284,8 @@ impl Access {
         if outcome == Delivery::Failed && *self != Self::Lost {
             *self = Self::Stopped;
         }
-        if *self == Self::Paused {
-            ledger.pointer = None;
-            if ledger.packet.is_some() || !ledger.held.is_empty() {
-                *self = Self::Lost;
-            }
+        if *self == Self::Paused && !ledger.defer() {
+            *self = Self::Lost;
         }
         !self.terminal()
     }
@@ -319,6 +364,18 @@ impl Ledger {
     /// Releases repeated, and those Windows has not been seen to apply.
     fn releases(&self) -> (u64, usize) {
         (self.repeated, self.released.len())
+    }
+
+    /// The keys that open or answer a prompt can still be down when Windows
+    /// switches desktops. Their ups cannot follow. Leave them to `confirm`,
+    /// which acts only on the ordinary desktop and only if they read as down.
+    /// Half a Unicode unit has no key state to read, so it stays a failure.
+    fn defer(&mut self) -> bool {
+        self.pointer = None;
+        for input in std::mem::take(&mut self.held) {
+            self.note_release(input);
+        }
+        self.packet.is_none()
     }
 
     fn note_release(&mut self, input: HeldInput) {

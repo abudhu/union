@@ -288,24 +288,109 @@ fn desktop_switch_allows_only_clean_custody_and_requires_new_layout_proof() {
 }
 
 #[test]
-fn desktop_switch_never_replays_an_unresolved_press_or_unicode_prefix() {
-    for key in [Some(CTRL), Some(BUTTON), None] {
+fn a_press_that_opens_a_prompt_is_let_go_only_back_on_the_ordinary_desktop() {
+    for input in [CTRL, BUTTON] {
         let mut ledger = Ledger::default();
-        if let Some(input) = key {
-            ledger.held.push(input);
-        } else {
-            ledger.packet = Some(65);
-        }
+        ledger.held.push(input);
         let mut access = Access::Ready;
         let refused = access.check(Some(false), false, || true);
-        assert!(!access.settle(refused, &mut ledger));
-        assert_eq!(access, Access::Lost);
-        assert!(!ledger.release(|_| access.check(Some(true), true, || true) == Delivery::Accepted));
-        assert_eq!(ledger.counts(), (0, 0, 1));
+        assert!(access.settle(refused, &mut ledger));
+        assert_eq!(access, Access::Paused);
+        assert!(ledger.release(|_| panic!("no up on another desktop")));
+        assert_eq!(ledger.counts(), (0, 0, 0));
+        ledger.confirm(|| false, |_| panic!("unreadable"), |_| panic!("paused"));
+        assert_eq!(ledger.releases(), (0, 1));
+        let mut sent = Vec::new();
+        ledger.confirm(
+            || true,
+            |_| true,
+            |record| {
+                sent.push(record);
+                true
+            },
+        );
+        assert_eq!(sent, [up(input)]);
+        assert_eq!(ledger.releases(), (1, 0));
     }
+    // Half a Unicode unit cannot be observed later.
+    let mut ledger = Ledger {
+        packet: Some(65),
+        ..Ledger::default()
+    };
     let mut access = Access::Ready;
+    let refused = access.check(Some(false), false, || true);
+    assert!(!access.settle(refused, &mut ledger));
+    assert_eq!(access, Access::Lost);
+    assert!(!ledger.release(|_| access.check(Some(true), true, || true) == Delivery::Accepted));
+    assert_eq!(ledger.counts(), (0, 0, 1));
+    // One observed switch vetoes the rest of a cleanup, even after a return.
+    let mut access = Access::Ready;
+    for input in [false, true] {
+        assert_eq!(
+            access.check(Some(input), true, || true),
+            Delivery::Suspended
+        );
+    }
+    let mut access = Access::Stopped;
     assert_eq!(access.check(Some(false), true, || true), Delivery::Failed);
-    assert_eq!(access.check(Some(true), true, || true), Delivery::Failed);
+    assert_eq!(access, Access::Lost);
+}
+
+#[test]
+fn a_prompt_accepts_only_an_answer_and_cleanup_never_completes_one() {
+    let key = |scan, extended| HeldInput::Key(Key { scan, extended });
+    let left = HeldInput::Button(MouseButton::Left);
+    for event in [
+        POINT,
+        InputEvent::Down(left),
+        InputEvent::Up(left),
+        InputEvent::Down(key(0x1c, false)),
+        InputEvent::Up(ESCAPE),
+        InputEvent::Down(key(0x0f, false)),
+    ] {
+        assert!(answers_prompt(event), "{event:?}");
+    }
+    for event in [
+        InputEvent::Down(KEY),
+        InputEvent::Up(CTRL),
+        InputEvent::Down(BUTTON),
+        InputEvent::Down(HeldInput::Button(MouseButton::Right)),
+        InputEvent::Down(key(0x39, false)),
+        InputEvent::Text('y'),
+        InputEvent::Wheel { dx: 0, dy: 120 },
+        InputEvent::Paste(union_core::wire::PasteStamp {
+            source: 0,
+            target: 1,
+            id: 1,
+        }),
+    ] {
+        assert!(!answers_prompt(event), "{event:?}");
+    }
+    let mut ledger = Ledger::default();
+    let mut sent = Vec::new();
+    for event in [POINT, InputEvent::Down(left)] {
+        assert!(ledger.apply(event, LAYOUT, |record| {
+            sent.push(prompt_input(record, LAYOUT).unwrap());
+            true
+        }));
+    }
+    assert!(ledger.release(|record| {
+        sent.push(prompt_input(record, LAYOUT).unwrap());
+        true
+    }));
+    let corner = LAYOUT.point(0, 0).unwrap();
+    assert_ne!(corner, AT);
+    assert_eq!(
+        sent,
+        [
+            Input::Move(AT),
+            Input::Left { at: AT, down: true },
+            Input::Left {
+                at: corner,
+                down: false
+            },
+        ]
+    );
 }
 
 #[test]
@@ -328,8 +413,11 @@ fn capture_switch_between_cleanup_edges_keeps_the_remaining_debt() {
     }));
     assert_eq!(sent, [up(BUTTON)]);
     assert_eq!(ledger.held, [CTRL, KEY]);
-    assert_eq!(access, Access::Lost);
+    assert_eq!(access, Access::Paused);
     assert!(!access.cleanup_current(false));
+    assert!(access.settle(Delivery::Suspended, &mut ledger));
+    assert_eq!(ledger.counts().2, 0);
+    assert_eq!(ledger.releases(), (0, 3));
 }
 
 #[test]

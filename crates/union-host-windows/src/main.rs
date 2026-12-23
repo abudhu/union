@@ -24,6 +24,8 @@ mod loopback_outcome;
 #[cfg(all(windows, target_arch = "aarch64"))]
 #[path = "bin/desktop/panel.rs"]
 mod panel;
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod prompt;
 mod report;
 mod supervisor;
 mod video_capabilities;

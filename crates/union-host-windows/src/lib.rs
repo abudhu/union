@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod codec;
+pub mod consent;
 pub mod stream;
 #[cfg(test)]
 mod stream_tests;
