@@ -162,7 +162,8 @@ If focus changed, move out and back in. Wait for green before clicking or
 typing. The old grant cannot resume automatically. Test with an ordinary
 window such as Notepad. While an elevated app has focus, Windows ignores
 all input from Union. Press **Control–Escape** on the Mac to open Start,
-then select an ordinary window. Union still cannot control the elevated app.
+then select an ordinary window. To work in the elevated app itself, see
+[administrator windows](#administrator-windows-optional).
 The trial report separates requests, grants and input frames sent after
 the last desktop pause. Compare with Windows `inserted_after_return`;
 insertion is not proof that a particular app received an event.
@@ -249,14 +250,15 @@ The ARM64 MSI installs **Union** in the Start menu and the WinUI 3 app,
 its private runtime, the desktop controller and the streaming host in
 Program Files. Approve installation only on a device that permits this build.
 The development MSI is unsigned. It does not open a
-firewall port, start sharing, change UAC or grant control of administrator
-windows. It installs a service only if it was built with `--consent-service`.
+firewall port, start sharing or change UAC. It installs a service only if it
+was built with `--consent-service`.
 The new executable path may need separate network approval. If
 Windows or policy blocks it, stop. Do not change protections to continue.
 
-1. Close any old Windows host and **uninstall Union first**. Installing over an
-   older copy once left the app unable to open. Uninstalling keeps the pairing.
-   Install `Union-Setup-arm64.msi`, then open
+1. Close any old Windows host and Union itself. Install
+   `Union-Setup-arm64.msi`. From 0.3.1 it can replace an older version directly.
+   If Union does not open afterwards, uninstall it and install again;
+   uninstalling keeps the pairing. Then open
    **Union** normally, not as administrator. Use the Windows account that
    paired with the Mac. Put the existing `mac.union-peer` in
    `%USERPROFILE%\Downloads` for import. No private key belongs in the setup folder.
@@ -328,15 +330,33 @@ the same version turns the service on or off. Uninstalling Union removes it.
   completed from the Mac.** The lock and sign-in screens are never shown.
 - Disconnecting never answers. The prompt stays on Windows until you answer it
   there or it expires, normally after two minutes.
-- An approved app still runs as administrator, and Union still cannot type in
-  it. Use **Control–Escape** to get back to an ordinary window.
+- An approved app runs as administrator. Use **Control–Escape** to get back to
+  an ordinary window, or turn on the option below to work in it.
 
 The service runs as LocalSystem. It has no network access of its own, accepts
 only the installed `union-host.exe` in the signed-in session, and never answers
-by itself. **Anyone who controls the paired Mac during a session could approve
-an administrator prompt.** The same applies to malware that takes over the
-host process. Install it only on a PC whose administrator allows that. See the
+by itself. **Installing it is the security decision.** Anyone who controls the
+paired Mac during a session could approve an administrator prompt. So could
+malware running as you on the PC, by misusing the host program, even while
+sharing is off. Install it only on a PC whose administrator allows that. See the
 [assessment](docs/windows-consent-assessment.md).
+
+### Administrator windows (optional)
+
+**Control administrator windows** on the Windows app lets the Mac type and click
+in apps that already run as administrator, such as an elevated PowerShell. It
+needs the permission prompt service. **Not yet tested with a real administrator
+window.**
+
+- It is off for each new approval. Turn it on before **Review sharing**. It
+  stays on for reconnects within that approval, then resets. On the command
+  line, add `--administrator-windows` before the duration.
+- If the service is missing or stops, control pauses briefly and then continues
+  in ordinary windows only.
+- It works only while UAC dims the screen for prompts, the Windows default.
+- **The switch is not a security boundary.** Once the service is installed,
+  malware running as you could use this route without a permission prompt,
+  even with the switch off.
 
 On the Mac, **Change…** opens the pairing editor. A desktop build keeps its
 packaged Windows fingerprint pinned. Changes are remembered only after
@@ -388,8 +408,8 @@ Fit, Command–2 for Pixel Perfect and Command–3 for Sharper Fit):
   app received input. **Red with a prohibited pointer** means repeated
   Windows cursor samples did not match. Input is still sent. Stop typing.
   If an elevated app has focus, press **Control–Escape** to open Start and
-  select an ordinary window. This recovery is new and not yet verified on
-  the Surface. The warning cannot identify elevation and may also follow
+  select an ordinary window. This worked on the Surface with its lid open.
+  The warning cannot identify elevation and may also follow
   local mouse movement. After Control–Option–Escape,
   leave and re-enter or choose **Resume Control on Next Move** and move over
   the picture within five seconds with all buttons and modifiers released.
@@ -556,7 +576,10 @@ and notice can arrive independently. A notice alone is not a restart.
 not UAC prompts. A prompt shown in Union counts twice: once when it appears
 and once when it closes. Windows `live_view.input.consent` counts prompts shown
 and input records sent to them, never the answer, and holds the latest reason a
-prompt could not be shown. Windows `live_view.input.desktop_pauses` and
+prompt could not be shown. `live_view.input.elevated` appears only with control
+of administrator windows on. It counts helper connections and the records sent
+through it, and holds the latest reason it was missing. Windows
+`live_view.input.desktop_pauses` and
 `desktop_returns` record detected switches away and back, including when
 the Mac had no grant. **Hover waits canceled** counts interrupted automatic
 recovery attempts; **Grant timeouts** counts initial grant responses that

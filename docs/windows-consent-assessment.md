@@ -4,8 +4,8 @@
 
 | Question | Answer | State |
 | --- | --- | --- |
-| 1. Recover from an elevated window | Yes, without new privilege | Built. Windows calls passed in the VM; not yet used through Union. The Surface session below got stuck here |
-| 2. Control the elevated app | Yes, with a signed UIAccess helper | Not built |
+| 1. Recover from an elevated window | Yes, without new privilege | Built. Control–Escape worked for the operator on the Surface with its lid open |
+| 2. Control the elevated app | Yes, through the same LocalSystem service as question 3 | Built, off by default. **Not yet tested with a real elevated window** |
 | 3. Read and answer the real UAC prompt | Yes, with an optional LocalSystem service. Microsoft does not document remote consent as a supported scenario | Built. The operator declined one prompt and approved one through Union, in the VM and on the Surface with its lid open |
 
 ## 1. Recovery
@@ -31,11 +31,23 @@
 | One repeated release | Cleared it; the next Shift press and release worked |
 | Cost of the foreground check | 14 µs per input frame or heartbeat, only while a release is outstanding |
 
-**Not tested:** the assembled host on Windows, a paired session, the Surface, a closed lid, or a disconnect while the elevated window has focus. In that last case the release cannot be delivered. The report counts it as `unconfirmed_releases`, and Windows may keep the key down until it is pressed again locally.
+On the Surface with its lid open, the operator reported that Control–Escape worked and that every window except the elevated one could then be selected. This rests on that report alone: the one Windows record from that day has `start_requests` 0, so it covers a different session.
+
+**Not tested:** a closed lid, or a disconnect while the elevated window has focus. In that last case the release cannot be delivered. The report counts it as `unconfirmed_releases`, and Windows may keep the key down until it is pressed again locally.
 
 ## 2. Elevated apps
 
-An ordinary process cannot do this. The documented route is [UIAccess](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-securityoverview): a signed program in Program Files with `uiAccess="true"`. It does not need to run as administrator, but Microsoft intends it for assistive technology and it does not reach the UAC prompt. It would be a small input-only helper; the network host stays ordinary.
+An ordinary process cannot do this. The documented route is [UIAccess](https://learn.microsoft.com/en-us/windows/win32/winauto/uiauto-securityoverview): a signed program in Program Files with `uiAccess="true"`. Microsoft intends it for assistive technology, and it needs a code-signing certificate that Windows trusts.
+
+Union has no such certificate and already has the LocalSystem service from question 3, so the service now also starts an input helper on the ordinary desktop.
+
+- **Off by default.** The operator turns it on for each sharing approval. Without it the host inserts input itself, as before.
+- **Input only.** The host sends one 8-byte record at a time, and the helper checks and inserts it. It has no text beyond keystrokes, files, commands, windows or network.
+- **Everything goes through it while it is connected,** so the host does not have to guess whether the front window is elevated. The host still decides who may send input and when.
+- **Not on the UAC or lock screen.** The helper checks before every record that the ordinary desktop has the input. It does not run at all when UAC is set not to dim the screen, because a prompt would then appear on the ordinary desktop.
+- **If it stops,** the current grant ends, held keys are released and control continues in ordinary windows. If the host disappears, the helper releases what the host held.
+
+**Tested so far:** unit tests, Windows ARM64 lint and two independent code reviews, whose findings were fixed. **Not tested:** typing or clicking in an elevated window, releases, disconnects, a stopped service, added input delay, or anything on the Surface.
 
 ## 3. The genuine UAC prompt
 
@@ -55,13 +67,19 @@ An ordinary process cannot do this. The documented route is [UIAccess](https://l
 
 ### What was built
 
-- **Service.** `union-consent.exe` starts with Windows and waits on a local pipe. It admits only `union-host.exe` from its own Program Files folder, in the console session, and starts one helper per connection. It never reads the caller's messages.
+- **Service.** `union-consent.exe` starts with Windows and waits on two local pipes, one per kind of helper. It admits only `union-host.exe` from its own Program Files folder, in the console session, and starts one helper per connection. It never reads the caller's messages.
 - **Helper.** It runs as LocalSystem on the Winlogon desktop and acts only while a window of Windows' own `consent.exe` is in front there. It copies the picture into memory shared read-only with the host. It accepts pointer moves, the left button and nine navigation keys, checked again for every record. No network, clipboard, files, commands, text or stored decisions.
 - **Host.** Network, pairing, encoding and ordinary input stay unelevated and unchanged. The host contacts the service only while the ordinary desktop is unavailable, and checks that LocalSystem owns the pipe.
 - **Authority.** Each prompt needs a new picture and a new grant. A lock screen, another dialog in front, a stale picture, a disconnect or a helper exit ends it. A held button is released in the screen corner, so a disconnect cannot complete a click.
 - **Without the service** the picture pauses and the prompt waits on the Surface, as before.
 
-**Main risk.** Anyone who controls the paired Mac, or takes over the ordinary host process, could approve an administrator prompt during a session. The service identifies the host by its installed file, not by a signature, and cannot tell whether other code of the same user has tampered with that process. Without the service, approval takes someone at the Surface.
+**Main risk: installing the service is the trust decision.**
+
+- Anyone who controls the paired Mac during a session could approve an administrator prompt.
+- Malware running as the same user could do the same at any time. The service identifies the host by its installed file. It cannot tell whether other code started that file or tampered with the process.
+- The input helper adds a route without any prompt: such malware could type into a window that already runs as administrator. **The switch in the app does not prevent this,** because the service cannot tell the operator from other code of the same user.
+
+Without the service, approval takes someone at the Surface.
 
 ### VM evidence
 
@@ -86,16 +104,18 @@ Build `2bfea12`, 2026-12-22, H.264, 60 fps, lid open, service installed by the M
 | Repeat and choose **Yes** | Passed. PowerShell opened as administrator |
 | Windows report | 2 prompts shown, 225 records inserted into them, no error, 0 unresolved, 0 unconfirmed |
 | Mac report | 4 pauses, 4 reveals, longest reveal wait 63 ms, 0 video restarts |
-| Work on after **Yes** | **Failed.** The elevated window had focus, so nothing in Windows responded to Union. The operator clicked an ordinary window on the Surface to recover. `start_requests` was 0, so Control–Escape was not used |
-| Install over the previous version | **Failed.** The service ran but the Union window never appeared. Uninstalling and installing again fixed it. Cause not established |
+| Work on after **Yes** | **Failed.** The elevated window had focus, so nothing in Windows responded to Union. The operator clicked an ordinary window on the Surface to recover. `start_requests` was 0, so Control–Escape was not used in this session |
+| Install over the previous version | **Failed.** The service ran but the Union window never appeared. Uninstalling and installing again fixed it. Reproduced in the VM and fixed in 0.3.1, below |
 
 While Windows ignored the pointer, the Mac showed the "not allowed" cursor. That is Union's own warning, not a Windows cursor.
+
+**The failed upgrade.** Windows Installer ranked the installed WinUI DLLs above identical ones in the new package and skipped them. Removing the old version then deleted the only copies. The package now always writes its files (`REINSTALLMODE=amus`). In the VM, a per-user copy of the 0.3.1 package replaced `2bfea12` with no file missing, and the Union window opened. The package itself, installed for all users with its service, has not been tested as an upgrade.
 
 **Not tested:** a closed lid, disconnecting from the Surface during a prompt, HEVC, locking Windows during a prompt, or a second prompt replacing the first.
 
 ### Before relying on it
 
-1. **Surface test.** Control–Escape recovery first, then the steps below with the lid closed.
+1. **Tests.** Administrator windows in the VM, then on the Surface. Then the steps below with the lid closed.
 2. **Work device approval.** The Surface is a work machine. Its administrator should agree to a LocalSystem component that can answer UAC prompts.
 3. **Code signing.** The MSI is unsigned, so Windows shows an unknown publisher and policy may block it.
 
