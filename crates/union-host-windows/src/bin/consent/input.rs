@@ -95,7 +95,13 @@ pub(super) fn run(service: u32, pipe: usize) -> Result<()> {
                     }
                     sent
                 }
-                Some(Request::Available(input)) => injection::available(input),
+                Some(Request::Available(input)) => {
+                    let up = injection::available(input);
+                    if up {
+                        held.settle(input);
+                    }
+                    up
+                }
                 None => false,
             };
         if pipe.write_all(&[yes.into()]).is_err() {

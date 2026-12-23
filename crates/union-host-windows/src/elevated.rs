@@ -169,10 +169,15 @@ impl Held {
             Action::Key { key, down } => (HeldInput::Key(key), down),
             Action::Button { button, down, .. } => (HeldInput::Button(button), down),
         };
-        self.inputs.retain(|&held| held != input);
+        self.settle(input);
         if down {
             self.inputs.push(input);
         }
+    }
+
+    /// This input was seen up, so a later down belongs to someone else.
+    pub fn settle(&mut self, input: HeldInput) {
+        self.inputs.retain(|&held| held != input);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -334,5 +339,16 @@ mod tests {
             settled.note(button(down, Some(AT)));
         }
         assert!(settled.is_empty());
+        // Seen up after a prompt took its release: the next down is local.
+        settled.note(key(0x2a, true));
+        settled.note(key(0x1c, true));
+        settled.settle(HeldInput::Key(Key {
+            scan: 0x1c,
+            extended: false,
+        }));
+        assert_eq!(
+            settled.releases(|_| true).collect::<Vec<_>>(),
+            [key(0x2a, false)]
+        );
     }
 }
