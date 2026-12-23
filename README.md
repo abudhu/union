@@ -151,8 +151,9 @@ not Windows grants.
 stops accepting input (for example, when a UAC prompt appears), the
 interactive host suspends capture and input. The matched Mac viewer covers
 the picture with a pause message, even when the pointer is outside the
-window. Handle the prompt **on the Surface**. Union
-does not display or control the secure desktop. Leave UAC enabled.
+window. Handle the prompt **on the Surface**, unless the optional
+[permission prompt service](#windows-permission-prompts-in-union-optional)
+is installed. Leave UAC enabled.
 
 The trial clock keeps running. Once the original desktop returns and a
 fresh picture appears, move the mouse inside the already focused picture
@@ -247,9 +248,10 @@ CLI viewer keeps its timed limit. Do not leave control running unattended.
 The ARM64 MSI installs **Union** in the Start menu and the WinUI 3 app,
 its private runtime, the desktop controller and the streaming host in
 Program Files. Approve installation only on a device that permits this build.
-The development MSI is unsigned. It does not install a service, open a
+The development MSI is unsigned. It does not open a
 firewall port, start sharing, change UAC or grant control of administrator
-windows. The new executable path may need separate network approval. If
+windows. It installs a service only if it was built with `--consent-service`.
+The new executable path may need separate network approval. If
 Windows or policy blocks it, stop. Do not change protections to continue.
 
 1. Close any old Windows host. Install `Union-Setup-arm64.msi`, then open
@@ -281,7 +283,8 @@ Windows or policy blocks it, stop. Do not change protections to continue.
    clean Mac disconnect permits another connection within two minutes, up to
    eight sessions per Windows approval. Each needs fresh approval on the Mac.
    A failed session or report save stops the group. Check any unconfirmed exit
-   on Windows before retrying. If Windows shows UAC, respond on the Surface.
+   on Windows before retrying. Without the permission prompt service, answer
+   UAC on the Surface.
 5. `%LOCALAPPDATA%\Union` holds the profile, `Last Trial.txt` (last admitted
    session), `Previous Trial.txt` and `Last Listener.txt` (no admission). Choosing a profile also
    enables `Windows Trial.txt` and `Windows Listener.txt` in the selected
@@ -304,6 +307,34 @@ cargo run --locked --manifest-path tools/union-msi/Cargo.toml -- PAYLOAD_DIR Uni
 
 Use a new output file. Increment the three-part package version for each
 released upgrade. Keep the profile separate from the MSI.
+
+### Windows permission prompts in Union (optional)
+
+With this service installed, a Windows Yes/No permission prompt appears in the
+Union picture and you answer it from the Mac. **Yes and No both passed in the
+ARM64 VM. It is not yet verified on the Surface.**
+
+To build it, also put `union-consent.exe` in `PAYLOAD_DIR` and add
+`--consent-service` to the `union-msi` command. Installing the other package at
+the same version turns the service on or off. Uninstalling Union removes it.
+
+- The picture is covered while Windows switches to the prompt. When the prompt
+  appears, move or click inside the picture and wait for green, then answer.
+  The previous grant does not carry over, in either direction.
+- Only the pointer, the left button, Enter, Escape, Tab, Shift and the arrow
+  keys reach a prompt. **Prompts that ask for a password or PIN cannot be
+  completed from the Mac.** The lock and sign-in screens are never shown.
+- Disconnecting never answers. The prompt stays on Windows until you answer it
+  there or it expires, normally after two minutes.
+- An approved app still runs as administrator, and Union still cannot type in
+  it. Use **Control–Escape** to get back to an ordinary window.
+
+The service runs as LocalSystem. It has no network access of its own, accepts
+only the installed `union-host.exe` in the signed-in session, and never answers
+by itself. **Anyone who controls the paired Mac during a session could approve
+an administrator prompt.** The same applies to malware that takes over the
+host process. Install it only on a PC whose administrator allows that. See the
+[assessment](docs/windows-consent-assessment.md).
 
 On the Mac, **Change…** opens the pairing editor. A desktop build keeps its
 packaged Windows fingerprint pinned. Changes are remembered only after
@@ -520,7 +551,10 @@ observed a reset, verified the notice, retired the decoder, flushed the
 renderer, accepted the new lane and enqueued its first frame. The reset
 and notice can arrive independently. A notice alone is not a restart.
 **Desktop pauses** counts desktop-loss notices received by the Mac,
-not UAC prompts. Windows `live_view.input.desktop_pauses` and
+not UAC prompts. A prompt shown in Union counts twice: once when it appears
+and once when it closes. Windows `live_view.input.consent` counts prompts shown
+and input records sent to them, never the answer, and holds the latest reason a
+prompt could not be shown. Windows `live_view.input.desktop_pauses` and
 `desktop_returns` record detected switches away and back, including when
 the Mac had no grant. **Hover waits canceled** counts interrupted automatic
 recovery attempts; **Grant timeouts** counts initial grant responses that
@@ -604,7 +638,7 @@ another. Command–W closes early. The report contains counts, not typed text.
 matching cleanup, and `restore_attempts` those that reached the macOS request.
 Even an accepted request does not prove the app came forward.
 
-The runtime design does not retain Sunshine, RustDesk or RDP and does not add a browser, cloud, streaming framework, privileged service or virtual display driver.
+The runtime design does not retain Sunshine, RustDesk or RDP and does not add a browser, cloud, streaming framework or virtual display driver. The only privileged component is the optional permission prompt service.
 
 ## Requirements
 

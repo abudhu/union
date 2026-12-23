@@ -6,7 +6,7 @@
 | --- | --- | --- |
 | 1. Recover from an elevated window | Yes, without new privilege | Built. Windows calls passed in the VM; not yet run through Union or on the Surface |
 | 2. Control the elevated app | Yes, with a signed UIAccess helper | Not built |
-| 3. Read and answer the real UAC prompt | Windows documents access for LocalSystem only. Microsoft does not document remote consent as a supported scenario | Not built. Needs the experiment and approvals below |
+| 3. Read and answer the real UAC prompt | Yes, with an optional LocalSystem service. Microsoft does not document remote consent as a supported scenario | Built. The operator declined one prompt and approved one through Union in the VM. Not yet run on the Surface |
 
 ## 1. Recovery
 
@@ -51,23 +51,48 @@ An ordinary process cannot do this. The documented route is [UIAccess](https://l
 - In [November 2026](https://learn.microsoft.com/en-us/answers/questions/6079966/supported-windows-11-integration-for-remote-assist) Microsoft support staff said there is no special API or partner program for the sign-in screen, and described a LocalSystem helper that follows the input desktop. In [December](https://learn.microsoft.com/en-us/answers/questions/6092977/supported-api-for-remote-interaction-with-windows) another said that design should not be considered officially validated. Both threads concern sign-in, not UAC consent.
 - Since January 2026, [credential dialogs restrict remote input](https://support.microsoft.com/en-us/servicing/os/windows/docs/2026/01/new-behavior-restricting-certain-applications-to-autofill-credentials-introduced-by-the-windows-janu). Elevated senders are a temporary exception. The article does not mention Yes/No consent prompts. Prompts that ask for a password or PIN stay out of scope.
 
-**Conclusion.** Capture and input by a LocalSystem helper are plausible and use documented interfaces. Remote consent is not a documented, supported scenario, and a Windows update could block it.
+**Conclusion.** A LocalSystem helper can show the prompt and deliver the operator's answer. Remote consent is not a documented, supported scenario, and a Windows update could block it.
 
-### Smallest design worth testing
+### What was built
 
-- An on-demand Windows service starts one LocalSystem helper in the console session, only while a paired session has control and the operator has enabled the feature locally.
-- The helper captures the consent desktop and accepts only pointer moves, clicks and a few navigation keys. No network, clipboard, files, commands, text entry or stored decisions.
-- The ordinary host keeps the network, pairing and encoding. It talks to the helper over a local pipe restricted to the exact user, session and signed host program.
-- Every prompt needs a fresh picture and a fresh grant. Nothing held or queued crosses the desktop switch. Disconnect, lock, a stale picture, lost focus or helper exit ends its authority. If the helper cannot tell a consent prompt from another secure screen, it sends no input.
-- Remove the service and today's behavior returns: the picture pauses and the prompt waits on the Surface.
+- **Service.** `union-consent.exe` starts with Windows and waits on a local pipe. It admits only `union-host.exe` from its own Program Files folder, in the console session, and starts one helper per connection. It never reads the caller's messages.
+- **Helper.** It runs as LocalSystem on the Winlogon desktop and acts only while a window of Windows' own `consent.exe` is in front there. It copies the picture into memory shared read-only with the host. It accepts pointer moves, the left button and nine navigation keys, checked again for every record. No network, clipboard, files, commands, text or stored decisions.
+- **Host.** Network, pairing, encoding and ordinary input stay unelevated and unchanged. The host contacts the service only while the ordinary desktop is unavailable, and checks that LocalSystem owns the pipe.
+- **Authority.** Each prompt needs a new picture and a new grant. A lock screen, another dialog in front, a stale picture, a disconnect or a helper exit ends it. A held button is released in the screen corner, so a disconnect cannot complete a click.
+- **Without the service** the picture pauses and the prompt waits on the Surface, as before.
 
-**Main risk.** Anyone who controls the paired Mac, or compromises the ordinary host while the feature is on, could approve an administrator prompt. Today that takes someone at the Surface.
+**Main risk.** Anyone who controls the paired Mac, or takes over the ordinary host process, could approve an administrator prompt during a session. The service identifies the host by its installed file, not by a signature, and cannot tell whether other code of the same user has tampered with that process. Without the service, approval takes someone at the Surface.
 
-### Before building it
+### VM evidence
 
-1. **VM experiment.** Show the prompt through a temporary LocalSystem helper, then have the operator decline one prompt and approve one through it. This needs permission to elevate and install a temporary service in the disposable VM. Failure of either picture or input ends this route.
-2. **Work device approval.** The Surface is a work machine. Its administrator must agree to a LocalSystem component that can answer UAC prompts.
-3. **Code signing.** The MSI is currently unsigned.
+`union-baseline`, 2026-12-22, default UAC settings, service installed by the MSI. The VM has no hardware encoder, so the test host used Windows' software H.264 encoder and throwaway identities. The Mac viewer had extra logging. Everything else was the branch's code.
+
+| Check | Result |
+| --- | --- |
+| Prompt picture on the Mac | Same prompt, program and publisher as on the VM's own display |
+| Operator chooses No, then Yes, in Union | Both worked and returned to the desktop. Windows report: 2 prompts shown, 153 records inserted into them, 0 unresolved, 0 unconfirmed |
+| Viewer killed while a prompt is showing | 0 records inserted; the prompt was still unanswered 111 s later |
+| Uninstall | Exit 0; service and program folder gone |
+
+An earlier attempt the same day failed and led to three fixes: the prompt's picture did not reach the encoder, the pause cover never lifted in Fit mode, and the pause text was cut off.
+
+**Not tested:** the Surface, its GPU and hardware encoder, a closed lid, HEVC, locking Windows during a prompt, a second prompt replacing the first, or replacing one MSI variant with the other.
+
+### Before relying on it
+
+1. **Surface test**, lid open and then closed, with the steps below.
+2. **Work device approval.** The Surface is a work machine. Its administrator should agree to a LocalSystem component that can answer UAC prompts.
+3. **Code signing.** The MSI is unsigned, so Windows shows an unknown publisher and policy may block it.
+
+## Surface check for permission prompts
+
+Install the MSI built with `--consent-service` and use the matching Mac app.
+
+1. Lid open: connect, start an app that needs administrator approval, and choose **No** in Union. Repeat with **Yes**.
+2. After each answer, confirm the desktop returns and you can type in Notepad.
+3. Raise a prompt and disconnect without answering. It must still be waiting on the Surface.
+4. Repeat steps 1 and 2 with the lid closed.
+5. In the Windows report, `consent.prompts_shown` should match the prompts you saw, `consent.error` should be absent, and `unresolved` and `unconfirmed_releases` should be 0.
 
 ## Surface check for recovery
 
