@@ -50,6 +50,7 @@ fn run_native(args: &[&str]) {
         "CoreMedia",
         "CoreVideo",
         "CoreGraphics",
+        "IOSurface",
         "Metal",
         "CoreFoundation",
         "VideoToolbox",

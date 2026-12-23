@@ -135,9 +135,15 @@ static void test_return_pump(void) {
 @end
 
 static void test_async_scale(void) {
-    CVPixelBufferRef image = NULL;
-    if (CVPixelBufferCreate(NULL, 32, 32, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, NULL, &image)) {
-        check(NO, "synthetic scale source"); return;
+    // Like VideoToolbox output. AVFoundation may report the visible picture
+    // through a different CVPixelBuffer over the same surface.
+    CFDictionaryRef shared = (__bridge CFDictionaryRef)
+        @{(__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey:@{}};
+    CVPixelBufferRef image = NULL, displayed = NULL;
+    if (CVPixelBufferCreate(NULL, 32, 32, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, shared, &image) ||
+        CVPixelBufferCreateWithIOSurface(NULL, CVPixelBufferGetIOSurface(image), NULL, &displayed) ||
+        displayed == image) {
+        check(NO, "synthetic scale source and its second wrapper"); return;
     }
     DelayedPass *filter = [DelayedPass new];
     filter->permit = dispatch_semaphore_create(0);
@@ -149,26 +155,27 @@ static void test_async_scale(void) {
     PictureStamp three = {3, 33, DisplayPixel}, four = {4, 44, DisplayPixel};
     UnionDisplay *display = [UnionDisplay new];
     CVPixelBufferRef newer = NULL;
-    check(!CVPixelBufferCreate(NULL, 32, 32, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, NULL, &newer),
+    check(!CVPixelBufferCreate(NULL, 32, 32, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, shared, &newer),
           "second same-size AV submission");
     [display submittedBuffer:image stamp:one];
     [display submittedBuffer:newer stamp:two];
-    check([display stampForBuffer:image].number == 1, "Fit first observed after a mode switch");
+    check([display stampForBuffer:displayed].number == 1, "Fit first observed after a mode switch");
     for (unsigned n = 3; n <= 4; ++n) {
         CVPixelBufferRef pending = NULL;
-        check(!CVPixelBufferCreate(NULL, 32, 32, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, NULL, &pending),
+        check(!CVPixelBufferCreate(NULL, 32, 32, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, shared, &pending),
               "distinct AV candidate while the previous raster remains visible");
         [display submittedBuffer:pending stamp:n == 3 ? three : four];
         CVPixelBufferRelease(pending);
     }
-    PictureStamp old = [display stampForBuffer:image];
+    PictureStamp old = [display stampForBuffer:displayed];
     check(old.number == 1 && old.receivedNS == 11 && old.mode == DisplayFit,
           "turnover cannot evict the visible AV raster or change its receipt or mode");
     check([display stampForBuffer:newer].number == 2 && [display stampForBuffer:newer].mode == DisplayPixel,
           "the next visible raster has its own mode");
     [display clearSubmissions];
-    check(![display stampForBuffer:image].number && ![display stampForBuffer:newer].number,
+    check(![display stampForBuffer:displayed].number && ![display stampForBuffer:newer].number,
           "flush retires visible and pending AV identities");
+    CVPixelBufferRelease(displayed);
     CVPixelBufferRelease(newer);
     check([queue poll:image stamp:one] == 2 && [queue settled] && [queue poll:image stamp:one] == 3 &&
           ![queue observation].number, "drawable exhaustion ends the job without a presentation");

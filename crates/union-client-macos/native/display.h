@@ -1,5 +1,6 @@
 // Live viewer only. The decoded clean aperture is the input coordinate space,
 // even when the renderer is presenting a differently sized Metal drawable.
+#import <IOSurface/IOSurface.h>
 #import <Metal/Metal.h>
 
 typedef NS_ENUM(NSInteger, DisplayMode) { DisplayFit, DisplayPixel, DisplaySharp };
@@ -109,8 +110,8 @@ enum { PanLeft = 10, PanRight, PanUp, PanDown, PanCenter, FullScreen, Geometry, 
     BOOL dirty, reattachSharp, remember, titled, rightHalf, fullHeight;
     BOOL fitPending;
     NSRect normalFrame, fitEnvelope, fittedFrame;
-    // Keep only a small set of immutable AV candidates. Comparing retained
-    // objects prevents address reuse and never mutates decoder output.
+    // Keep only a small set of immutable AV candidates. Retaining them keeps
+    // their surfaces, and so the compared IDs, from being recycled.
     id avBuffers[3];
     PictureStamp avStamps[3];
     unsigned avNext;
@@ -157,12 +158,19 @@ enum { PanLeft = 10, PanRight, PanUp, PanDown, PanCenter, FullScreen, Geometry, 
     avStamps[avNext] = stamp;
     avNext = (avNext + 1) % 3;
 }
+// AVFoundation may report the displayed picture through a new CVPixelBuffer
+// over the submitted surface, so object identity alone misses it.
+static BOOL same_surface(id submitted, CVPixelBufferRef displayed) {
+    IOSurfaceRef ours = submitted ? CVPixelBufferGetIOSurface((__bridge CVPixelBufferRef)submitted) : NULL;
+    IOSurfaceRef theirs = CVPixelBufferGetIOSurface(displayed);
+    return ours && theirs && IOSurfaceGetID(ours) == IOSurfaceGetID(theirs);
+}
 - (PictureStamp)stampForBuffer:(CVPixelBufferRef)image {
     // A lagging or unrecognized raster must never borrow a newer deadline.
-    if (avVisible == (__bridge id)image) return avVisibleStamp;
+    if (same_surface(avVisible, image)) return avVisibleStamp;
     for (unsigned n = 0; n < 3; ++n) {
         unsigned i = (avNext + n) % 3;
-        if (avBuffers[i] != (__bridge id)image) continue;
+        if (!same_surface(avBuffers[i], image)) continue;
         avVisible = avBuffers[i];
         avVisibleStamp = avStamps[i];
         return avVisibleStamp;
@@ -285,9 +293,11 @@ enum { PanLeft = 10, PanRight, PanUp, PanDown, PanCenter, FullScreen, Geometry, 
     desktopNotice.actions = @{@"bounds":NSNull.null, @"position":NSNull.null, @"contentsScale":NSNull.null};
     desktopNotice.alignmentMode = kCAAlignmentCenter;
     desktopNotice.wrapped = YES;
-    desktopNotice.fontSize = 18;
+    NSFont *font = [NSFont systemFontOfSize:18];
+    desktopNotice.font = (__bridge CFTypeRef)font;
+    desktopNotice.fontSize = font.pointSize;
     desktopNotice.foregroundColor = NSColor.whiteColor.CGColor;
-    desktopNotice.string = @"Windows control paused\nCheck the Surface.\nWhen video returns, move or click here. Wait for green.";
+    desktopNotice.string = @"Windows control paused\nA permission prompt can take a few seconds to appear here.\nIf nothing appears, check the Surface.\nWhen video returns, move or click here. Wait for green.";
     [desktopMask addSublayer:desktopNotice];
     [self refresh];
     return desktopMask.superlayer && desktopNotice.superlayer == desktopMask;
@@ -348,8 +358,13 @@ enum { PanLeft = 10, PanRight, PanUp, PanDown, PanCenter, FullScreen, Geometry, 
         if (desktopMask.superlayer != backing) [backing addSublayer:desktopMask];
         if (!NSEqualRects(desktopMask.frame, bounds)) desktopMask.frame = bounds;
         if (desktopNotice.contentsScale != scale) desktopNotice.contentsScale = scale;
-        CGFloat height = MIN(NSHeight(bounds), NSWidth(bounds) < 400 ? 120 : 72);
-        NSRect text = NSMakeRect(8, (NSHeight(bounds) - height) / 2, MAX(0, NSWidth(bounds) - 16), height);
+        CGFloat width = MAX(0, NSWidth(bounds) - 16);
+        NSRect lines = [desktopNotice.string boundingRectWithSize:NSMakeSize(width, CGFLOAT_MAX)
+            options:NSStringDrawingUsesLineFragmentOrigin
+            attributes:@{NSFontAttributeName:(__bridge NSFont *)desktopNotice.font} context:nil];
+        // CATextLayer's lines are about 1% taller, and it drops one that does not fit.
+        CGFloat height = MIN(NSHeight(bounds), ceil(NSHeight(lines) * 1.02));
+        NSRect text = NSMakeRect(8, (NSHeight(bounds) - height) / 2, width, height);
         if (!NSEqualRects(desktopNotice.frame, text)) desktopNotice.frame = text;
     }
     if (!NSEqualRects(bounds, layout.bounds) || layout.scale != scale) {

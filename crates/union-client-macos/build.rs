@@ -69,6 +69,7 @@ fn main() {
         "CoreMedia",
         "CoreVideo",
         "CoreGraphics",
+        "IOSurface",
         "Metal",
         "CoreFoundation",
         "VideoToolbox",

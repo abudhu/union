@@ -201,6 +201,31 @@ static void test_fitted_chrome(void) {
         check(!w.visible && window_pump_result(p) == -14, "Metal binding failure survives title change");
     }
 }
+// Rows of the notice that actually contain text, as AppKit would draw it.
+static unsigned notice_rows(CATextLayer *notice, CGFloat height) {
+    CATextLayer *copy = [CATextLayer layer];
+    copy.string = notice.string;
+    copy.font = notice.font;
+    copy.fontSize = notice.fontSize;
+    copy.wrapped = notice.wrapped;
+    copy.alignmentMode = notice.alignmentMode;
+    copy.foregroundColor = notice.foregroundColor;
+    copy.frame = NSMakeRect(0, 0, NSWidth(notice.frame), height);
+    size_t width = (size_t)ceil(NSWidth(notice.frame)), rows = (size_t)ceil(height);
+    NSMutableData *pixels = [NSMutableData dataWithLength:width * rows];
+    CGColorSpaceRef gray = CGColorSpaceCreateDeviceGray();
+    CGContextRef context = CGBitmapContextCreate(pixels.mutableBytes, width, rows, 8, width, gray, (CGBitmapInfo)kCGImageAlphaNone);
+    CGColorSpaceRelease(gray);
+    if (!context) return 0;
+    CGContextClipToRect(context, CGRectMake(0, 0, width, height));
+    [copy renderInContext:context];
+    CGContextRelease(context);
+    unsigned found = 0;
+    const uint8_t *row = pixels.bytes;
+    for (size_t y = 0; y < rows; ++y, row += width)
+        for (size_t x = 0; x < width; ++x) if (row[x] > 64) { ++found; break; }
+    return found;
+}
 static void test_desktop_pause(void) {
     UnionProbeWindow *p = [UnionProbeWindow new];
     HoverWindow *window = [HoverWindow new];
@@ -256,6 +281,14 @@ static void test_desktop_pause(void) {
           NSEqualRects(mask.frame, keyboard.bounds) && [notice.string length] &&
           !batch.owned && !input->prior && !input->scrolling && !input->residueY,
           "the unfocused viewer covers the whole stale picture and revokes control");
+    const NSSize sizes[] = {{684, 264}, {1280, 900}, {420, 320}, {300, 200}, {200, 320}, {560, 320}};
+    for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+        [keyboard setFrameSize:sizes[i]];
+        [input refresh];
+        unsigned complete = notice_rows(notice, 1000);
+        check(complete && notice_rows(notice, NSHeight(notice.frame)) == complete &&
+              NSContainsRect(mask.bounds, notice.frame), "no line of the pause notice is cut off");
+    }
     window.keyWindow = YES;
     [input rearmControl:nil];
     turn(0, @[move]);
