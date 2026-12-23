@@ -31,7 +31,9 @@ static NSArray<NSURL *> *dragSelection(NSPasteboard *board, NSDragOperation offe
 @property(nonatomic, readonly) NSArray<NSFilePromiseProvider *> *items;
 - (instancetype)initWithStagedRoots:(NSArray<NSURL *> *)roots;
 - (NSDragOperation)operationForContext:(NSDraggingContext)context;
-- (BOOL)authorizeDrop;
+// The guard runs on the promise queue under the publication lock. It must
+// only sample local state, never block, call AppKit or retain this source.
+- (BOOL)authorizeDropWhile:(BOOL (^)(void))live;
 - (void)cancel;
 @end
 
@@ -39,6 +41,7 @@ static NSArray<NSURL *> *dragSelection(NSPasteboard *board, NSDragOperation offe
     NSOperationQueue *_queue;
     NSArray<NSURL *> *_roots;
     NSMutableIndexSet *_remaining;
+    BOOL (^_live)(void);
     BOOL _cancelled;
 }
 - (instancetype)initWithStagedRoots:(NSArray<NSURL *> *)roots {
@@ -61,17 +64,24 @@ static NSArray<NSURL *> *dragSelection(NSPasteboard *board, NSDragOperation offe
 }
 // One source per gesture. Advertising Copy and staging roots do not authorize
 // a write. Only the owner of the accepted drop may release the promises.
-- (BOOL)authorizeDrop {
+- (BOOL)authorizeDropWhile:(BOOL (^)(void))live {
     @synchronized (self) {
-        if (_cancelled || _remaining) return NO;
+        if (_cancelled || _remaining || !live) return NO;
+        _live = [live copy];
         _remaining = [NSMutableIndexSet indexSetWithIndexesInRange:NSMakeRange(0, _items.count)];
         return YES;
     }
 }
+// Caller holds the same lock as cancel. Once the original admission is
+// gone, a later session cannot revive unclaimed items from this drag.
+- (BOOL)mayPublishLocked {
+    if (!_cancelled && !_live()) _cancelled = YES;
+    return !_cancelled;
+}
 - (NSURL *)claimRoot:(NSFilePromiseProvider *)item {
     NSUInteger index = [_items indexOfObjectIdenticalTo:item];
     @synchronized (self) {
-        if (_cancelled || index == NSNotFound || ![_remaining containsIndex:index]) return nil;
+        if (index == NSNotFound || ![_remaining containsIndex:index] || ![self mayPublishLocked]) return nil;
         [_remaining removeIndex:index];
         return _roots[index];
     }
@@ -138,7 +148,7 @@ static int copyStatus(int what, int stage, copyfile_state_t state, const char *s
                 error = errno;
             } else {
                 @synchronized (self) {
-                    error = _cancelled ? ECANCELED :
+                    error = ![self mayPublishLocked] ? ECANCELED :
                         renamex_np(partial.fileSystemRepresentation, url.fileSystemRepresentation, RENAME_EXCL) ? errno : 0;
                 }
             }

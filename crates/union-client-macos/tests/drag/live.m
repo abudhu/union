@@ -140,9 +140,12 @@ static BOOL map(NSRect image, NSPoint local, int *x, int *y) {
     NSURL *expected = bit ? [self.targetFolder URLByAppendingPathComponent:name] : nil;
     // In this local-only probe, Finder's first request for the exact fixture
     // destination is the drop. A paired drag requires a peer release instead.
+    NSTimeInterval deadline = self.deadline;
     if (!promiseDestination(url, expected, self.targetFolder) ||
-        NSProcessInfo.processInfo.systemUptime >= self.deadline ||
-        (!_localDrop && ![self authorizeDrop])) {
+        NSProcessInfo.processInfo.systemUptime >= deadline ||
+        (!_localDrop && ![self authorizeDropWhile:^BOOL{
+            return NSProcessInfo.processInfo.systemUptime < deadline;
+        }])) {
         [self cancel];
         complete([NSError errorWithDomain:NSPOSIXErrorDomain code:ECANCELED userInfo:nil]);
         dispatch_async(dispatch_get_main_queue(), ^{ finish(1, "REFUSED_UNEXPECTED_OR_STALE_PROMISE_URL"); });

@@ -19,6 +19,13 @@ static NSError *writePromise(UnionDragSource *source, NSFilePromiseProvider *ite
     return result;
 }
 
+static BOOL decision(void) {
+    char command[16];
+    assert(fgets(command, sizeof(command), stdin));
+    assert(!strcmp(command, "commit\n") || !strcmp(command, "cancel\n"));
+    return !strcmp(command, "commit\n");
+}
+
 // Exercise the real promise adapter with roots verified by the Rust drag lane.
 // This helper has no NSApplication, window, drag session or pasteboard access.
 static int stagedProbe(const char *argv[]) {
@@ -35,23 +42,20 @@ static int stagedProbe(const char *argv[]) {
     assert(![NSFileManager.defaultManager fileExistsAtPath:early.path]);
     puts("prepared");
     fflush(stdout);
-    char command[16];
-    assert(fgets(command, sizeof(command), stdin));
-    BOOL commit = !strcmp(command, "commit\n");
-    assert(commit || !strcmp(command, "cancel\n"));
-    if (commit) {
-        assert([source authorizeDrop]);
-    } else {
-        [source cancel];
-        assert(![source authorizeDrop]);
-    }
+    __block BOOL live = decision();
+    if (!live) [source cancel];
+    assert([source authorizeDropWhile:^BOOL{ return live; }] == live);
     for (NSFilePromiseProvider *item in source.items) {
+        // The previous promise queue is drained before reading the next
+        // observation from the authenticated owner. No I/O in the guard.
+        if (item != source.items.firstObject) live = decision();
         NSString *name = [source filePromiseProvider:item fileNameForType:item.fileType];
         NSURL *requested = [parent URLByAppendingPathComponent:name];
         NSError *receipt = writePromise(source, item, requested);
-        assert(commit ? !receipt : receipt.code == ECANCELED);
+        assert(live ? !receipt : receipt.code == ECANCELED);
+        puts(receipt ? "cancelled" : "copied");
+        fflush(stdout);
     }
-    puts(commit ? "copied" : "cancelled");
     return 0;
 }
 
@@ -93,7 +97,9 @@ int main(int argc, const char *argv[]) {
         NSURL *target = [temp URLByAppendingPathComponent:@"requested.txt"];
         NSURL *folder = [temp URLByAppendingPathComponent:@"requested-directory"];
         UnionDragSource *other = [[UnionDragSource alloc] initWithStagedRoots:@[file, dir]];
-        assert([source authorizeDrop]);
+        __block BOOL current = YES;
+        BOOL (^live)(void) = ^BOOL{ return current; };
+        assert([source authorizeDropWhile:live]);
         assert(writePromise(source, other.items[0], target).code == ECANCELED);
         assert(![fs fileExistsAtPath:target.path]);
         assert(!writePromise(source, source.items[0], target));
@@ -101,14 +107,26 @@ int main(int argc, const char *argv[]) {
         assert(writePromise(source, source.items[0], duplicate).code == ECANCELED);
         assert(![fs fileExistsAtPath:duplicate.path]);
         assert(!writePromise(source, source.items[1], folder));
-        assert(![source authorizeDrop]);
+        assert(![source authorizeDropWhile:live]);
         assert([[NSString stringWithContentsOfURL:target encoding:NSUTF8StringEncoding error:NULL] isEqualToString:@"file"]);
         assert([[NSString stringWithContentsOfURL:[folder URLByAppendingPathComponent:@"nested"] encoding:NSUTF8StringEncoding error:NULL] isEqualToString:@"directory"]);
-        assert([other authorizeDrop]);
+        assert([other authorizeDropWhile:live]);
         assert(writePromise(other, other.items[0], target).code == EEXIST);
         [other cancel];
         assert(writePromise(other, other.items[1], duplicate).code == ECANCELED);
         assert([[NSString stringWithContentsOfURL:target encoding:NSUTF8StringEncoding error:NULL] isEqualToString:@"file"]);
+        // Invalidate after the private copy starts but before its exclusive
+        // rename. The sibling scratch file must disappear, not the original.
+        UnionDragSource *retired = [[UnionDragSource alloc] initWithStagedRoots:@[file, dir]];
+        assert([retired authorizeDropWhile:^BOOL{
+            BOOL valid = current;
+            current = NO;
+            return valid;
+        }]);
+        assert(writePromise(retired, retired.items[0], duplicate).code == ECANCELED);
+        assert(![fs fileExistsAtPath:duplicate.path]);
+        current = YES;
+        assert(writePromise(retired, retired.items[1], duplicate).code == ECANCELED);
         [source cancel];
         NSURL *late = [temp URLByAppendingPathComponent:@"late"];
         assert(writePromise(source, source.items[0], late));

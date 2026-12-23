@@ -130,15 +130,18 @@ impl PromiseProbe {
         assert_eq!(line, receipt);
     }
 
-    fn resolve(mut self, commit: bool) {
+    fn resolve_item(&mut self, authorized: bool) {
         self.child
             .stdin
-            .take()
+            .as_mut()
             .unwrap()
-            .write_all(if commit { b"commit\n" } else { b"cancel\n" })
+            .write_all(if authorized { b"commit\n" } else { b"cancel\n" })
             .unwrap();
-        self.expect(if commit { "copied\n" } else { "cancelled\n" });
-        assert!(self.child.wait().unwrap().success());
+        self.expect(if authorized {
+            "copied\n"
+        } else {
+            "cancelled\n"
+        });
     }
 }
 
@@ -166,12 +169,10 @@ async fn drag_copy_authenticated_lane_to_offscreen_appkit_promises() {
     let binary = root.join("drag-promise-pipe");
     native_probe::compile("tests/drag/offscreen.m", &binary);
 
-    for commit in [true, false] {
-        let target = root.join(if commit {
-            "target-copy"
-        } else {
-            "target-cancel"
-        });
+    // Cancel before consuming the release, between Finder's requests, or
+    // not at all. A completed item must not be deleted by later cancellation.
+    for expected_items in 0..=2 {
+        let target = root.join(format!("target-{expected_items}"));
         fs::create_dir(&target).unwrap();
         let lab = InputLab::new_interactive().unwrap();
         let (host, viewer) = lab.pair().await.unwrap();
@@ -228,7 +229,7 @@ async fn drag_copy_authenticated_lane_to_offscreen_appkit_promises() {
         assert_eq!(send.progress().0.phase, Phase::Verified);
         assert!(!send.source_ready(ticket, source));
         assert_eq!(send.take_outcome(ticket), None);
-        let native = PromiseProbe::start(
+        let mut native = PromiseProbe::start(
             &binary,
             receive.begin_native(accepted, local).unwrap(),
             &target,
@@ -241,21 +242,31 @@ async fn drag_copy_authenticated_lane_to_offscreen_appkit_promises() {
         assert!(send.release_source(ticket, source));
         assert!(!receive.request_drop(accepted, local));
         tokio::try_join!(send.exchange(|| true), receive.exchange(|| true)).unwrap();
-        if !commit {
+        if expected_items == 0 {
             send.cancel();
             tokio::try_join!(send.exchange(|| true), receive.exchange(|| true)).unwrap();
         }
         let authorized = receive.request_drop(accepted, local);
-        assert_eq!(authorized, commit);
-        native.resolve(authorized);
-        if commit {
+        assert_eq!(authorized, expected_items > 0);
+        native.resolve_item(authorized);
+        if expected_items == 1 {
+            send.cancel();
+            tokio::try_join!(send.exchange(|| true), receive.exchange(|| true)).unwrap();
+        }
+        native.resolve_item(authorized && !receive.is_cancelled());
+        assert!(native.child.wait().unwrap().success());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), expected_items);
+        if expected_items > 0 {
             assert_eq!(fs::read(target.join("file.txt")).unwrap(), b"small file\n");
+        }
+        if expected_items == 2 {
             assert_eq!(fs::read(target.join("folder/entry.bin")).unwrap(), payload);
             assert!(receive.finish(accepted, local, Outcome::Copied));
             tokio::try_join!(send.exchange(|| true), receive.exchange(|| true)).unwrap();
             assert_eq!(send.take_outcome(ticket), Some(Outcome::Copied));
         } else {
-            assert!(fs::read_dir(&target).unwrap().next().is_none());
+            assert!(receive.is_cancelled());
+            assert!(!receive.finish(accepted, local, Outcome::Copied));
             assert_eq!(send.take_outcome(ticket), None);
         }
         assert_eq!(fs::read(&file).unwrap(), b"small file\n");
