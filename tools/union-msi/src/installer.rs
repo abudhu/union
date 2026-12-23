@@ -3,7 +3,7 @@ use std::fs::{self, File};
 use std::path::Path;
 
 use embala_msi::{MsiArch, MsiSpec, ServiceSpec, ServiceStart};
-use msi::{Expr, Package, Select, Update, Value};
+use msi::{Expr, Insert, Package, Select, Update, Value};
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
@@ -43,6 +43,12 @@ fn finalize(staged: &mut File) -> std::io::Result<()> {
         Update::table("InstallExecuteSequence")
             .set("Sequence", Value::Int(1501))
             .with(Expr::col("Action").eq(Expr::string("RemoveExistingProducts"))),
+    )?;
+    // Always write every file. Windows ranks the installed WinUI DLLs above
+    // identical packaged ones, so the default skips them, and removing the old
+    // version then deletes the only copies. Union could not start after that.
+    package.insert_rows(
+        Insert::into("Property").row(vec![Value::from("REINSTALLMODE"), Value::from("amus")]),
     )?;
     package.flush()
 }

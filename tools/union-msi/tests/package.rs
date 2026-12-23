@@ -353,6 +353,8 @@ fn machine_install_can_be_removed_or_upgraded_but_not_downgraded() {
     let package_code = package.summary_info().uuid().unwrap();
     let props = rows(&mut package, "Property");
     let value = |key| find(&props, "Property", key)["Value"].as_str().unwrap();
+    // Without "a", replacing a version deletes DLLs that it chose not to copy.
+    assert_eq!(value("REINSTALLMODE"), "amus");
     assert_eq!(value("ALLUSERS"), "1");
     assert_eq!(value("ProductName"), "Union");
     assert_eq!(value("ProductVersion"), env!("CARGO_PKG_VERSION"));
