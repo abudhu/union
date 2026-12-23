@@ -4,9 +4,9 @@
 
 | Question | Answer | State |
 | --- | --- | --- |
-| 1. Recover from an elevated window | Yes, without new privilege | Built. Windows calls passed in the VM; not yet run through Union or on the Surface |
+| 1. Recover from an elevated window | Yes, without new privilege | Built. Windows calls passed in the VM; not yet used through Union. The Surface session below got stuck here |
 | 2. Control the elevated app | Yes, with a signed UIAccess helper | Not built |
-| 3. Read and answer the real UAC prompt | Yes, with an optional LocalSystem service. Microsoft does not document remote consent as a supported scenario | Built. The operator declined one prompt and approved one through Union in the VM. Not yet run on the Surface |
+| 3. Read and answer the real UAC prompt | Yes, with an optional LocalSystem service. Microsoft does not document remote consent as a supported scenario | Built. The operator declined one prompt and approved one through Union, in the VM and on the Surface with its lid open |
 
 ## 1. Recovery
 
@@ -76,11 +76,26 @@ An ordinary process cannot do this. The documented route is [UIAccess](https://l
 
 An earlier attempt the same day failed and led to three fixes: the prompt's picture did not reach the encoder, the pause cover never lifted in Fit mode, and the pause text was cut off.
 
-**Not tested:** the Surface, its GPU and hardware encoder, a closed lid, HEVC, locking Windows during a prompt, a second prompt replacing the first, or replacing one MSI variant with the other.
+### Surface evidence
+
+Build `2bfea12`, 2026-12-22, H.264, 60 fps, lid open, service installed by the MSI. One session of about 54 s; host exit 0.
+
+| Check | Result |
+| --- | --- |
+| Open PowerShell as administrator, choose **No** in Union | Passed. The operator kept using Union |
+| Repeat and choose **Yes** | Passed. PowerShell opened as administrator |
+| Windows report | 2 prompts shown, 225 records inserted into them, no error, 0 unresolved, 0 unconfirmed |
+| Mac report | 4 pauses, 4 reveals, longest reveal wait 63 ms, 0 video restarts |
+| Work on after **Yes** | **Failed.** The elevated window had focus, so nothing in Windows responded to Union. The operator clicked an ordinary window on the Surface to recover. `start_requests` was 0, so Control–Escape was not used |
+| Install over the previous version | **Failed.** The service ran but the Union window never appeared. Uninstalling and installing again fixed it. Cause not established |
+
+While Windows ignored the pointer, the Mac showed the "not allowed" cursor. That is Union's own warning, not a Windows cursor.
+
+**Not tested:** a closed lid, disconnecting from the Surface during a prompt, HEVC, locking Windows during a prompt, or a second prompt replacing the first.
 
 ### Before relying on it
 
-1. **Surface test**, lid open and then closed, with the steps below.
+1. **Surface test.** Control–Escape recovery first, then the steps below with the lid closed.
 2. **Work device approval.** The Surface is a work machine. Its administrator should agree to a LocalSystem component that can answer UAC prompts.
 3. **Code signing.** The MSI is unsigned, so Windows shows an unknown publisher and policy may block it.
 

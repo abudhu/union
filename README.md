@@ -254,7 +254,9 @@ windows. It installs a service only if it was built with `--consent-service`.
 The new executable path may need separate network approval. If
 Windows or policy blocks it, stop. Do not change protections to continue.
 
-1. Close any old Windows host. Install `Union-Setup-arm64.msi`, then open
+1. Close any old Windows host and **uninstall Union first**. Installing over an
+   older copy once left the app unable to open. Uninstalling keeps the pairing.
+   Install `Union-Setup-arm64.msi`, then open
    **Union** normally, not as administrator. Use the Windows account that
    paired with the Mac. Put the existing `mac.union-peer` in
    `%USERPROFILE%\Downloads` for import. No private key belongs in the setup folder.
@@ -312,7 +314,7 @@ released upgrade. Keep the profile separate from the MSI.
 
 With this service installed, a Windows Yes/No permission prompt appears in the
 Union picture and you answer it from the Mac. **Yes and No both passed in the
-ARM64 VM. It is not yet verified on the Surface.**
+ARM64 VM and on the Surface with its lid open. A closed lid is untested.**
 
 To build it, also put `union-consent.exe` in `PAYLOAD_DIR` and add
 `--consent-service` to the `union-msi` command. Installing the other package at

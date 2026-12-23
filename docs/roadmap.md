@@ -24,7 +24,7 @@ Teams runs on the Surface with the camera and microphone connected directly to i
 
 ## Decisions and open questions
 
-- **UAC stays enabled.** The goal is to review the genuine Windows prompt and personally choose Yes or No **inside Union on the Mac**, without touching the closed Surface. No automatic approval, credential collection or substitute confirmation. The operator has declined one prompt and approved one through Union in the ARM64 VM. The Surface and a closed lid are unverified.
+- **UAC stays enabled.** The goal is to review the genuine Windows prompt and personally choose Yes or No **inside Union on the Mac**, without touching the closed Surface. No automatic approval, credential collection or substitute confirmation. The operator has declined one prompt and approved one through Union, in the ARM64 VM and then on the Surface with its lid open. A closed lid is unverified.
 - **Stage 1 addresses continuity, not remote approval.** When the ordinary Windows desktop is unavailable, stop capture and input, make the pause visible and keep the viewer connected where safe. Resolve the prompt locally on the Surface. Resume video only after verifying the original desktop and obtaining a fresh picture. Require deliberate re-entry and a fresh grant for control. If safety or cleanup cannot be established, end the session. This fallback still requires physical access.
 - **Windows installation.** The [ARM64 development MSI](../README.md#windows-installer-for-an-existing-pair-experimental) passed VM install, idle launch and removal, then a short installed Surface session. The package is unsigned; upgrades remain unverified. Installing as administrator does **not** grant the everyday streaming host control of elevated applications or secure-desktop prompts.
 - **Test workflow:** after each verified trial build, stage the matched artifacts automatically and provide launch steps. Do not overwrite an outstanding attempt or start either endpoint. Live capture, input, clipboard use and device changes remain separate decisions.
@@ -76,10 +76,12 @@ of UAC; lock and other interruptions can look the same. Minimize or quit during
 the pause must not reveal stale video or replay input.
 
 **Assessment · 2026-12-22:** [Findings, design and evidence](windows-consent-assessment.md).
-An optional LocalSystem service now shows the genuine prompt in Union. In the
-ARM64 VM the operator read, declined and approved prompts from the Mac. Next is
-the Surface, lid open and then closed. Control–Escape recovery from an elevated
-window is built but not yet tested through Union.
+An optional LocalSystem service now shows the genuine prompt in Union. The
+operator declined and approved prompts from the Mac, in the ARM64 VM and on the
+Surface with its lid open. After **Yes**, the elevated window kept the focus and
+blocked all input from Union until the operator clicked another window on the
+Surface. Control–Escape is built for this but was not used in that session.
+Next: that recovery, then a closed lid.
 
 **Windows support check:** [Microsoft's secure desktop guidance](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/user-account-control/how-it-works#securing-the-elevation-prompt)
 rules out gaining access by simply elevating the viewer's host.
@@ -92,7 +94,7 @@ is acceptable. Switching to another remote desktop app, starting a second
 stream or requiring a second sign-in is not. Any proposed component must
 support the existing Windows 11 ARM64 console session, direct LAN operation
 and personal consent under unchanged policy. The optional consent service has
-done this in the ARM64 VM only.
+done this in the ARM64 VM and on the Surface with its lid open.
 
 Test on the ARM64 VM first. The operator must read and answer the genuine
 prompt in Union, not through the hypervisor console. Verify both outcomes,
