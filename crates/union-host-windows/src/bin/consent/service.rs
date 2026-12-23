@@ -108,10 +108,11 @@ fn report(state: SERVICE_STATUS_CURRENT_STATE) {
 unsafe extern "system" fn control(code: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
     match code {
         SERVICE_CONTROL_STOP => {
-            // Helpers watch this process, so exit also ends them.
-            // The service owns no other state to unwind.
+            // The dispatcher returns once this is answered and the process
+            // exits. Exiting here would leave the caller without an answer.
+            // Helpers watch this process; there is no other state to unwind.
             report(SERVICE_STOPPED);
-            std::process::exit(0);
+            0
         }
         SERVICE_CONTROL_INTERROGATE => 0,
         _ => 120, // ERROR_CALL_NOT_IMPLEMENTED
