@@ -64,6 +64,17 @@
           <ToggleSwitch Grid.Column="2" x:Name="Clipboard" MinWidth="0" AutomationProperties.Name="Share clipboard" OffContent="Off" OnContent="On" VerticalAlignment="Center"/>
         </Grid>
       </Border>
+      <Border x:Name="AdministratorCard" Style="{StaticResource Card}">
+        <Grid ColumnSpacing="14">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <FontIcon Glyph="&#xEA18;" Style="{StaticResource RowIcon}"/>
+          <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+            <TextBlock Text="Control administrator windows" TextWrapping="Wrap"/>
+            <TextBlock Text="For apps running as administrator. Needs the Union permission service." Style="{StaticResource Detail}"/>
+          </StackPanel>
+          <ToggleSwitch Grid.Column="2" x:Name="Administrator" MinWidth="0" AutomationProperties.Name="Control administrator windows" OffContent="Off" OnContent="On" VerticalAlignment="Center"/>
+        </Grid>
+      </Border>
       <Expander x:Name="Video" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
         <Expander.Header>
           <Grid ColumnSpacing="14" Padding="0,6">

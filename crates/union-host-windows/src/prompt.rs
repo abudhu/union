@@ -212,7 +212,7 @@ impl<'a> Screen<'a> {
         let now = Instant::now();
         let failed = match &mut self.link {
             Link::Idle(Some(retry)) if now < *retry => return None,
-            Link::Idle(_) => match connect() {
+            Link::Idle(_) => match connect(PIPE) {
                 Ok(pipe) => {
                     let (send, joined) = channel();
                     let area = self.area;
@@ -250,11 +250,12 @@ impl<'a> Screen<'a> {
     }
 }
 
-fn connect() -> Result<File, String> {
+/// The service's end of `name`, verified before anything is read from it.
+pub(crate) fn connect(name: &str) -> Result<File, String> {
     let pipe = OpenOptions::new()
         .access_mode(FILE_GENERIC_READ.0 | FILE_WRITE_DATA.0)
         .security_qos_flags(SECURITY_IDENTIFICATION.0)
-        .open(PIPE)
+        .open(name)
         .map_err(|error| format!("consent service: {error}"))?;
     // Without the service, any program can take the name. Its reply would be
     // handle values that `join` then owns.
@@ -289,23 +290,28 @@ fn local_system(pipe: &File) -> bool {
     }
 }
 
-fn join(mut pipe: File, area: Area) -> Result<Helper, String> {
-    // A refusing service may already have answered and closed its end.
-    let sent = pipe.write_all(&area.encode());
+/// Blocks until the helper is ready or the service refuses.
+pub(crate) fn reply(pipe: &mut File) -> Result<Handles, String> {
     let mut reply = [0; Reply::LEN];
     pipe.read_exact(&mut reply)
         .map_err(|error| format!("consent helper: {error}"))?;
-    let handles = match Reply::decode(reply) {
-        Reply::Ready(handles) => handles,
+    match Reply::decode(reply) {
+        Reply::Ready(handles) => Ok(handles),
         Reply::Refused(why, code) => {
             let stage = match why {
                 why if why == Refusal::Caller as u32 => "refused this program or session",
                 why if why == Refusal::Launch as u32 => "could not start its helper",
-                _ => "could not share the prompt",
+                _ => "started a helper that could not prepare",
             };
-            return Err(format!("consent service {stage} (0x{code:08x})"));
+            Err(format!("consent service {stage} (0x{code:08x})"))
         }
-    };
+    }
+}
+
+fn join(mut pipe: File, area: Area) -> Result<Helper, String> {
+    // A refusing service may already have answered and closed its end.
+    let sent = pipe.write_all(&area.encode());
+    let handles = reply(&mut pipe)?;
     sent.map_err(|error| format!("consent helper: {error}"))?;
     let Handles {
         picture,

@@ -1,6 +1,6 @@
-//! Session 0. Admits one caller at a time and starts its helper. Parses
-//! nothing from the pipe: the helper reads the first message.
-use super::helper;
+//! Session 0. Admits one caller at a time on each pipe and starts its helper.
+//! Parses nothing from a pipe: the helper reads the first message.
+use super::{helper, input};
 use std::{
     ffi::c_void,
     io::Write,
@@ -8,7 +8,10 @@ use std::{
     sync::atomic::{AtomicPtr, Ordering},
     time::Duration,
 };
-use union_host_windows::consent::{HOST, PIPE, Refusal, Reply};
+use union_host_windows::{
+    consent::{self, HOST, Refusal, Reply},
+    elevated,
+};
 use windows::{
     Win32::{
         Foundation::{
@@ -54,6 +57,23 @@ const NAME: PCWSTR = w!("UnionConsent");
 // the owner, so it is explicit.
 const ACCESS: PCWSTR = w!("O:SYD:P(A;;GA;;;SY)(A;;0x12018b;;;IU)");
 
+/// Each pipe leads to one kind of helper on one desktop. A host can hold both:
+/// the input helper stays for the session, the consent helper for a prompt.
+#[derive(Clone, Copy)]
+struct Lane {
+    pipe: &'static str,
+    desktop: &'static str,
+}
+
+const CONSENT: Lane = Lane {
+    pipe: consent::PIPE,
+    desktop: helper::DESKTOP,
+};
+const ELEVATED: Lane = Lane {
+    pipe: elevated::PIPE,
+    desktop: input::DESKTOP,
+};
+
 pub(super) fn owned(handle: HANDLE) -> OwnedHandle {
     // SAFETY: callers pass a valid handle that they alone own.
     unsafe { OwnedHandle::from_raw_handle(handle.0) }
@@ -88,7 +108,7 @@ fn report(state: SERVICE_STATUS_CURRENT_STATE) {
 unsafe extern "system" fn control(code: u32, _: u32, _: *mut c_void, _: *mut c_void) -> u32 {
     match code {
         SERVICE_CONTROL_STOP => {
-            // The helper watches this process, so exit also ends the helper.
+            // Helpers watch this process, so exit also ends them.
             // The service owns no other state to unwind.
             report(SERVICE_STOPPED);
             std::process::exit(0);
@@ -105,12 +125,8 @@ unsafe extern "system" fn main(_: u32, _: *mut PWSTR) {
     };
     STATUS.store(status.0, Ordering::Release);
     report(SERVICE_RUNNING);
-    let mut pipe = listen(FILE_FLAG_FIRST_PIPE_INSTANCE);
-    loop {
-        serve(&pipe);
-        // Before the old instance closes, so that the name is never free.
-        pipe = listen(Default::default());
-    }
+    std::thread::spawn(|| ELEVATED.run());
+    CONSENT.run();
 }
 
 pub(super) fn run() -> Result<()> {
@@ -127,17 +143,59 @@ pub(super) fn run() -> Result<()> {
     unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }
 }
 
-fn listen(first: FILE_FLAGS_AND_ATTRIBUTES) -> OwnedHandle {
-    loop {
-        match create(first) {
-            Ok(pipe) => return pipe,
-            // Another program has the name, or memory is short.
-            Err(_) => std::thread::sleep(Duration::from_secs(1)),
+impl Lane {
+    fn run(self) -> ! {
+        let mut pipe = self.listen(FILE_FLAG_FIRST_PIPE_INSTANCE);
+        loop {
+            self.serve(&pipe);
+            // Before the old instance closes, so that the name is never free.
+            pipe = self.listen(Default::default());
+        }
+    }
+
+    fn listen(self, first: FILE_FLAGS_AND_ATTRIBUTES) -> OwnedHandle {
+        loop {
+            match create(self.pipe, first) {
+                Ok(pipe) => return pipe,
+                // Another program has the name, or memory is short.
+                Err(_) => std::thread::sleep(Duration::from_secs(1)),
+            }
+        }
+    }
+
+    fn serve(self, pipe: &OwnedHandle) {
+        // SAFETY: a synchronous wait on the owned server end.
+        if let Err(error) = unsafe { ConnectNamedPipe(raw(pipe), None) }
+            && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
+        {
+            // A caller that already left needs no delay. Anything else might
+            // repeat at once, which must not become a busy loop.
+            if error.code() != ERROR_NO_DATA.to_hresult() {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            return;
+        }
+        let (why, error) = match admit(pipe) {
+            Err(error) => (Refusal::Caller, error),
+            Ok(session) => match launch(session, self.desktop, pipe) {
+                // One helper at a time. It exits when the host closes its end.
+                // SAFETY: the process handle is owned for the whole wait.
+                Ok(process) => unsafe {
+                    WaitForSingleObject(raw(&process), INFINITE);
+                    return;
+                },
+                Err(error) => (Refusal::Launch, error),
+            },
+        };
+        if let Ok(pipe) = pipe.try_clone() {
+            let reply = Reply::Refused(why as u32, error.code().0 as u32).encode();
+            // The caller may already be gone; the next one starts clean.
+            let _ = std::fs::File::from(pipe).write_all(&reply);
         }
     }
 }
 
-fn create(first: FILE_FLAGS_AND_ATTRIBUTES) -> Result<OwnedHandle> {
+fn create(name: &str, first: FILE_FLAGS_AND_ATTRIBUTES) -> Result<OwnedHandle> {
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     // SAFETY: constant SDDL. The descriptor is freed once, after its only use.
     unsafe {
@@ -148,7 +206,7 @@ fn create(first: FILE_FLAGS_AND_ATTRIBUTES) -> Result<OwnedHandle> {
             None,
         )?;
         let pipe = CreateNamedPipeW(
-            &HSTRING::from(PIPE),
+            &HSTRING::from(name),
             PIPE_ACCESS_DUPLEX | first,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             // Only one ever listens. A caller that lingers keeps its own.
@@ -168,37 +226,6 @@ fn create(first: FILE_FLAGS_AND_ATTRIBUTES) -> Result<OwnedHandle> {
             Some(error) => Err(error),
             None => Ok(owned(pipe)),
         }
-    }
-}
-
-fn serve(pipe: &OwnedHandle) {
-    // SAFETY: a synchronous wait on the owned server end.
-    if let Err(error) = unsafe { ConnectNamedPipe(raw(pipe), None) }
-        && error.code() != ERROR_PIPE_CONNECTED.to_hresult()
-    {
-        // A caller that already left needs no delay. Anything else might
-        // repeat at once, which must not become a busy loop.
-        if error.code() != ERROR_NO_DATA.to_hresult() {
-            std::thread::sleep(Duration::from_secs(1));
-        }
-        return;
-    }
-    let (why, error) = match admit(pipe) {
-        Err(error) => (Refusal::Caller, error),
-        Ok(session) => match launch(session, pipe) {
-            // One helper at a time. It exits when the host closes its end.
-            // SAFETY: the process handle is owned for the whole wait.
-            Ok(process) => unsafe {
-                WaitForSingleObject(raw(&process), INFINITE);
-                return;
-            },
-            Err(error) => (Refusal::Launch, error),
-        },
-    };
-    if let Ok(pipe) = pipe.try_clone() {
-        let reply = Reply::Refused(why as u32, error.code().0 as u32).encode();
-        // The caller may already be gone; the next one starts clean.
-        let _ = std::fs::File::from(pipe).write_all(&reply);
     }
 }
 
@@ -228,14 +255,17 @@ fn admit(pipe: &OwnedHandle) -> Result<u32> {
     Ok(session)
 }
 
-/// This same program as LocalSystem on the console session's Winlogon desktop.
+/// This same program as LocalSystem on one desktop of the console session.
 /// Handles cannot be inherited across sessions, so the helper copies the pipe.
-fn launch(session: u32, pipe: &OwnedHandle) -> Result<OwnedHandle> {
-    let mut desktop: Vec<u16> = r"winsta0\winlogon".encode_utf16().chain([0]).collect();
+fn launch(session: u32, desktop: &str, pipe: &OwnedHandle) -> Result<OwnedHandle> {
+    let mut place: Vec<u16> = format!(r"winsta0\{desktop}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
     let mut command: Vec<u16> = format!(
         "\"{}\" {} {} {}",
         std::env::current_exe()?.display(),
-        helper::MODE,
+        desktop,
         std::process::id(),
         pipe.as_raw_handle().addr(),
     )
@@ -277,7 +307,7 @@ fn launch(session: u32, pipe: &OwnedHandle) -> Result<OwnedHandle> {
             None,
             &STARTUPINFOW {
                 cb: size_of::<STARTUPINFOW>() as u32,
-                lpDesktop: PWSTR(desktop.as_mut_ptr()),
+                lpDesktop: PWSTR(place.as_mut_ptr()),
                 ..Default::default()
             },
             &mut info,

@@ -326,6 +326,19 @@ pub struct InputReport {
     /// Present once Windows switched to its secure desktop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consent: Option<ConsentReport>,
+    /// Present only when control of administrator windows was turned on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elevated: Option<ElevatedReport>,
+}
+
+/// The optional elevated input helper. Its insertions are also in the totals.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElevatedReport {
+    pub connections: u64,
+    pub inserted: u64,
+    /// The latest reason that it was missing or left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// The optional consent helper. Never a window title, program or answer.
@@ -1343,6 +1356,7 @@ mod tests {
             unconfirmed_releases: 0,
             return_effects: None,
             consent: None,
+            elevated: None,
         });
         r
     }
@@ -1614,6 +1628,7 @@ mod tests {
             unconfirmed_releases: 0,
             return_effects: None,
             consent: None,
+            elevated: None,
         });
         assert_eq!(r.exit_code(), 1, "video success cannot hide a stuck key");
         r.live_view
@@ -1937,6 +1952,7 @@ mod tests {
                         bitrate: crate::cli::Bitrate::BASELINE,
                         local_cursor: false,
                         clipboard: Default::default(),
+                        administrator_windows: false,
                         client_pin: "0".repeat(64).parse().unwrap(),
                         seconds: Some(1),
                         monitor_index: 0,

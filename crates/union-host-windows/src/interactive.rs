@@ -7,7 +7,10 @@ use union_core::{
     lease::{HeldInput, Key, MouseButton},
     session::InputEvent,
 };
-use union_host_windows::consent::Input;
+use union_host_windows::{
+    consent::Input,
+    elevated::{Action, WHEEL, supported},
+};
 
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod native;
@@ -30,18 +33,6 @@ impl Layout {
                 self.monitor.top.checked_add(y)?,
             ),
         )
-    }
-}
-
-// Only the client's physical ANSI make codes, not arbitrary wire u16s,
-// embedded prefixes/breaks, system keys, or multi-record scan sequences.
-fn supported(key: Key) -> bool {
-    match key.extended {
-        false => matches!(key.scan, 0x01..=0x36 | 0x38..=0x39),
-        true => matches!(
-            key.scan,
-            0x1d | 0x38 | 0x47..=0x49 | 0x4b | 0x4d | 0x4f..=0x51 | 0x53
-        ),
     }
 }
 
@@ -159,7 +150,7 @@ enum Record {
     Wheel {
         at: NormalizedPointer,
         horizontal: bool,
-        delta: i32,
+        delta: i16,
     },
     Physical {
         input: HeldInput,
@@ -171,6 +162,37 @@ enum Record {
         unit: u16,
         down: bool,
     },
+}
+
+impl Record {
+    /// The INPUT record to insert, unless it is a request to the shell.
+    fn action(self) -> Option<Action> {
+        Some(match self {
+            Self::Start => return None,
+            Self::Move(at) => Action::Move(at),
+            Self::Wheel {
+                at,
+                horizontal,
+                delta,
+            } => Action::Wheel {
+                at,
+                horizontal,
+                delta,
+            },
+            Self::Physical {
+                input: HeldInput::Key(key),
+                down,
+                ..
+            } => Action::Key { key, down },
+            Self::Physical {
+                input: HeldInput::Button(button),
+                down,
+                at,
+                ..
+            } => Action::Button { button, down, at },
+            Self::Unicode { unit, down } => Action::Unicode { unit, down },
+        })
+    }
 }
 
 /// Everything else is dropped before the ledger sees it.
@@ -548,7 +570,15 @@ impl Ledger {
                 let Some(at) = pointer else {
                     return false;
                 };
-                if (dx, dy) == (0, 0) || dx.unsigned_abs().max(dy.unsigned_abs()) > 12_000 {
+                let step = |delta| {
+                    i16::try_from(delta)
+                        .ok()
+                        .filter(|step| step.unsigned_abs() <= WHEEL.unsigned_abs())
+                };
+                let (Some(dx), Some(dy)) = (step(dx), step(dy)) else {
+                    return false;
+                };
+                if (dx, dy) == (0, 0) {
                     return false;
                 }
                 for (horizontal, delta) in [(false, dy), (true, dx)] {

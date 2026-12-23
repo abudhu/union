@@ -358,6 +358,7 @@ struct LiveDesktop<'a> {
     cursors: Option<crate::windows_cursor::SystemCursors>,
     paste: Option<union_net::PasteCheck>,
     paste_press: crate::interactive::PastePress,
+    elevated: bool,
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -417,7 +418,12 @@ impl union_net::InteractiveInput for LiveDesktop<'_> {
                 }
                 desktop
             }
-            slot @ None => match crate::interactive::Desktop::new(monitor, self.admission, epoch) {
+            slot @ None => match crate::interactive::Desktop::new(
+                monitor,
+                self.admission,
+                epoch,
+                self.elevated,
+            ) {
                 Ok(desktop) => slot.insert(desktop),
                 Err(error) => {
                     self.setup_error = Some(error);
@@ -425,6 +431,9 @@ impl union_net::InteractiveInput for LiveDesktop<'_> {
                 }
             },
         };
+        if desktop.take_cut() {
+            self.insertion_cut.set(true);
+        }
         if desktop.paused() {
             self.admission.pause_lease(self.desktop_epoch);
         } else if epoch != 0
@@ -471,6 +480,9 @@ impl union_net::InteractiveInput for LiveDesktop<'_> {
                 }
                 allowed
             });
+            if desktop.take_cut() {
+                self.insertion_cut.set(true);
+            }
             if desktop.paused() {
                 self.admission.pause_lease(self.desktop_epoch);
             }
@@ -491,6 +503,7 @@ impl union_net::InteractiveInput for LiveDesktop<'_> {
                 return false;
             }
             let released = desktop.release();
+            desktop.take_cut(); // This lease is already over.
             // Also a switch first seen between two ups.
             if desktop.paused() {
                 self.admission.pause_lease(self.desktop_epoch);
@@ -543,6 +556,7 @@ async fn session(
         setup_error: None,
         paste: None,
         paste_press: crate::interactive::PastePress::default(),
+        elevated: args.administrator_windows,
         cursors: args
             .local_cursor
             .then(crate::windows_cursor::SystemCursors::load),
@@ -677,6 +691,7 @@ async fn session(
                 .filter(|&(current, _)| epoch == current)
                 .map_or(0, |(_, before)| inserted - before),
             consent: live.prompt.report(),
+            elevated: input.desktop.as_ref().and_then(|d| d.elevated_report()),
         });
         if unresolved != 0 {
             summary

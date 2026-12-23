@@ -1,12 +1,11 @@
 use super::{Access, Delivery, Layout, Ledger, Record, ReturnProbe, answers_prompt, prompt_input};
 use crate::host_lifecycle::windows_desktop::native as desktop;
 use crate::report::live_boundary::{Admission, CapturedMonitor};
+use elevated::Elevated;
+use std::cell::RefCell;
 use tokio::time::Instant;
-use union_core::{
-    geometry::{NormalizedPointer, PixelBounds},
-    lease::{HeldInput, MouseButton},
-    session::InputEvent,
-};
+use union_core::{geometry::PixelBounds, lease::HeldInput, session::InputEvent};
+use union_host_windows::elevated::{Action, Request};
 use windows::Win32::{
     Foundation::{HANDLE, POINT},
     Graphics::Gdi::{
@@ -18,14 +17,17 @@ use windows::Win32::{
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetThreadDpiAwarenessContext,
             SetThreadDpiAwarenessContext,
         },
-        Input::KeyboardAndMouse::*,
         WindowsAndMessaging::{
             GetCursorPos, GetSystemMetrics, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-            SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
+            SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
         },
     },
 };
 
+#[path = "elevated.rs"]
+mod elevated;
+#[path = "../injection.rs"]
+mod injection;
 #[path = "../ordinary.rs"]
 mod ordinary;
 pub(crate) use ordinary::ordinary_process;
@@ -108,110 +110,6 @@ impl Displays {
     }
 }
 
-// GetAsyncKeyState is observational, not ownership proof. Never start a new
-// hold over an observed local down. Repeats already have a ledger entry.
-fn available(input: HeldInput) -> bool {
-    let vk = match input {
-        HeldInput::Key(key) => {
-            let code = u32::from(key.scan) | if key.extended { 0xe000 } else { 0 };
-            // SAFETY: validated make code with an optional E0 prefix.
-            unsafe { MapVirtualKeyW(code, MAPVK_VSC_TO_VK_EX) }
-        }
-        HeldInput::Button(button) => u32::from(
-            match button {
-                MouseButton::Left => VK_LBUTTON,
-                MouseButton::Right => VK_RBUTTON,
-                MouseButton::Middle => VK_MBUTTON,
-                MouseButton::X1 => VK_XBUTTON1,
-                MouseButton::X2 => VK_XBUTTON2,
-            }
-            .0,
-        ),
-    };
-    // SAFETY: query the high bit of one valid virtual key on this desktop.
-    (1..=255).contains(&vk) && unsafe { GetAsyncKeyState(vk as i32) } >= 0
-}
-
-fn keyboard(scan: u16, mut flags: KEYBD_EVENT_FLAGS, down: bool) -> INPUT {
-    if !down {
-        flags |= KEYEVENTF_KEYUP;
-    }
-    INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wScan: scan,
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    }
-}
-
-fn mouse(at: Option<NormalizedPointer>, flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
-    let mut mi = MOUSEINPUT {
-        dwFlags: flags,
-        mouseData: data,
-        ..Default::default()
-    };
-    if let Some(point) = at {
-        mi.dx = i32::from(point.x);
-        mi.dy = i32::from(point.y);
-        mi.dwFlags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    }
-    INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 { mi },
-    }
-}
-
-fn encode(record: Record) -> Option<INPUT> {
-    Some(match record {
-        Record::Start => return None,
-        Record::Move(at) => mouse(Some(at), MOUSE_EVENT_FLAGS::default(), 0),
-        Record::Wheel {
-            at,
-            horizontal,
-            delta,
-        } => mouse(
-            Some(at),
-            if horizontal {
-                MOUSEEVENTF_HWHEEL
-            } else {
-                MOUSEEVENTF_WHEEL
-            },
-            delta as u32,
-        ),
-        Record::Unicode { unit, down } => keyboard(unit, KEYEVENTF_UNICODE, down),
-        Record::Physical {
-            input: HeldInput::Key(key),
-            down,
-            ..
-        } => {
-            let mut flags = KEYEVENTF_SCANCODE;
-            if key.extended {
-                flags |= KEYEVENTF_EXTENDEDKEY;
-            }
-            keyboard(key.scan, flags, down)
-        }
-        Record::Physical {
-            input: HeldInput::Button(button),
-            down,
-            at,
-            ..
-        } => {
-            let (press, release, data) = match button {
-                MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
-                MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
-                MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
-                MouseButton::X1 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON1),
-                MouseButton::X2 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, XBUTTON2),
-            };
-            mouse(at, if down { press } else { release }, u32::from(data))
-        }
-    })
-}
-
 struct Guard<'a> {
     admission: &'a Admission,
     epoch: u64,
@@ -222,6 +120,12 @@ struct Guard<'a> {
     displays: Displays,
     access: Access,
     probe: ReturnProbe,
+    // Only when the operator turned on control of elevated windows.
+    elevated: Option<Elevated>,
+    // The helper left in the middle of this lease.
+    cut: bool,
+    // The press it left unanswered. It may have arrived.
+    lost: Option<HeldInput>,
 }
 
 impl Guard<'_> {
@@ -244,8 +148,58 @@ impl Guard<'_> {
         })
     }
 
+    /// None without a helper, or once it leaves. That ends the lease: the
+    /// record may be lost, and the Mac must not build on a drained ledger.
+    fn ask(&mut self, request: Request) -> Option<bool> {
+        let helper = self.elevated.as_mut().filter(|h| h.connected())?;
+        let answer = helper.ask(request);
+        self.cut |= answer.is_none();
+        answer
+    }
+
+    fn available(&mut self, input: HeldInput) -> bool {
+        self.ask(Request::Available(input))
+            .unwrap_or_else(|| injection::available(input))
+    }
+
+    /// Whether input and key state currently mean anything.
+    fn reachable(&self) -> bool {
+        self.elevated.as_ref().is_some_and(Elevated::connected) || foreground::accepts_input()
+    }
+
+    /// A desktop switch can be the reason, and the helper can see it first.
+    /// That only pauses this lease.
+    fn refused(&mut self, cleanup: bool) -> Delivery {
+        match self.current(cleanup) {
+            Delivery::Accepted if self.cut => Delivery::Suspended,
+            Delivery::Accepted => Delivery::Failed,
+            lost => lost,
+        }
+    }
+
+    /// While the helper is connected it inserts everything, so that focus
+    /// moving to or from an elevated window needs no decision here.
+    fn deliver(&mut self, action: Action, cleanup: bool) -> Delivery {
+        match self.ask(Request::Insert(action)) {
+            Some(true) => Delivery::Accepted,
+            Some(false) => self.refused(cleanup),
+            // It may have arrived, and only an up is safe to repeat.
+            None if self.cut && !cleanup => {
+                self.lost = match action {
+                    Action::Key { key, down: true } => Some(HeldInput::Key(key)),
+                    Action::Button {
+                        button, down: true, ..
+                    } => Some(HeldInput::Button(button)),
+                    _ => None,
+                };
+                Delivery::Suspended
+            }
+            None if injection::send(action) => Delivery::Accepted,
+            None => Delivery::Failed,
+        }
+    }
+
     fn insert(&mut self, record: Record, permit: Option<(Instant, &dyn Fn() -> bool)>) -> Delivery {
-        let input = encode(record);
         let cleanup = permit.is_none();
         let initial = self.current(cleanup);
         if initial != Delivery::Accepted {
@@ -258,9 +212,9 @@ impl Guard<'_> {
             ..
         } = record
             && !self.prompt
-            && !available(input)
+            && !self.available(input)
         {
-            return Delivery::Failed;
+            return self.refused(cleanup);
         }
         // Layout was just checked. Sample input again after native inspection
         // and before the media callback so it cannot mask a desktop failure.
@@ -272,7 +226,7 @@ impl Guard<'_> {
         // WTS and display inspection can take time. Check local suspension
         // and lease expiry after them, for every edge of a compound event.
         if let Some((cutoff, current)) = permit {
-            if !current() {
+            if self.cut || !current() {
                 return Delivery::Suspended;
             }
             if Instant::now() >= cutoff {
@@ -296,21 +250,16 @@ impl Guard<'_> {
             self.access = Access::Paused;
             return Delivery::Suspended;
         }
-        let accepted = match input {
-            // SAFETY: one initialized INPUT with its exact ABI size. These guards
-            // are observations, not an OS fence. SendInput is desktop-wide, not
-            // HWND-scoped, and its return count proves insertion only.
-            Some(input) => (unsafe { SendInput(&[input], size_of::<INPUT>() as i32) }) == 1,
-            None => start::open(),
+        // These guards are observations, not an OS fence.
+        let outcome = match record.action() {
+            Some(action) => self.deliver(action, cleanup),
+            None if start::open() => Delivery::Accepted,
+            None => Delivery::Failed,
         };
-        if accepted {
-            if !cleanup {
-                self.probe.inserted(record);
-            }
-            Delivery::Accepted
-        } else {
-            Delivery::Failed
+        if outcome == Delivery::Accepted && !cleanup {
+            self.probe.inserted(record);
         }
+        outcome
     }
 }
 
@@ -326,6 +275,7 @@ impl<'a> Desktop<'a> {
         monitor: CapturedMonitor,
         admission: &'a Admission,
         epoch: u64,
+        elevated: bool,
     ) -> Result<Self, String> {
         if !ordinary_process() {
             return Err("control requires a non-elevated interactive user without UIAccess".into());
@@ -351,6 +301,9 @@ impl<'a> Desktop<'a> {
                 displays,
                 access: Access::Ready,
                 probe: ReturnProbe::default(),
+                elevated: elevated.then(Elevated::new),
+                cut: false,
+                lost: None,
             },
             ledger: Ledger::default(),
             cleanup_failed: false,
@@ -374,6 +327,10 @@ impl<'a> Desktop<'a> {
         self.ledger.releases()
     }
 
+    pub(crate) fn elevated_report(&self) -> Option<crate::report::ElevatedReport> {
+        self.guard.elevated.as_ref().map(Elevated::report)
+    }
+
     // Windows drops an up inserted while an elevated window has focus, and
     // the key then stays down for ordinary windows. Repeat it when it lands.
     // Cleanup, so like any other up it may follow the end of a lease.
@@ -382,10 +339,14 @@ impl<'a> Desktop<'a> {
         let (admission, epoch) = (guard.admission, guard.epoch);
         let cutoff = Instant::now() + CONFIRM_LIMIT;
         let current = || !admission.desktop_blocked(Some(epoch));
+        // The ledger calls these one at a time.
+        let guard = RefCell::new(guard);
         ledger.confirm(
-            foreground::accepts_input,
-            |input| !available(input),
-            |record| guard.insert(record, Some((cutoff, &current))) == Delivery::Accepted,
+            || guard.borrow().reachable(),
+            |input| !guard.borrow_mut().available(input),
+            |record| {
+                guard.borrow_mut().insert(record, Some((cutoff, &current))) == Delivery::Accepted
+            },
         );
     }
 
@@ -422,6 +383,14 @@ impl<'a> Desktop<'a> {
                     unsafe { GetCursorPos(&mut point) }.ok()?;
                     Some((point.x, point.y))
                 });
+            // Never in the middle of a press: Windows may have dropped a down
+            // from this process that the ledger holds, and the helper would
+            // then insert the rest of a shortcut without its modifier.
+            if let Some(helper) = &mut self.guard.elevated
+                && self.ledger.counts().2 == 0
+            {
+                helper.poll();
+            }
             self.confirm_releases();
         }
         self.guard.access.settle(outcome, &mut self.ledger)
@@ -429,6 +398,11 @@ impl<'a> Desktop<'a> {
 
     pub(crate) fn paused(&self) -> bool {
         self.guard.access == Access::Paused
+    }
+
+    /// Whether the helper left since the last call. The lease must end.
+    pub(crate) fn take_cut(&mut self) -> bool {
+        std::mem::take(&mut self.guard.cut)
     }
 
     pub(crate) fn apply_if(
@@ -452,6 +426,9 @@ impl<'a> Desktop<'a> {
             .apply_guarded(event, self.guard.displays.layout, |record| {
                 self.guard.insert(record, Some((cutoff, &current)))
             });
+        if let Some(input) = self.guard.lost.take() {
+            self.ledger.note_release(input);
+        }
         self.guard.access.settle(outcome, &mut self.ledger)
             && (outcome == Delivery::Accepted || self.release())
     }

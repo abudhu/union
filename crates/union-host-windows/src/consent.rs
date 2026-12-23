@@ -65,12 +65,12 @@ pub enum Refusal {
     Caller = 1,
     /// Windows refused to start the helper.
     Launch = 2,
-    /// The helper could not prepare the picture.
+    /// The helper could not prepare its desktop or the picture.
     Setup = 3,
 }
 
 /// Handle values already duplicated into the host process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Handles {
     pub picture: u64,
     pub want: u64,

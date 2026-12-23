@@ -557,6 +557,49 @@ fn wheel_is_signed_and_a_partial_pair_is_not_replayed() {
     assert!(ledger.release(|_| panic!()));
     assert_eq!(ledger.counts(), (2, 0, 0));
     assert!(!ledger.apply(event, LAYOUT, |_| panic!()));
+    for (dx, dy) in [(0, 0), (0, 12_001), (-12_001, 120), (65_656, 0)] {
+        assert!(ledger.apply(POINT, LAYOUT, |_| true));
+        assert!(!ledger.apply(InputEvent::Wheel { dx, dy }, LAYOUT, |_| panic!()));
+    }
+}
+
+#[test]
+fn the_elevated_helper_accepts_every_record_the_host_would_insert() {
+    use union_host_windows::elevated::Request;
+    let mut ledger = Ledger::default();
+    let mut actions = Vec::new();
+    let mut insert = |record: Record| {
+        actions.push(record.action().unwrap());
+        true
+    };
+    let key = |scan, extended| HeldInput::Key(Key { scan, extended });
+    for event in [
+        POINT,
+        InputEvent::Down(BUTTON),
+        POINT,
+        InputEvent::Up(BUTTON),
+        POINT,
+        InputEvent::Wheel {
+            dx: -12_000,
+            dy: 12_000,
+        },
+        InputEvent::Down(key(0x2a, false)),
+        InputEvent::Down(key(0x53, true)),
+        InputEvent::Text('😀'),
+        InputEvent::Up(key(0x53, true)),
+        POINT,
+        InputEvent::Down(BUTTON),
+    ] {
+        assert!(ledger.apply(event, LAYOUT, &mut insert), "{event:?}");
+    }
+    // Cleanup carries no position.
+    assert!(ledger.release(&mut insert));
+    assert_eq!(actions.len(), 18);
+    for action in actions {
+        let request = Request::Insert(action);
+        assert_eq!(Request::decode(request.encode()), Some(request));
+    }
+    assert_eq!(Record::Start.action(), None);
 }
 
 #[test]

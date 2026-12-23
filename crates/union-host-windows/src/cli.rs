@@ -19,7 +19,7 @@ union-host --pair-export <NEW_PUBLIC_CERT>
 union-host --check-host-lock
 union-host --check-host-desktop
 union-host --serve-view <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--seconds 60] --json
-union-host --serve-control <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--gpu-input [--codec h264|hevc] [--fps 30|60] [--mbps 8|12|16|24|40]] [--local-cursor] [--clipboard to-mac|to-windows|both] [--seconds N|--until-disconnect] --json
+union-host --serve-control <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--gpu-input [--codec h264|hevc] [--fps 30|60] [--mbps 8|12|16|24|40]] [--local-cursor] [--clipboard to-mac|to-windows|both] [--administrator-windows] [--seconds N|--until-disconnect] --json
 
 No mode: no capture and exit 2. --probe explicitly consents to capture the
 selected monitor (default: primary). Monitor indices are zero-based in the
@@ -35,6 +35,9 @@ The capture ceiling defaults to 30 fps. --fps 60 requires --gpu-input.
 --clipboard permits new plain-text copies (up to 32 KiB UTF-8) in the named
 directions for this control session only. Off by default. The paired Mac must
 also opt in and may request only permitted directions.
+--administrator-windows also controls windows that already run as administrator,
+through the separately installed UnionConsent service. Off by default. It does
+not answer permission prompts and needs UAC to dim the screen, as by default.
 --until-disconnect permits a single desktop session until the paired Mac
 disconnects or you press Ctrl+C. It is not a timed trial or a background service.
 --codec-benchmark writes nine independent synthetic hardware trials to a new
@@ -181,6 +184,7 @@ pub struct ViewArgs {
     pub bitrate: Bitrate,
     pub local_cursor: bool,
     pub clipboard: Directions,
+    pub administrator_windows: bool,
     pub seconds: Option<u64>,
 }
 
@@ -481,6 +485,12 @@ impl ViewArgs {
             }
             _ => (Directions::default(), tail),
         };
+        let (administrator_windows, tail) = match tail {
+            [flag, rest @ ..] if flag == "--administrator-windows" && access == Access::Control => {
+                (true, rest)
+            }
+            _ => (false, tail),
+        };
         let seconds = match tail {
             [json] if json == "--json" => Some(FULL_VIEW_SECONDS),
             [flag, json]
@@ -517,6 +527,7 @@ impl ViewArgs {
             bitrate,
             local_cursor,
             clipboard,
+            administrator_windows,
             seconds,
             client_cert: cert_path(client_cert)?,
             client_pin: client_pin
@@ -710,6 +721,42 @@ mod tests {
         ] {
             assert!(run("--serve-control", invalid).is_err());
         }
+    }
+
+    #[test]
+    fn administrator_windows_need_one_explicit_switch_in_control_mode() {
+        let pin = "a1".repeat(32);
+        let run = |mode, tail: &[&str]| {
+            let base = [
+                mode,
+                "192.168.1.10:4433",
+                "192.168.1.11",
+                "mac public.der",
+                &pin,
+                "--monitor-index",
+                "0",
+            ];
+            match parse(&[base.as_slice(), tail, &["--json"]].concat()) {
+                Ok(ParseResult::Run(Args {
+                    invocation: Invocation::ServeView(view),
+                    ..
+                })) => Some(view.administrator_windows),
+                _ => None,
+            }
+        };
+        let flag = "--administrator-windows";
+        assert_eq!(run("--serve-control", &["--until-disconnect"]), Some(false));
+        assert_eq!(run("--serve-control", &[flag]), Some(true));
+        assert_eq!(
+            run(
+                "--serve-control",
+                &["--clipboard", "both", flag, "--until-disconnect"]
+            ),
+            Some(true)
+        );
+        assert_eq!(run("--serve-control", &[flag, flag]), None);
+        assert_eq!(run("--serve-view", &[flag]), None);
+        assert!(parse(&["--probe", flag]).is_err());
     }
 
     #[test]

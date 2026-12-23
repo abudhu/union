@@ -194,6 +194,9 @@ fn launch(args: &Args) -> Result<Report, String> {
             if let Some(mode) = view.clipboard_argument() {
                 command.args(["--clipboard", mode]);
             }
+            if view.administrator_windows {
+                command.arg("--administrator-windows");
+            }
             match view.seconds {
                 Some(seconds) => {
                     command.args(["--seconds", &seconds.to_string()]);
@@ -325,10 +328,13 @@ fn read_worker_report<'a>(
                         (stats.sent != 0 && !(stats.paired && view.clipboard.send))
                             || (stats.received != 0 && !(stats.paired && view.clipboard.receive))
                     })
+                    || live.input.as_ref().is_some_and(|input| {
+                        input.elevated.is_some() && !view.administrator_windows
+                    })
             }))
     {
         return Err(
-            "worker live-view report disagrees with requested mode, monitor, input path, codec, rate, clipboard or duration".into(),
+            "worker live-view report disagrees with requested mode, monitor, input path, codec, rate, clipboard, administrator windows or duration".into(),
         );
     }
     if report.mode == Mode::SyntheticFixture {
@@ -624,7 +630,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_report_cannot_claim_effects_outside_the_host_bound() {
+    fn a_report_cannot_claim_effects_outside_the_host_bound() {
         let crate::cli::ParseResult::Run(mut args) = Args::parse(
             [
                 "--serve-control",
@@ -682,6 +688,18 @@ mod tests {
                 .get("clipboard")
                 .is_none()
         );
+        let mut elevated = serde_json::to_value(Report::new(&args)).unwrap();
+        elevated["live_view"]["input"] = serde_json::json!({
+            "inserted": 1, "cleanup_inserted": 0, "unresolved": 0,
+            "elevated": {"connections": 1, "inserted": 1},
+        });
+        let elevated = serde_json::to_vec(&elevated).unwrap();
+        assert!(read_worker_report(&args, code, &elevated).is_err());
+        let Invocation::ServeView(view) = &mut args.invocation else {
+            unreachable!()
+        };
+        view.administrator_windows = true;
+        assert!(read_worker_report(&args, code, &elevated).is_ok());
     }
 
     // Test only: coherent gate fields, not proof of any native call or encode.

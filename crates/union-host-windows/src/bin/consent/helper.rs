@@ -57,7 +57,7 @@ use windows::{
     core::{BOOL, Error, PCWSTR, PWSTR, Result},
 };
 
-pub(super) const MODE: &str = "winlogon";
+pub(super) const DESKTOP: &str = "winlogon";
 
 /// Full path of a process image; also used to identify the pipe's caller.
 pub(super) fn image(pid: u32) -> Result<String> {
@@ -78,13 +78,13 @@ pub(super) fn image(pid: u32) -> Result<String> {
 
 /// The desktop this process was started on, never one opened by name.
 #[derive(Clone, Copy)]
-struct Desktop(HANDLE);
+pub(super) struct Desktop(HANDLE);
 
 // SAFETY: a borrowed process-lived desktop handle, only queried.
 unsafe impl Send for Desktop {}
 
 impl Desktop {
-    fn current() -> Result<Self> {
+    pub(super) fn current(expected: &str) -> Result<Self> {
         // SAFETY: borrowed handle of this thread; it is never closed.
         let desktop = HANDLE(unsafe { GetThreadDesktop(GetCurrentThreadId())? }.0);
         let mut name = [0u16; 16];
@@ -99,13 +99,13 @@ impl Desktop {
             )?;
         }
         let name = String::from_utf16_lossy(&name);
-        if !name.trim_end_matches('\0').eq_ignore_ascii_case("winlogon") {
+        if !name.trim_end_matches('\0').eq_ignore_ascii_case(expected) {
             return Err(Error::from_hresult(E_ACCESSDENIED));
         }
         Ok(Self(desktop))
     }
 
-    fn receives_input(self) -> bool {
+    pub(super) fn receives_input(self) -> bool {
         let mut io = BOOL(0);
         // SAFETY: exact BOOL output for this documented query.
         unsafe {
@@ -387,10 +387,11 @@ fn follow(service: OwnedHandle) {
     });
 }
 
-pub(super) fn run(service: u32, pipe: usize) -> Result<()> {
+/// The host's pipe, from the service that started this process.
+pub(super) fn adopt(service: u32, pipe: usize) -> Result<File> {
     // SAFETY: called before any window or DC. The parent is a LocalSystem
     // process that keeps its pipe open until this process ends.
-    let mut pipe = unsafe {
+    unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
         let parent = owned(OpenProcess(
             PROCESS_DUP_HANDLE | PROCESS_SYNCHRONIZE,
@@ -408,11 +409,15 @@ pub(super) fn run(service: u32, pipe: usize) -> Result<()> {
             DUPLICATE_SAME_ACCESS,
         )?;
         follow(parent);
-        File::from(owned(own))
-    };
+        Ok(File::from(owned(own)))
+    }
+}
+
+pub(super) fn run(service: u32, pipe: usize) -> Result<()> {
+    let mut pipe = adopt(service, pipe)?;
     let mut area = [0; Area::LEN];
     pipe.read_exact(&mut area)?;
-    let prepared = Desktop::current().and_then(|desktop| {
+    let prepared = Desktop::current(DESKTOP).and_then(|desktop| {
         let area = Area::decode(area).ok_or_else(|| Error::from_hresult(E_INVALIDARG))?;
         Ok((desktop, area, share(&pipe, desktop, area)?))
     });

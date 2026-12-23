@@ -32,6 +32,7 @@ enum Request {
         mbps: u8,
         fps: u8,
         clipboard: bool,
+        administrator: bool,
     },
     Start {},
     Cancel {},
@@ -70,6 +71,7 @@ struct Snapshot<'a> {
     #[serde(flatten)]
     video: Video,
     clipboard: bool,
+    administrator: bool,
     remaining: u8,
     saved: bool,
 }
@@ -92,6 +94,7 @@ impl<'a> Snapshot<'a> {
             reports: folder.and_then(Path::to_str).unwrap_or_default(),
             video: group.map_or(video, |g| g.video),
             clipboard: group.is_some_and(|g| g.clipboard),
+            administrator: group.is_some_and(|g| g.administrator),
             remaining: group.map_or(LIMIT, |g| g.remaining),
             saved: profile.is_some(),
         }
@@ -258,17 +261,27 @@ impl Controller {
         Ok(message)
     }
 
-    fn review(&mut self, video: Video, clipboard: bool) -> Result<String, &'static str> {
+    fn review(
+        &mut self,
+        video: Video,
+        clipboard: bool,
+        administrator: bool,
+    ) -> Result<String, &'static str> {
         let p = self.profile.as_ref().ok_or(NO_MAC)?;
         self.store.peer(p)?;
-        let group = Group::review(video, clipboard)?;
+        let group = Group::review(video, clipboard, administrator)?;
         let text = if clipboard {
             "New plain text copied in ANY app, including passwords, can replace either clipboard. The Mac must opt in each time."
         } else {
             "Clipboard sharing is off."
         };
+        let elevated = if administrator {
+            "The Mac can also control apps that already run as administrator. They can change this entire PC."
+        } else {
+            "Control of administrator windows is off."
+        };
         let mut message = format!(
-            "Allow this Mac to view your entire built-in display and control the keyboard and mouse?\n\nThis PC: {}\nMac: {}\nVerify the full Mac fingerprint independently:\n{}\n{}\n\nVideo: {video}\n{text}\n\nStay present. Up to {LIMIT} sessions, including reconnects after clean disconnects. The Mac must approve each session and connect within {CONTROL_ADMISSION_SECONDS} seconds each time. Stop or close Union to end access.\n\nSave diagnostics locally in:\n{}",
+            "Allow this Mac to view your entire built-in display and control the keyboard and mouse?\n\nThis PC: {}\nMac: {}\nVerify the full Mac fingerprint independently:\n{}\n{}\n\nVideo: {video}\n{text}\n{elevated}\n\nStay present. Up to {LIMIT} sessions, including reconnects after clean disconnects. The Mac must approve each session and connect within {CONTROL_ADMISSION_SECONDS} seconds each time. Stop or close Union to end access.\n\nSave diagnostics locally in:\n{}",
             p.bind,
             p.mac,
             &p.pin[..32],
@@ -351,9 +364,10 @@ impl Controller {
                     mbps,
                     fps,
                     clipboard,
+                    administrator,
                 },
                 Phase::Idle,
-            ) => self.review(Video { codec, mbps, fps }, clipboard),
+            ) => self.review(Video { codec, mbps, fps }, clipboard, administrator),
             (Request::Start {}, Phase::Review(group)) => self.next(group),
             (Request::Cancel {} | Request::Stop {}, _) => {
                 Ok(if self.profile.is_some() { OFF } else { NO_MAC }.into())
@@ -664,7 +678,7 @@ mod tests {
     #[test]
     fn only_confirmed_video_is_remembered_and_start_cannot_replay() {
         let setup = Setup::new("review-confirmation");
-        let review = json!({"op":"review","codec":"hevc","mbps":16,"fps":30,"clipboard":true});
+        let review = json!({"op":"review","codec":"hevc","mbps":16,"fps":30,"clipboard":true,"administrator":true});
         let start = json!({"op":"start"});
         let results = transcript(
             &setup,
@@ -680,22 +694,27 @@ mod tests {
         let consent = results[3]["message"].as_str().unwrap();
         assert!(consent.contains("passwords"));
         assert!(consent.contains("Windows Trial.txt"));
+        assert!(consent.contains("already run as administrator"));
         assert!(consent.contains("HEVC · 16 Mbps · 30 fps"));
         assert_eq!(results[4]["clipboard"], false);
+        assert_eq!(results[4]["administrator"], false);
         assert_eq!(results[5]["state"], "idle");
         assert_eq!(setup.store().video().unwrap(), Video::default());
 
         let approved = transcript(&setup, &[review, start.clone(), start]);
         assert_eq!(approved[1]["reports"], "");
         assert_eq!(approved[1]["clipboard"], true);
+        assert_eq!(approved[1]["administrator"], true);
         assert_eq!(approved[2]["state"], "idle");
         assert_eq!(approved[2]["clipboard"], false);
+        assert_eq!(approved[2]["administrator"], false);
         assert_ne!(approved[2]["message"], approved[3]["message"]);
         let reopened = transcript(&setup, &[json!({"op":"forget"})]);
         assert_eq!(reopened[0]["codec"], "hevc");
         assert_eq!(reopened[0]["mbps"], 16);
         assert_eq!(reopened[0]["fps"], 30);
         assert_eq!(reopened[0]["clipboard"], false);
+        assert_eq!(reopened[0]["administrator"], false);
         assert_eq!(reopened[1]["mac"], "");
         let store = setup.store();
         assert_eq!(store.video().unwrap(), Video::default());
@@ -708,6 +727,7 @@ mod tests {
             br#"{"op":"start"}"#.as_slice(),
             b"{\"op\":\"start\",\"clipboard\":true}\n",
             b"{\"op\":\"review\",\"codec\":\"h264\",\"mbps\":24,\"fps\":60}\n",
+            b"{\"op\":\"review\",\"codec\":\"h264\",\"mbps\":24,\"fps\":60,\"clipboard\":false}\n",
         ] {
             let (tx, rx) = mpsc::sync_channel(1);
             requests(invalid, tx);
@@ -720,7 +740,7 @@ mod tests {
         let setup = Setup::new("bad-copy");
         let (mut controller, _) = Controller::open(setup.store(), None, || false);
         controller.shared = Some(setup.profile()); // A file, never a directory.
-        let group = Group::review(Video::default(), true).unwrap();
+        let group = Group::review(Video::default(), true, true).unwrap();
         controller
             .save_copy(
                 group,
@@ -736,6 +756,7 @@ mod tests {
         let snapshot = controller.snapshot(&result);
         assert_eq!(snapshot.state, "idle");
         assert!(!snapshot.clipboard);
+        assert!(!snapshot.administrator);
         assert_eq!(snapshot.reports, "");
         assert!(snapshot.message.contains("not confirmed"));
         if let Some(job) = controller.abandoned.take() {
