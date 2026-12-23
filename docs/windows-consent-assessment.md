@@ -1,11 +1,11 @@
 # Windows consent and elevated apps: assessment
 
-**2026-12-22, branch `feat/opus-windows-consent`.** Answers the three questions in the [handoff](opus-windows-consent.md).
+**2026-12-22, updated 2026-12-23, branch `feat/opus-windows-consent`.** Answers the three questions in the [handoff](opus-windows-consent.md).
 
 | Question | Answer | State |
 | --- | --- | --- |
 | 1. Recover from an elevated window | Yes, without new privilege | Built. Control–Escape worked for the operator on the Surface with its lid open |
-| 2. Control the elevated app | Yes, through the same LocalSystem service as question 3 | Built, off by default. **Not yet tested with a real elevated window** |
+| 2. Control the elevated app | Yes, through the same LocalSystem service as question 3 | Built, off by default. Passed in the VM. **Not yet tested on the Surface** |
 | 3. Read and answer the real UAC prompt | Yes, with an optional LocalSystem service. Microsoft does not document remote consent as a supported scenario | Built. The operator declined one prompt and approved one through Union, in the VM and on the Surface with its lid open |
 
 ## 1. Recovery
@@ -45,9 +45,28 @@ Union has no such certificate and already has the LocalSystem service from quest
 - **Input only.** The host sends one 8-byte record at a time, and the helper checks and inserts it. It has no text beyond keystrokes, files, commands, windows or network.
 - **Everything goes through it while it is connected,** so the host does not have to guess whether the front window is elevated. The host still decides who may send input and when.
 - **Not on the UAC or lock screen.** The helper checks before every record that the ordinary desktop has the input. It does not run at all when UAC is set not to dim the screen, because a prompt would then appear on the ordinary desktop.
-- **If it stops,** the current grant ends, held keys are released and control continues in ordinary windows. If the host disappears, the helper releases what the host held.
+- **If it stops,** the current grant ends and control continues in ordinary windows. The host cannot release a key held in an elevated window without the helper. It repeats the release once the helper is back or an ordinary window has focus. If the host disappears, the helper releases what the host held.
 
-**Tested so far:** unit tests, Windows ARM64 lint and two independent code reviews, whose findings were fixed. **Not tested:** typing or clicking in an elevated window, releases, disconnects, a stopped service, added input delay, or anything on the Surface.
+### VM evidence
+
+`union-baseline`, 2026-12-23, default UAC settings, service installed by the MSI. Two test windows, one running as administrator and one ordinary, logged every input they received. The host was this branch's code with Windows' software H.264 encoder added, because the VM has no hardware encoder. A scripted client stood in for the Mac app.
+
+| Check | Result |
+| --- | --- |
+| Switch off, click and type in the administrator window | It received nothing |
+| Switch on: text including "é", Enter, Shift for a capital, wheel, click | All received by the administrator window |
+| Then the ordinary window, then back | Each window received its own text |
+| Disconnect while Shift and the left button are held in the administrator window | Both released |
+| Client killed while both are held | Both released about 1 s later |
+| Host killed while both are held | The helper released both at once |
+| Service stopped while both are held, started again 6 s later | The grant ended. The administrator window got the releases only once the service was back; typing and clicking there then worked. 0 unresolved, 0 unconfirmed |
+| Service restarted while typing in the ordinary window | One new grant, then control continued |
+| UAC prompt with the switch on | 1 prompt shown, 0 records inserted into it. Someone answered it on the VM's display. Control of the administrator window then resumed |
+| 20 pointer moves plus one heartbeat reply, median | Switch on 17–20 ms, switch off 28 ms. No added delay seen; the VM is too noisy to compare them further |
+
+With the Mac heavily loaded, the VM's software encoder fell behind and control was granted again several times. This also happened with the switch off.
+
+**Not tested:** the Surface, a closed lid, dragging in an elevated window, HEVC, or a real elevated app such as PowerShell.
 
 ## 3. The genuine UAC prompt
 
@@ -109,13 +128,13 @@ Build `2bfea12`, 2026-12-22, H.264, 60 fps, lid open, service installed by the M
 
 While Windows ignored the pointer, the Mac showed the "not allowed" cursor. That is Union's own warning, not a Windows cursor.
 
-**The failed upgrade.** Windows Installer ranked the installed WinUI DLLs above identical ones in the new package and skipped them. Removing the old version then deleted the only copies. The package now always writes its files (`REINSTALLMODE=amus`). In the VM, a per-user copy of the 0.3.1 package replaced `2bfea12` with no file missing, and the Union window opened. The package itself, installed for all users with its service, has not been tested as an upgrade.
+**The failed upgrade.** Windows Installer ranked the installed WinUI DLLs above identical ones in the new package and skipped them. Removing the old version then deleted the only copies. The package now always writes its files (`REINSTALLMODE=amus`). In the VM on 2026-12-23, the 0.3.1 package with its service replaced the same `2bfea12` package that failed on the Surface: exit 0, all 407 files matched the new package, the service was running and the Union window opened. Stopping the service reported success, and uninstalling removed the service and the program folder. If Union is open, Windows Installer asks to close it first.
 
 **Not tested:** a closed lid, disconnecting from the Surface during a prompt, HEVC, locking Windows during a prompt, or a second prompt replacing the first.
 
 ### Before relying on it
 
-1. **Tests.** Administrator windows in the VM, then on the Surface. Then the steps below with the lid closed.
+1. **Tests.** Administrator windows on the Surface. Then the steps below with the lid closed.
 2. **Work device approval.** The Surface is a work machine. Its administrator should agree to a LocalSystem component that can answer UAC prompts.
 3. **Code signing.** The MSI is unsigned, so Windows shows an unknown publisher and policy may block it.
 
@@ -128,6 +147,16 @@ Install the MSI built with `--consent-service` and use the matching Mac app.
 3. Raise a prompt and disconnect without answering. It must still be waiting on the Surface.
 4. Repeat steps 1 and 2 with the lid closed.
 5. In the Windows report, `consent.prompts_shown` should match the prompts you saw, `consent.error` should be absent, and `unresolved` and `unconfirmed_releases` should be 0.
+
+## Surface check for administrator windows
+
+1. Lid open: on Windows, turn on **Control administrator windows**, choose **Review sharing** and confirm. Connect from the Mac.
+2. Open PowerShell as administrator and choose **Yes** in Union. Type a harmless command such as `whoami` in it and press Enter.
+3. Click Notepad and type, including capitals. Return to PowerShell and type again.
+4. Hold Shift with PowerShell in front, disconnect, then check on the Surface that Shift is not stuck.
+5. In the Windows report, `elevated.inserted` should be above 0, `elevated.error` should be absent, and `unresolved` and `unconfirmed_releases` should be 0.
+
+Repeat with the lid closed only after this passes.
 
 ## Surface check for recovery
 

@@ -345,14 +345,16 @@ sharing is off. Install it only on a PC whose administrator allows that. See the
 
 **Control administrator windows** on the Windows app lets the Mac type and click
 in apps that already run as administrator, such as an elevated PowerShell. It
-needs the permission prompt service. **Not yet tested with a real administrator
-window.**
+needs the permission prompt service. **Passed in the ARM64 VM with a test
+window running as administrator. Not yet tested on the Surface.**
 
 - It is off for each new approval. Turn it on before **Review sharing**. It
   stays on for reconnects within that approval, then resets. On the command
   line, add `--administrator-windows` before the duration.
 - If the service is missing or stops, control pauses briefly and then continues
-  in ordinary windows only.
+  in ordinary windows only. A key or button held in an administrator window at
+  that moment can stay down until the service is back or an ordinary window has
+  focus. Press **Control–Escape** to get to one.
 - It works only while UAC dims the screen for prompts, the Windows default.
 - **The switch is not a security boundary.** Once the service is installed,
   malware running as you could use this route without a permission prompt,

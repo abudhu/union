@@ -26,7 +26,7 @@ Teams runs on the Surface with the camera and microphone connected directly to i
 
 - **UAC stays enabled.** The goal is to review the genuine Windows prompt and personally choose Yes or No **inside Union on the Mac**, without touching the closed Surface. No automatic approval, credential collection or substitute confirmation. The operator has declined one prompt and approved one through Union, in the ARM64 VM and then on the Surface with its lid open. A closed lid is unverified.
 - **Stage 1 addresses continuity, not remote approval.** When the ordinary Windows desktop is unavailable, stop capture and input, make the pause visible and keep the viewer connected where safe. Resolve the prompt locally on the Surface. Resume video only after verifying the original desktop and obtaining a fresh picture. Require deliberate re-entry and a fresh grant for control. If safety or cleanup cannot be established, end the session. This fallback still requires physical access.
-- **Windows installation.** The [ARM64 development MSI](../README.md#windows-installer-for-an-existing-pair-experimental) passed VM install, idle launch and removal, then a short installed Surface session. The package is unsigned. Installing `2bfea12` over an older version broke the app on the Surface; 0.3.1 fixes the cause, checked in the VM with a per-user copy of the package only. Installing as administrator does **not** by itself grant the everyday streaming host control of elevated applications or secure-desktop prompts.
+- **Windows installation.** The [ARM64 development MSI](../README.md#windows-installer-for-an-existing-pair-experimental) passed VM install, idle launch and removal, then a short installed Surface session. The package is unsigned. Installing `2bfea12` over an older version broke the app on the Surface; 0.3.1 fixes the cause: installed over `2bfea12` in the VM, it left all 407 files in place and Union opened. That upgrade is untested on the Surface. Installing as administrator does **not** by itself grant the everyday streaming host control of elevated applications or secure-desktop prompts.
 - **Test workflow:** after each verified trial build, stage the matched artifacts automatically and provide launch steps. Do not overwrite an outstanding attempt or start either endpoint. Live capture, input, clipboard use and device changes remain separate decisions.
 - **Trial logs:** choosing `Union Desktop.json` enables shared diagnostics in its folder for that launcher run. Relaunching with a saved Mac alone keeps reports local. For “read the latest logs”, compare that folder's `Windows Trial.txt` with `~/Library/Application Support/Union/Last Trial.txt` on the Mac. Check times and frame counts before pairing them. `Windows Listener.txt` covers attempts without admission. Report missing or stale results rather than substituting an older trial.
 
@@ -49,7 +49,7 @@ a returned count isn't proof the target processed an event.
    switches. Never infer elevation solely from missed cursor movement. With
    the lid open, verify that both declining and accepting a local prompt
    return video; separately check typing in an ordinary editor.
-2. **Administrator applications on the ordinary desktop (built, not yet tested).**
+2. **Administrator applications on the ordinary desktop (passed in the VM, not yet tested on the Surface).**
    Evaluate a separately installed, signed, local-only component for an
    explicitly authorized session, not elevation of the network host. No arbitrary
    commands, paths, credentials, clipboard or remote listener in that component.
@@ -81,8 +81,7 @@ operator declined and approved prompts from the Mac, in the ARM64 VM and on the
 Surface with its lid open. After **Yes**, the elevated window kept the focus and
 blocked all input from Union. Control–Escape then worked there to get back to
 ordinary windows. An off-by-default switch to work in the elevated window itself
-is built but untested. Next: test it in the VM and on the Surface, then a closed
-lid.
+passed in the VM on 2026-12-23. Next: test it on the Surface, then a closed lid.
 
 **Windows support check:** [Microsoft's secure desktop guidance](https://learn.microsoft.com/en-us/windows/security/application-security/application-control/user-account-control/how-it-works#securing-the-elevation-prompt)
 rules out gaining access by simply elevating the viewer's host.
