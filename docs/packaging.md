@@ -4,7 +4,8 @@ Local builds and trusted releases are separate. The ordinary ARM64 MSI is unsign
 
 ## Update by hand
 
-For 0.4.1 choose the Windows variant before upgrading. The standard MSI
+The primary Windows installer is `Union-Setup-arm64-Consent.msi`, including
+the permission prompt service. The separate `Standard/Union-Setup-arm64.msi`
 does not install a service. Upgrading a service installation with the
 standard MSI removes that service. The two variants cannot replace each
 other at the same version. The Mac upgrade check accepts earlier dotted
@@ -16,7 +17,7 @@ Get the matched Windows and Mac artifacts through an approved release channel. G
 
 ```powershell
 powershell.exe -NoProfile -NonInteractive -File .\tools\union-msi\Verify-Release.ps1 `
-  -Msi C:\path\to\Union-Setup-arm64.msi -ExpectedSha256 <SIGNED_MSI_SHA256> `
+  -Msi C:\path\to\Union-Setup-arm64-Consent.msi -ExpectedSha256 <SIGNED_MSI_SHA256> `
   -PublisherCertificateSha256 <PUBLISHER_CERT_DER_SHA256>
 ```
 
@@ -35,7 +36,7 @@ It verifies the Apple Developer ID team for both launcher and nested viewer, the
 **Windows:** Use the [existing ARM64 payload build](../README.md#windows-installer-for-an-existing-pair-experimental) and a Windows SDK SignTool with access to an approved code-signing certificate and protected private key. Use a fresh, reviewed payload without profiles, keys or reports. On the signing machine select an explicit certificate (the SHA-1 selector in the approved certificate store is **not** the publisher SHA-256 pin). In ordinary PowerShell, with SDK SignTool on `PATH` and `$certSelector`, `$timestampUrl` and `$payload` set to the approved selector, RFC 3161 timestamp endpoint and fresh payload directory:
 
 ```powershell
-$owned = 'union-desktop.exe', 'union-host.exe', 'UI\Union.exe', 'UI\Union.dll' |
+$owned = 'union-desktop.exe', 'union-host.exe', 'union-consent.exe', 'UI\Union.exe', 'UI\Union.dll' |
   ForEach-Object { Join-Path $payload $_ }
 & signtool.exe sign /sha1 $certSelector /fd SHA256 /tr $timestampUrl /td SHA256 $owned
 if ($LASTEXITCODE -ne 0) { throw 'Union payload signing failed; discard this staging copy.' }
@@ -46,11 +47,11 @@ if ($LASTEXITCODE -ne 0) { throw 'Union payload signature verification failed.' 
 Leave the SDK and .NET files as supplied. Build the MSI from the signed payload with the documented `union-msi` command, then sign the **final** file. No rebuilds, transforms or other edits after signing:
 
 ```powershell
-& signtool.exe sign /sha1 $certSelector /fd SHA256 /tr $timestampUrl /td SHA256 .\Union-Setup-arm64.msi
+& signtool.exe sign /sha1 $certSelector /fd SHA256 /tr $timestampUrl /td SHA256 .\Union-Setup-arm64-Consent.msi
 if ($LASTEXITCODE -ne 0) { throw 'MSI signing failed; discard this staging copy.' }
-& signtool.exe verify /pa /all /tw .\Union-Setup-arm64.msi
+& signtool.exe verify /pa /all /tw .\Union-Setup-arm64-Consent.msi
 if ($LASTEXITCODE -ne 0) { throw 'MSI signature verification failed.' }
-Get-FileHash -Algorithm SHA256 -LiteralPath .\Union-Setup-arm64.msi
+Get-FileHash -Algorithm SHA256 -LiteralPath .\Union-Setup-arm64-Consent.msi
 ```
 
 Publish the final MSI digest and SHA-256 of the signer's public certificate in DER form through an authenticated channel. Validate the pin and final artifact with `Verify-Release.ps1` on Windows ARM64 before distribution. A certificate rotation requires independently distributing the new pin. Do not distribute a key, PFX or signing credentials.

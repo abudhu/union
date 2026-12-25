@@ -24,7 +24,7 @@ def host(*, listener=False):
             'viewer_closed_orderly': not listener, 'codec': 'h264',
             'frames_published': 0 if listener else 900,
             'input': {'inserted': 0 if listener else 20, 'cleanup_inserted': 0 if listener else 2,
-                      'unresolved': 0, 'desktop_pauses': 0},
+                      'unresolved': 0, 'unconfirmed_releases': 0, 'desktop_pauses': 0},
             'timing': {'capture_gap': {'count': 900, 'max_us': 800_000},
                        'capture_gap_without_refresh': {'count': 899, 'max_us': 240_000},
                        'encode': {'count': 900, 'max_us': 41_000},
@@ -79,6 +79,9 @@ class VerifyEnduranceTests(unittest.TestCase):
         self.assertIn('end outcomes do not agree', self.analyze(windows(report, code=1), mac(), 1))
         report['live_view']['desktop_boundary'] = 'system_resumed'
         self.assertIn('verified Windows resume boundary', self.analyze(windows(report, code=1), mac(notice=notice), 0))
+        report['live_view']['input']['unconfirmed_releases'] = 1
+        self.assertIn('release debt=1', self.analyze(windows(report, code=1), mac(notice=notice), 1))
+        report['live_view']['input']['unconfirmed_releases'] = 0
         report['live_view']['input']['unresolved'] = 1
         report['cleanup_errors'] = ['private-example']
         output = self.analyze(windows(report, code=1), mac(notice=notice), 1)

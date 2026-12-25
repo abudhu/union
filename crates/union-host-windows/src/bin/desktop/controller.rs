@@ -475,8 +475,13 @@ impl Controller {
             End::Transient { .. } => Boundary::Transient,
             _ => Boundary::Unsafe,
         };
+        // A shared-folder outage does not invalidate a verified local report.
+        // Disable further copies rather than racing an abandoned network write.
+        if copy_failed {
+            self.shared = None;
+        }
         if !stopped
-            && !copy_failed
+            && (!copy_failed || group.sharing.remaining().is_none())
             && let Some(sharing) = group.sharing.after(boundary, now)
         {
             self.phase = Phase::Retry(Group {
@@ -494,7 +499,9 @@ impl Controller {
                     group
                 }
             });
-            return Ok(if boundary == Boundary::Transient {
+            return Ok(if copy_failed {
+                "Shared copy not confirmed. Continuing with local reports only. Stop ends access."
+            } else if boundary == Boundary::Transient {
                 "Connection interrupted. Waiting before restarting the listener. Stop ends access."
             } else {
                 "Preparing a fresh listener. Stop ends access."
@@ -512,12 +519,7 @@ impl Controller {
             }
             End::Disconnected => "All approved sessions have ended. Review again to share.",
             End::IdleTimeout => "No Mac connected in time. Review again to share.",
-            End::Transient { .. } if group.sharing.remaining().is_some() => {
-                "Connection interrupted. Review again to share."
-            }
-            End::Transient { .. } => {
-                "Automatic recovery ended. Check the network, then review again to share."
-            }
+            End::Transient { .. } => "Connection interrupted. Review again to share.",
             End::ListenerInterrupted => "Listener interrupted. See Last Listener.txt.",
             End::Failed(reason) => reason,
             End::Unconfirmed => {
@@ -526,7 +528,6 @@ impl Controller {
             }
         };
         if copy_failed {
-            self.shared = None;
             return Ok(format!(
                 "{reason} Shared copy not confirmed. The local report is in {}. Import the profile again for shared reports.",
                 self.store.local.display()

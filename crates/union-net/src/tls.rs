@@ -231,13 +231,12 @@ impl PairedListener {
     /// A successful connection is returned only after client authentication completes.
     /// An unsuccessful attempt returns `Some(Err(_))`; `None` means the endpoint has stopped.
     pub async fn accept(&self) -> Option<Result<Connection, ConnectionError>> {
-        self.accept_observed(|| {}).await
+        Some(self.next_attempt().await?.await)
     }
 
-    pub(crate) async fn accept_observed(
-        &self,
-        attempted: impl FnOnce(),
-    ) -> Option<Result<Connection, ConnectionError>> {
+    // An eligible source is not an authenticated connection. The caller must
+    // still await Quinn's mutual TLS handshake before opening the session.
+    pub(crate) async fn next_attempt(&self) -> Option<quinn::Incoming> {
         loop {
             let incoming = self.endpoint.accept().await?;
             let remote = incoming.remote_address();
@@ -245,8 +244,7 @@ impl PairedListener {
                 Some(source) => remote == SocketAddr::V4(source),
                 None => allows_source(self.expected_source, remote),
             } {
-                attempted();
-                return Some(incoming.await); // Quinn completes mutual TLS before making this ready.
+                return Some(incoming);
             }
             // Drop this attempt without advancing the handshake or sending a response.
             incoming.ignore();

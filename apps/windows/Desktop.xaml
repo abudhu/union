@@ -55,7 +55,7 @@
         </StackPanel>
       </Expander>
       <TextBlock Text="Sharing options" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="0,14,0,2"/>
-      <ComboBox x:Name="Availability" Header="Availability" AccessKey="B" HorizontalAlignment="Stretch" SelectedIndex="0">
+      <ComboBox x:Name="Availability" Header="Availability" AccessKey="B" HorizontalAlignment="Stretch" SelectedIndex="1">
         <ComboBoxItem Content="Bounded sessions"/>
         <ComboBoxItem Content="While Union is open"/>
       </ComboBox>

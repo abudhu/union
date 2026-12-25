@@ -116,7 +116,11 @@ impl Group {
 
     fn command(self, host: &Path, profile: &Profile, peer: &Path) -> Command {
         let mut cmd = Command::new(host);
-        cmd.arg(wire::FLAG)
+        let owner = match self.sharing.remaining() {
+            Some(_) => wire::FLAG,
+            None => wire::WHILE_OPEN,
+        };
+        cmd.arg(owner)
             .arg("--serve-control")
             .arg(profile.bind.to_string())
             .arg(profile.mac.to_string())
@@ -335,8 +339,10 @@ pub(super) fn outcome(code: i32, stage: Stage, data: &[u8]) -> End {
         return End::Unconfirmed;
     }
     let clean = r["cleanup_errors"].as_array().is_some_and(Vec::is_empty);
+    let releases_clear =
+        live["input"]["unresolved"] == 0 && live["input"]["unconfirmed_releases"] == 0;
     if clean && code == 1 && r["stop_reason"] == "desktop_retryable_boundary" {
-        let no_input = live["input"]["unresolved"] == 0 && live["input"]["desktop_pauses"] == 0;
+        let no_input = releases_clear && live["input"]["desktop_pauses"] == 0;
         if live["viewer_closed_orderly"] == false {
             return match (stage, live["desktop_boundary"].as_str()) {
                 (Stage::Starting, Some("address_unavailable"))
@@ -383,7 +389,7 @@ pub(super) fn outcome(code: i32, stage: Stage, data: &[u8]) -> End {
             "Could not start the listener. Check this PC’s address and port. See Last Listener.txt.",
         );
     }
-    if !clean || (stage == Stage::Connected && live["input"]["unresolved"] != 0) {
+    if !clean || (stage == Stage::Connected && !releases_clear) {
         return End::Unconfirmed;
     }
     if stage == Stage::Connected {
@@ -509,7 +515,7 @@ mod tests {
 
     #[test]
     fn status_prefix_may_be_fragmented_but_never_substitutes_for_teardown() {
-        let mut r = json!({"schema_version":1,"os":"windows","mode":"serve_control","stop_reason":"desktop_disconnected","cleanup_errors":[],"live_view":{"until_disconnect":true,"viewer_closed_orderly":true,"input":{"unresolved":0,"desktop_pauses":0}}});
+        let mut r = json!({"schema_version":1,"os":"windows","mode":"serve_control","stop_reason":"desktop_disconnected","cleanup_errors":[],"live_view":{"until_disconnect":true,"viewer_closed_orderly":true,"input":{"unresolved":0,"unconfirmed_releases":0,"desktop_pauses":0}}});
         let report = r.to_string();
         for (tags, ok) in [
             (vec![wire::READY, wire::CONNECTED], true),
@@ -532,11 +538,14 @@ mod tests {
             outcome(1, Stage::Connected, report.as_bytes()),
             End::Disconnected
         );
-        r["live_view"]["input"]["unresolved"] = 1.into();
-        assert_ne!(
-            outcome(0, Stage::Connected, r.to_string().as_bytes()),
-            End::Disconnected
-        );
+        for field in ["unresolved", "unconfirmed_releases"] {
+            r["live_view"]["input"][field] = 1.into();
+            assert_eq!(
+                outcome(0, Stage::Connected, r.to_string().as_bytes()),
+                End::Unconfirmed
+            );
+            r["live_view"]["input"][field] = 0.into();
+        }
         assert!(receive(io::BufReader::new(io::repeat(b'x')), |_| {}).is_err());
     }
 
@@ -545,7 +554,7 @@ mod tests {
         let mut r = json!({"schema_version":1,"os":"windows","mode":"serve_control",
             "stop_reason":"desktop_retryable_boundary","cleanup_errors":[],"live_view":{
             "until_disconnect":true,"viewer_closed_orderly":false,"video_lane_opened":true,
-            "desktop_boundary":"transport_timeout","input":{"inserted":1,"unresolved":0,"desktop_pauses":0}}});
+            "desktop_boundary":"transport_timeout","input":{"inserted":1,"unresolved":0,"unconfirmed_releases":0,"desktop_pauses":0}}});
         let checked =
             |report: &serde_json::Value, stage| outcome(1, stage, report.to_string().as_bytes());
         assert_eq!(
@@ -553,7 +562,7 @@ mod tests {
             End::Transient { admitted: true }
         );
         assert_eq!(checked(&r, Stage::Ready), End::Unconfirmed);
-        for field in ["unresolved", "desktop_pauses"] {
+        for field in ["unresolved", "unconfirmed_releases", "desktop_pauses"] {
             r["live_view"]["input"][field] = 1.into();
             assert_eq!(checked(&r, Stage::Connected), End::Unconfirmed);
             r["live_view"]["input"][field] = 0.into();
@@ -600,7 +609,7 @@ mod tests {
             "live_view": {
                 "until_disconnect": true, "video_lane_opened": false,
                 "session": {"status":"failed", "detail":"console interrupted paired control"},
-                "input": {"inserted":0, "unresolved":0}
+                "input": {"inserted":0, "unresolved":0, "unconfirmed_releases":0}
             }
         });
         let report = r.to_string();

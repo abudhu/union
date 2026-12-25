@@ -53,7 +53,12 @@ fn prefilled_pipe(bytes: &[u8]) -> Stdio {
 
 #[test]
 fn window_owner_cannot_launch_other_modes_or_use_an_unframed_pipe() {
-    let flag = "--union-desktop-owner-v1";
+    for flag in ["--union-desktop-owner-v1", "--union-desktop-while-open-v1"] {
+        check_owner_handoff(flag);
+    }
+}
+
+fn check_owner_handoff(flag: &str) {
     for tail in [
         vec!["--inventory-only", "--json"],
         vec!["--help"],
@@ -89,9 +94,16 @@ fn window_owner_cannot_launch_other_modes_or_use_an_unframed_pipe() {
 #[cfg(not(windows))]
 #[test]
 fn desktop_owner_relay_returns_the_real_worker_platform_refusal() {
+    for flag in ["--union-desktop-owner-v1", "--union-desktop-while-open-v1"] {
+        check_owner_relay(flag);
+    }
+}
+
+#[cfg(not(windows))]
+fn check_owner_relay(flag: &str) {
     let output = invoke_with_legacy_env(
         &[
-            "--union-desktop-owner-v1",
+            flag,
             "--serve-control",
             "192.168.1.3:44243",
             "192.168.1.4",

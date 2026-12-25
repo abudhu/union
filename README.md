@@ -340,13 +340,14 @@ The ARM64 MSI installs **Union** in the Start menu and the WinUI 3 app,
 its private runtime, the desktop controller and the streaming host in
 Program Files. Approve installation only on a device that permits this build.
 The development MSI is unsigned. It does not open a
-firewall port, start sharing or change UAC. It installs a service only if it
-was built with `--consent-service`.
+firewall port, start sharing or change UAC. The primary **Consent** package
+includes the Windows permission prompt service. The separate **Standard**
+package omits it and removes it when upgrading a Consent installation.
 The new executable path may need separate network approval. If
 Windows or policy blocks it, stop. Do not change protections to continue.
 
 1. Close any old Windows host and Union itself. Install
-   `Union-Setup-arm64.msi`. From 0.3.1 it can replace an older version directly.
+   `Union-Setup-arm64-Consent.msi`. From 0.3.1 it can replace an older version directly.
    If Union does not open afterwards, uninstall it and install again;
    uninstalling keeps the pairing. Then open
    **Union** normally, not as administrator. Use the Windows account that
@@ -371,9 +372,11 @@ Windows or policy blocks it, stop. Do not change protections to continue.
    **Review sharing**. Review the desktop, clipboard and report destinations.
    Approved video settings are remembered. Clipboard and playback permissions
    apply only to the first admitted session, and only if the Mac also opts in.
-   Choose **Bounded sessions** (up to eight sessions, two minutes to connect
-   each time) or **While Union is open** (no session-count or idle cutoff).
-   This choice is not saved. Confirm only while supervising both devices.
+   **While Union is open** is selected by default. Start sharing once per
+   Windows launch. Connect at any time, even when Union is minimized. After
+   disconnecting, wait for **Waiting for Mac** and reconnect as often as needed.
+   **Bounded sessions** still limits sharing to eight sessions and two minutes
+   to connect each time. Confirm only while supervising both devices.
    Wait for **Waiting for Mac**
    before connecting in Union.app. A paired Mac can control the entire desktop.
 4. **Stop sharing** or close the Windows window to end the group. Minimizing is not
@@ -384,8 +387,10 @@ Windows or policy blocks it, stop. Do not change protections to continue.
    profile, **D** opens connection details and **F** reviews forgetting the Mac.
    Each connection needs fresh approval on the Mac. To enable any clipboard
    format or audio again, stop and review on Windows. An unresolved input
-   release, desktop change, failed authentication or failed report save
-   prevents automatic recovery. Check any unconfirmed exit on Windows before
+   release, desktop change, failed authentication or failed local report save
+   prevents automatic recovery. While open, verified network interruptions
+   retry with a delay of up to eight seconds. A failed shared report copy
+   switches to local reports only. Check any unconfirmed exit on Windows before
    retrying. Without the optional permission prompt service, respond to UAC
    on the Surface.
 5. `%LOCALAPPDATA%\Union` holds the profile, `Last Trial.txt` (last admitted
@@ -403,7 +408,7 @@ from a later supervised session.
 To package on a build machine, use the [ARM64 cross-build environment](docs/validation/windows-cross-build.md#rebuild-from-reviewed-source)
 with `--bins`. When cross-building from macOS, add
 `--config 'profile.release.build-override.strip="none"'` to keep the host
-procedural macros loadable. Put `union-desktop.exe` and `union-host.exe` in a
+procedural macros loadable. Put `union-desktop.exe`, `union-host.exe` and `union-consent.exe` in a
 fresh `PAYLOAD_DIR`. On macOS with Xcode, a .NET 10 or newer SDK and NuGet
 access, run from the repo root:
 
@@ -411,7 +416,7 @@ access, run from the repo root:
 xcrun --sdk macosx swift apps/icon.swift target/branding
 dotnet publish apps/windows/Union.csproj --artifacts-path target/windows-dotnet -c Release -o PAYLOAD_DIR/UI
 cargo test --locked --manifest-path tools/union-msi/Cargo.toml --test package
-cargo run --locked --release --manifest-path tools/union-msi/Cargo.toml -- PAYLOAD_DIR Union-Setup-arm64.msi
+cargo run --locked --release --manifest-path tools/union-msi/Cargo.toml -- PAYLOAD_DIR Union-Setup-arm64-Consent.msi --consent-service
 ```
 
 Use a new output file. This command builds an unsigned development MSI, not
@@ -419,14 +424,14 @@ an approved release. Keep the profile separate from the MSI. See
 [Package and verify Union releases](docs/packaging.md) for signing, ARM64
 MSI upgrade checks and the manual update workflow.
 
-### Windows permission prompts in Union (optional)
+### Windows permission prompts in Union (Consent package)
 
 With this service installed, a Windows Yes/No permission prompt appears in the
 Union picture and you answer it from the Mac. **Yes and No both passed in the
 ARM64 VM and on the Surface with its lid open. A closed lid is untested.**
 
-To build it, also put `union-consent.exe` in `PAYLOAD_DIR` and add
-`--consent-service` to the `union-msi` command. Choose the intended package
+For the separate `Standard/Union-Setup-arm64.msi` build, omit both
+`union-consent.exe` and `--consent-service`. Choose the intended package
 before installing: a different variant at the same version is not an upgrade.
 Upgrading to the standard package or uninstalling Union removes the service.
 

@@ -17,14 +17,15 @@ format check also exited `0`.
 
 The Rust gate advances eight virtual hours through the same receipt classifier,
 foreground sharing policy and retry transition as the Windows launcher. It
-exercises 32 idle listeners and eight admitted sessions, with bursts of normal
+exercises eight long idle waits and eight admitted sessions, with bursts of normal
 pointer, key and scroll activity separated by quiet time. It checks clean
 reconnects, short transport losses, sleep/wake, cancellation, exact lease and
-retry deadlines, active and idle Stop, the eight-session bounded limit, retry
-exhaustion and terminal cleanup/report failures. It expects matched virtual
+retry deadlines, active and idle Stop, the eight-session bounded limit, capped
+backoff, twelve successive admissions and terminal cleanup failures. It expects matched virtual
 worker starts/exits, no old admission or focus scope reuse, and all 27 synthetic
-key/button downs matched by ups, including held-key and drag losses. Listener
-renewal after an idle wait retains unused approval; the first admitted session
+key/button downs matched by ups, including held-key and drag losses. The
+socket-free `union-net` filter `foreground_admission` checks the wait and
+handshake deadlines separately. The first admitted session
 consumes text, file, image and playback permission. The Mac check drives the
 actual launcher receipt and reconnect logic on a virtual workday schedule. A
 new confirmation starts with all optional sharing off; a canceled or stale

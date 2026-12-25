@@ -4,8 +4,11 @@ use std::{
     sync::LazyLock,
 };
 
-pub static MANAGED: LazyLock<bool> =
-    LazyLock::new(|| std::env::args_os().nth(1).is_some_and(|arg| arg == FLAG));
+pub static OWNER: LazyLock<Option<&'static str>> = LazyLock::new(|| {
+    let arg = std::env::args_os().nth(1)?;
+    [FLAG, WHILE_OPEN].into_iter().find(|&flag| arg == flag)
+});
+pub static MANAGED: LazyLock<bool> = LazyLock::new(|| OWNER.is_some());
 
 // Bounds on cumulative sleep time, in 100 ns units. Comparing the initial
 // upper bound to a later lower bound prevents read skew from inventing sleep.

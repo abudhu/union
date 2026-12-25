@@ -128,8 +128,8 @@ pub fn run(args: &Args) -> Report {
 fn launch(args: &Args) -> Result<Report, String> {
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut command = Command::new(executable);
-    if *desktop_pipe::MANAGED {
-        command.arg(desktop_pipe::FLAG);
+    if let Some(owner) = *desktop_pipe::OWNER {
+        command.arg(owner);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;

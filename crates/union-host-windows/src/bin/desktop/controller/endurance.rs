@@ -25,7 +25,7 @@ fn report(orderly: bool, connected: bool, reason: &str, inserted: u64) -> Value 
         "stop_reason": reason, "cleanup_errors": [],
         "live_view": {
             "until_disconnect": true, "viewer_closed_orderly": orderly, "video_lane_opened": connected,
-            "input": {"inserted": inserted, "unresolved": 0, "desktop_pauses": 0},
+            "input": {"inserted": inserted, "unresolved": 0, "unconfirmed_releases": 0, "desktop_pauses": 0},
         },
     })
 }
@@ -410,22 +410,8 @@ fn endurance_while_open_full_workday() {
     let workday_end = Duration::from_secs(8 * 3600);
     for hour in 1..=8 {
         let end = Duration::from_secs(u64::from(hour) * 3600);
-        // Active bursts enclosing quiet time inside an admitted session;
-        // several separate 120 s listener waits before each admission.
-        for _ in 0..4 {
-            let now = available_at + Duration::from_secs(CONTROL_ADMISSION_SECONDS);
-            day.finish(
-                now,
-                Stage::Ready,
-                1,
-                &transient("idle_timeout", false, 0),
-                End::IdleTimeout,
-                false,
-                false,
-            );
-            day.rearm(now + TURN, hour == 1, None);
-            available_at = now + TURN;
-        }
+        // The same worker waits through several bounded-mode cutoffs.
+        available_at += Duration::from_secs(4 * CONTROL_ADMISSION_SECONDS);
         let inserted =
             exercise_session(&mut host, hour, available_at, end, &mut stale, &mut effects);
         let (receipt, code, boundary, delay) = match hour {
@@ -471,8 +457,8 @@ fn endurance_while_open_full_workday() {
     }
     assert_eq!(
         (day.starts, day.ends),
-        (40, 40),
-        "eight admissions plus 32 idle listeners"
+        (8, 8),
+        "one worker per admission, including the long waits"
     );
     day.off(workday_end, false);
     assert_eq!(
@@ -568,6 +554,7 @@ fn endurance_bounded_cutoff_and_terminal_branches() {
         day.off(now, false);
     }
     let mut day = Day::new(&setup, Availability::WhileOpen);
+    day.controller.shared = Some(setup.profile());
     let message = day.finish(
         now,
         Stage::Connected,
@@ -578,12 +565,23 @@ fn endurance_bounded_cutoff_and_terminal_branches() {
         true,
     );
     assert!(message.contains("Shared copy not confirmed"));
-    day.off(now, false);
+    assert!(day.controller.shared.is_none());
+    day.rearm(now + TURN, false, None);
+    day.finish(
+        now + TURN,
+        Stage::Ready,
+        1,
+        &stop,
+        End::ListenerInterrupted,
+        true,
+        false,
+    );
+    day.off(now + TURN, false);
 
-    for (field, value) in [("unresolved", 1), ("desktop_pauses", 1)] {
+    for field in ["unresolved", "unconfirmed_releases", "desktop_pauses"] {
         let mut day = Day::new(&setup, Availability::WhileOpen);
         let mut unsafe_drop = drop.clone();
-        unsafe_drop["live_view"]["input"][field] = value.into();
+        unsafe_drop["live_view"]["input"][field] = 1.into();
         assert_eq!(
             day.finish(
                 now,
@@ -617,45 +615,47 @@ fn endurance_bounded_cutoff_and_terminal_branches() {
 }
 
 #[test]
-fn endurance_transient_retry_budget_survives_idle_until_exhausted() {
+fn endurance_while_open_survives_repeated_wake_and_address_loss_until_stop() {
     let setup = store::tests::Setup::new("endurance-outage");
     let mut day = Day::new(&setup, Availability::WhileOpen);
     let mut now = Duration::from_secs(8 * 3600);
     let wake = transient("system_resumed", false, 0);
-    for delay in [1, 2, 4, 8, 8] {
+    let mut offline = transient("address_unavailable", false, 0);
+    offline["live_view"]["input"] = Value::Null;
+    for delay in [1, 2, 4, 8, 8, 8, 8, 8] {
+        let (stage, receipt) = if delay == 1 {
+            (Stage::Ready, &wake)
+        } else {
+            (Stage::Starting, &offline)
+        };
         day.finish(
             now,
-            Stage::Ready,
+            stage,
             1,
-            &wake,
+            receipt,
             End::Transient { admitted: false },
             false,
             false,
         );
         now += Duration::from_secs(delay);
         day.rearm(now, true, None);
-        now += Duration::from_secs(CONTROL_ADMISSION_SECONDS);
+    }
+    let clean = report(true, true, "desktop_disconnected", 2);
+    for session in 1..=12 {
+        now += Duration::from_secs(3600);
         day.finish(
             now,
-            Stage::Ready,
-            1,
-            &transient("idle_timeout", false, 0),
-            End::IdleTimeout,
-            false,
+            Stage::Connected,
+            0,
+            &clean,
+            End::Disconnected,
+            session == 12,
             false,
         );
-        now += TURN;
-        day.rearm(now, true, None);
+        if session < 12 {
+            now += TURN;
+            day.rearm(now, false, None);
+        }
     }
-    let reason = day.finish(
-        now,
-        Stage::Ready,
-        1,
-        &wake,
-        End::Transient { admitted: false },
-        false,
-        false,
-    );
-    assert!(reason.contains("Automatic recovery ended. Check the network"));
     day.off(now, false);
 }

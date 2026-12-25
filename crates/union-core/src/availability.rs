@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 pub const BOUNDED_SESSIONS: u8 = 8;
-const RETRY_DELAYS: [u64; 5] = [1, 2, 4, 8, 8];
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(8);
 
 /// Windows biased minus unbiased interrupt-time counters, in 100 ns units.
 /// Ignore read skew; independent QUIC/picture cutoffs handle short gaps.
@@ -32,7 +32,7 @@ pub enum Boundary {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Sharing {
     remaining: Option<u8>,
-    attempts: usize,
+    retry_delay: Duration,
     not_before: Duration,
 }
 
@@ -40,7 +40,7 @@ impl Sharing {
     pub fn new(mode: Availability) -> Self {
         Self {
             remaining: (mode == Availability::Bounded).then_some(BOUNDED_SESSIONS),
-            attempts: 0,
+            retry_delay: Duration::from_secs(1),
             not_before: Duration::ZERO,
         }
     }
@@ -54,13 +54,13 @@ impl Sharing {
             (Boundary::CleanDisconnect, Some(1)) => return None,
             (Boundary::CleanDisconnect, remaining) => {
                 self.remaining = remaining.map(|n| n - 1);
-                self.attempts = 0;
+                self.retry_delay = Duration::from_secs(1);
                 Duration::from_millis(250)
             }
             (Boundary::IdleTimeout, None) => Duration::from_millis(250),
             (Boundary::Transient, None) => {
-                let delay = Duration::from_secs(*RETRY_DELAYS.get(self.attempts)?);
-                self.attempts += 1;
+                let delay = self.retry_delay;
+                self.retry_delay = (delay * 2).min(MAX_RETRY_DELAY);
                 delay
             }
             _ => return None,
@@ -123,19 +123,19 @@ mod tests {
     }
 
     #[test]
-    fn transient_retries_back_off_and_exhaust_without_a_clean_session() {
+    fn transient_retries_back_off_until_clean_disconnect_or_stop() {
         let mut approved = Sharing::new(Availability::WhileOpen);
         let mut now = Duration::from_secs(60 * 60 * 9);
-        for delay in [1, 2, 4, 8, 8] {
+        for delay in [1, 2, 4, 8, 8, 8, 8] {
             approved = approved.after(Boundary::Transient, now).unwrap();
             now += Duration::from_secs(delay);
             assert!(!approved.may_start(now - Duration::from_nanos(1), false));
             assert!(!approved.may_start(now, true));
             assert!(approved.may_start(now, false));
             let idle = approved.after(Boundary::IdleTimeout, now).unwrap();
-            assert_eq!(idle.attempts, approved.attempts);
+            assert_eq!(idle.retry_delay, approved.retry_delay);
         }
-        assert!(approved.after(Boundary::Transient, now).is_none());
+        assert!(approved.after(Boundary::Unsafe, now).is_none());
         let fresh = approved.after(Boundary::CleanDisconnect, now).unwrap();
         let retry = fresh.after(Boundary::Transient, now).unwrap();
         assert!(retry.may_start(now + Duration::from_secs(1), false));

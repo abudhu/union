@@ -266,7 +266,6 @@ internal sealed partial class DesktopWindow : Window
         ShowDirection(snapshot.Images, imagesToMac, imagesToWindows);
         playbackAudio.IsOn = snapshot.PlaybackAudio;
         administrator.IsOn = snapshot.Administrator;
-        if (snapshot.State == "idle") availability.SelectedIndex = 0;
         codec.SelectedIndex = snapshot.Codec == "hevc" ? 1 : 0;
         bitrate.SelectedIndex = Array.IndexOf(Rates, snapshot.Mbps);
         frames.SelectedIndex = snapshot.Fps == 30 ? 0 : 1;

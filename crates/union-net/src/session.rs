@@ -827,41 +827,41 @@ impl SessionListener {
     /// Wait for one authenticated B1 attempt and perform the application handshake.
     /// No pending connection or unauthenticated endpoint escapes this method.
     pub async fn accept(&self) -> Result<HostConnection<'_>, SessionFailure> {
-        self.accept_inner(None, || {}).await
+        self.accept_inner(None, async {
+            Ok(
+                paired_accept_timeout(self.control_idle, self.paired.accept())
+                    .await
+                    .map_err(|_| SessionFailure::Timeout)?
+                    .ok_or(SessionFailure::Closed)??,
+            )
+        })
+        .await
     }
 
-    /// An idle result means no eligible-source attempt reached TLS. Once an
-    /// attempt begins, even an opening timeout must not renew host approval.
-    pub async fn accept_before(
+    /// No cutoff means the foreground owner can wait indefinitely for the
+    /// first eligible source. TLS and OPEN always have finite deadlines.
+    pub async fn accept_managed(
         &self,
-        cutoff: Instant,
+        cutoff: Option<Instant>,
         attempted: impl FnOnce(),
     ) -> Result<HostConnection<'_>, SessionFailure> {
-        self.accept_inner(Some(cutoff), attempted).await
+        self.accept_inner(
+            cutoff,
+            managed_flight(cutoff, self.paired.next_attempt(), attempted),
+        )
+        .await
     }
 
     async fn accept_inner(
         &self,
         cutoff: Option<Instant>,
-        report_attempt: impl FnOnce(),
+        flight: impl Future<Output = Result<Connection, SessionFailure>>,
     ) -> Result<HostConnection<'_>, SessionFailure> {
         let _accepting = self
             .accepting
             .try_lock()
             .map_err(|_| SessionFailure::AcceptInProgress)?;
-        let connection = if let Some(cutoff) = cutoff {
-            let mut attempted = false;
-            let flight = self.paired.accept_observed(|| {
-                attempted = true;
-                report_attempt();
-            });
-            admission_after_deadline(deadline_first(cutoff, flight).await, attempted)?
-        } else {
-            paired_accept_timeout(self.control_idle, self.paired.accept())
-                .await
-                .map_err(|_| SessionFailure::Timeout)?
-        }
-        .ok_or(SessionFailure::Closed)??;
+        let connection = flight.await?;
         let mut owner = HostOwner {
             listener: self,
             link: Link(connection),
@@ -947,12 +947,24 @@ fn paired_accept_timeout<F: Future>(mode: ControlIdle, accept: F) -> tokio::time
     timeout(limit, accept)
 }
 
-fn admission_after_deadline<T>(result: Option<T>, attempted: bool) -> Result<T, SessionFailure> {
-    result.ok_or(if attempted {
-        SessionFailure::Timeout
-    } else {
-        SessionFailure::AdmissionIdle
-    })
+async fn managed_flight<T, F: IntoFuture<Output = Result<T, ConnectionError>>>(
+    cutoff: Option<Instant>,
+    waiting: impl Future<Output = Option<F>>,
+    attempted: impl FnOnce(),
+) -> Result<T, SessionFailure> {
+    let incoming = match cutoff {
+        Some(at) => deadline_first(at, waiting)
+            .await
+            .ok_or(SessionFailure::AdmissionIdle)?,
+        None => waiting.await,
+    }
+    .ok_or(SessionFailure::Closed)?;
+    attempted();
+    let end = cutoff.unwrap_or_else(|| Instant::now() + VIEW_HANDSHAKE_LIMIT);
+    deadline_first(end, incoming.into_future())
+        .await
+        .ok_or(SessionFailure::Timeout)?
+        .map_err(Into::into)
 }
 
 async fn deadline_first<F: Future>(cutoff: Instant, future: F) -> Option<F::Output> {
@@ -4126,15 +4138,15 @@ mod tests {
         for attempted in [false, true] {
             let cutoff = Instant::now() + Duration::from_secs(120);
             let mut observed = false;
-            let flight = deadline_first(cutoff, async {
-                if attempted {
-                    sleep_until(cutoff - Duration::from_secs(1)).await;
-                    observed = true;
+            let waiting = async {
+                if !attempted {
+                    pending::<()>().await;
                 }
-                pending::<()>().await;
-            })
-            .await;
-            let result = admission_after_deadline(flight, observed);
+                sleep_until(cutoff - Duration::from_secs(1)).await;
+                Some(pending::<Result<(), ConnectionError>>())
+            };
+            let result = managed_flight(Some(cutoff), waiting, || observed = true).await;
+            assert_eq!(observed, attempted);
             if attempted {
                 assert!(matches!(result, Err(SessionFailure::Timeout)));
             } else {
@@ -4142,16 +4154,33 @@ mod tests {
             }
             assert!(Instant::now() >= cutoff);
         }
-        let cutoff = Instant::now() + Duration::from_secs(120);
-        let flight = deadline_first(cutoff, async {
-            Err::<(), _>(SessionFailure::HostInputIneligible)
-        })
-        .await;
-        let rejected = admission_after_deadline(flight, true);
+        let rejected = async { Some(async { Err::<(), _>(ConnectionError::LocallyClosed) }) };
         assert!(matches!(
-            rejected,
-            Ok(Err(SessionFailure::HostInputIneligible))
+            managed_flight(None, rejected, || {}).await,
+            Err(SessionFailure::Connection(ConnectionError::LocallyClosed))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_admission_waits_all_day_but_not_for_a_stuck_handshake() {
+        for idle in [120, 8 * 3600, 24 * 3600] {
+            let at = Instant::now() + Duration::from_secs(idle);
+            let waiting = async {
+                sleep_until(at).await;
+                Some(async { Ok::<_, ConnectionError>(42) })
+            };
+            let mut attempt = None;
+            let result = managed_flight(None, waiting, || attempt = Some(Instant::now())).await;
+            assert_eq!(result.unwrap(), 42);
+            assert_eq!(attempt, Some(at));
+        }
+        let start = Instant::now();
+        let stalled = async { Some(pending::<Result<(), ConnectionError>>()) };
+        assert!(matches!(
+            managed_flight(None, stalled, || {}).await,
+            Err(SessionFailure::Timeout)
+        ));
+        assert_eq!(start.elapsed(), VIEW_HANDSHAKE_LIMIT);
     }
 
     #[tokio::test(start_paused = true)]

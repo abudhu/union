@@ -100,7 +100,8 @@ def cleanup(report):
         raise ValueError('missing or invalid Windows cleanup_errors')
     received = uint(report, 'capture_frames_received')
     released = uint(report, 'capture_frames_released')
-    debt = uint(report, 'live_view', 'input', 'unresolved')
+    debt = (uint(report, 'live_view', 'input', 'unresolved')
+            + uint(report, 'live_view', 'input', 'unconfirmed_releases'))
     return received, released, debt, len(errors)
 
 

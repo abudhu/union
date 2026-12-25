@@ -331,6 +331,12 @@ pub struct InputReport {
     pub elevated: Option<ElevatedReport>,
 }
 
+impl InputReport {
+    fn releases_clear(&self) -> bool {
+        self.unresolved == 0 && self.unconfirmed_releases == 0
+    }
+}
+
 /// The optional elevated input helper. Its insertions are also in the totals.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ElevatedReport {
@@ -1231,10 +1237,7 @@ impl Report {
                     && view.frames_published > 0
                     && !view.capture_deadline_reached
                     && !view.video_fin_acknowledged
-                    && view
-                        .input
-                        .as_ref()
-                        .is_some_and(|input| input.unresolved == 0)
+                    && view.input.as_ref().is_some_and(InputReport::releases_clear)
                     && view.publish_failure.is_none_or(|failure| {
                         (view.desktop_cancellation == Some(DesktopCancellation::TransportClosed)
                             && failure.stage == PublishFailureStage::WorkError)
@@ -1282,7 +1285,7 @@ impl Report {
         let input = view
             .input
             .as_ref()
-            .filter(|input| input.unresolved == 0 && input.desktop_pauses == 0);
+            .filter(|input| input.releases_clear() && input.desktop_pauses == 0);
         if view.video_lane_opened || input.as_ref().is_some_and(|input| input.inserted != 0) {
             return (matches!(
                 boundary,
@@ -1513,6 +1516,10 @@ mod tests {
             assert_eq!(r.verified_desktop_boundary(), None);
             let view = r.live_view.as_mut().unwrap();
             view.input.as_mut().unwrap().unresolved = 0;
+            view.input.as_mut().unwrap().unconfirmed_releases = 1;
+            assert_eq!(r.verified_desktop_boundary(), None);
+            let view = r.live_view.as_mut().unwrap();
+            view.input.as_mut().unwrap().unconfirmed_releases = 0;
             view.input.as_mut().unwrap().desktop_pauses = 1;
             assert_eq!(r.verified_desktop_boundary(), None);
             r.live_view
@@ -1576,6 +1583,10 @@ mod tests {
         assert_eq!(r.exit_code(), 1, "held input at disconnect");
         let view = r.live_view.as_mut().unwrap();
         view.input.as_mut().unwrap().unresolved = 0;
+        view.input.as_mut().unwrap().unconfirmed_releases = 1;
+        assert_eq!(r.exit_code(), 1, "unconfirmed release at disconnect");
+        let view = r.live_view.as_mut().unwrap();
+        view.input.as_mut().unwrap().unconfirmed_releases = 0;
         view.viewer_closed_orderly = false;
         assert_eq!(r.exit_code(), 1, "control failure is not a disconnect");
         let view = r.live_view.as_mut().unwrap();

@@ -187,11 +187,16 @@ fn supervise_session(
         let mut clipboard_spawn_failed = false;
         let native = live.start_media_after_handoff(
             || {
-                let lane = native_runtime.block_on(bounded(
-                    accept,
-                    "authenticated video lane",
-                    wait_ready,
-                ));
+                // The foreground control loop owns the idle wait. Its sender
+                // closes on Stop, owner loss or failure; the supervisor still
+                // requires progress while the native thread is parked.
+                let lane = if *crate::desktop_pipe::OWNER == Some(crate::desktop_pipe::WHILE_OPEN) {
+                    native_runtime
+                        .block_on(wait_ready)
+                        .map_err(|error| evidence("authenticated video lane", error))
+                } else {
+                    native_runtime.block_on(bounded(accept, "authenticated video lane", wait_ready))
+                };
                 lane_opened = lane.is_ok();
                 lane
             },
@@ -607,6 +612,7 @@ async fn session(
         return Err("live admission abandoned before bind".into());
     }
     let managed = *crate::desktop_pipe::MANAGED;
+    let while_open = *crate::desktop_pipe::OWNER == Some(crate::desktop_pipe::WHILE_OPEN);
     #[cfg(target_arch = "aarch64")]
     if managed
         && (!crate::interactive::ordinary_process()
@@ -660,26 +666,31 @@ async fn session(
     let mut boundary = None;
     let drive = async {
         let host = if managed {
-            let attempted = std::sync::atomic::AtomicBool::new(false);
+            let attempted = Cell::new(false);
+            let cutoff = (!while_open).then_some(AsyncInstant::from_std(accept));
             let mut admission =
-                std::pin::pin!(listener.accept_before(AsyncInstant::from_std(accept), || {
-                    attempted.store(true, std::sync::atomic::Ordering::Relaxed);
-                }));
+                std::pin::pin!(listener.accept_managed(cutoff, || attempted.set(true)));
+            let mut pulse = Instant::now();
             loop {
                 #[cfg(target_arch = "aarch64")]
                 if !desktop::interactive() || !crate::panel::single_internal() {
                     return Err("ordinary input desktop unavailable while waiting".into());
                 }
                 if live.resumed() {
-                    if !attempted.load(std::sync::atomic::Ordering::Relaxed) {
+                    if !attempted.get() {
                         boundary = Some(DesktopBoundary::SystemResumed);
                     }
                     return Err("Windows resumed while waiting for the Mac".into());
                 }
+                if while_open && !attempted.get() && Instant::now() >= pulse {
+                    crate::supervisor::desktop_progress()
+                        .map_err(|error| evidence("idle listener watchdog", error))?;
+                    pulse = Instant::now() + Duration::from_secs(1);
+                }
                 tokio::select! {
                     biased;
                     result = &mut admission => match result {
-                        Ok(_) if Instant::now() >= accept || live.resumed() => {
+                        Ok(_) if (!while_open && Instant::now() >= accept) || live.resumed() => {
                             return Err("paired admission completed after its deadline or across sleep".into());
                         }
                         Err(SessionFailure::AdmissionIdle) => {
@@ -741,13 +752,18 @@ async fn session(
             }
         });
         let _revoke = RevokeOnExit(live);
+        let lane_deadline = if while_open {
+            Instant::now() + STARTUP
+        } else {
+            accept
+        };
         let lane = tokio::select! {
             biased;
             state = &mut control => {
                 state.map_err(|error| evidence("host control", error))?;
                 return Err("viewer closed before its video lane opened".into());
             }
-            lane = bounded(accept, "open admitted video lane", data.open(DataKind::Video)) => lane?,
+            lane = bounded(lane_deadline, "open admitted video lane", data.open(DataKind::Video)) => lane?,
         };
         if !live.activate() {
             return Err("native view authority already ended".into());
@@ -1351,7 +1367,7 @@ impl Native<'_> {
     ) -> Result<ViewFinished> {
         let generation = writer.scope().video_generation;
         let startup = Instant::now() + STARTUP;
-        // The launcher preflight may predate admission by two minutes.
+        // The launcher preflight may predate admission by hours.
         self.check_panel().map_err(|e| capture_error(report, e))?;
         let (mut source, size, encoder) = self.live.start_initial_media(
             report,
