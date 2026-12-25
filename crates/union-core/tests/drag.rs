@@ -67,8 +67,8 @@ fn drag_copy_requires_peer_release_after_native_ready_and_actual_outcome() {
     assert_eq!(ready.event, Event::Ready(None));
     assert!(src.inbound(ready, 3));
     assert!(!dst.request_drop());
-    assert!(src.release());
-    assert!(!src.release());
+    assert!(src.release(None));
+    assert!(!src.release(None));
     let release = src.outbound(4).unwrap();
     assert!(!dst.inbound(release, 3));
     assert!(dst.inbound(release, 4));
@@ -221,7 +221,7 @@ fn windows_readiness_requires_a_position_applied_for_this_offer() {
             2
         ));
         assert!(!src.source_ready());
-        assert!(!src.release());
+        assert!(!src.release(Some(Position { x: 7, y: 8 })));
         assert!(dst.inbound(src.outbound(2).unwrap(), 2));
         assert!(!dst.request_drop());
     }
@@ -242,7 +242,7 @@ fn a_new_windows_offer_cannot_reuse_the_previous_offers_applied_position() {
     let old_ready = dst.outbound(2).unwrap();
     assert_eq!(old_ready.event, Event::Ready(Some(1)));
     assert!(src.inbound(old_ready, 2));
-    assert!(src.release());
+    assert!(src.release(Some(position)));
     assert!(dst.inbound(src.outbound(3).unwrap(), 3));
     assert!(dst.request_drop());
     assert!(dst.finish(Outcome::Copied));
@@ -279,7 +279,7 @@ fn drag_copy_early_release_cancels_and_cannot_replay_after_late_ready() {
     assert!(dst.inbound(src.outbound(1).unwrap(), 1));
     assert!(dst.apply_position(|_| true));
     assert!(dst.native_ready());
-    assert!(!src.release());
+    assert!(!src.release(Some(Position { x: 7, y: 8 })));
     assert!(src.cancelled());
     assert!(!src.inbound(dst.outbound(2).unwrap(), 2));
     assert!(dst.inbound(src.outbound(3).unwrap(), 3));
@@ -318,7 +318,41 @@ fn drag_copy_ignores_ready_crossing_new_motion_and_retires_a_rejected_target() {
     assert!(dst.cancelled());
     assert!(src.inbound(dst.outbound(3).unwrap(), 3));
     assert!(src.cancelled());
-    assert!(!src.release());
+    assert!(!src.release(Some(Position { x: 7, y: 8 })));
+}
+
+#[test]
+fn final_drop_must_still_be_at_the_acknowledged_point() {
+    let point = Position { x: 3, y: 4 };
+    for (origin, drop_at) in [
+        (Origin::Client, None),
+        (Origin::Client, Some(Position { x: 3, y: 5 })),
+        (Origin::Host, Some(point)),
+    ] {
+        let mut src = both(origin);
+        let mut dst = both(if origin == Origin::Client {
+            Origin::Host
+        } else {
+            Origin::Client
+        });
+        src.offer(gesture(4), id(1)).unwrap();
+        assert!(dst.inbound(src.outbound(0).unwrap(), 0));
+        dst.approve(dst.binding().unwrap(), gesture(2)).unwrap();
+        assert!(dst.begin_native());
+        if origin == Origin::Client {
+            assert!(src.position(point));
+            assert!(dst.inbound(src.outbound(1).unwrap(), 1));
+            assert!(dst.apply_position(|p| p == point));
+        }
+        assert!(dst.native_ready());
+        assert!(src.inbound(dst.outbound(2).unwrap(), 2));
+        assert!(src.source_ready());
+        assert!(!src.release(drop_at));
+        assert!(!src.release((origin == Origin::Client).then_some(point)));
+        assert!(dst.inbound(src.outbound(3).unwrap(), 3));
+        assert!(dst.cancelled());
+        assert!(!dst.request_drop());
+    }
 }
 
 #[test]
@@ -337,7 +371,7 @@ fn drag_copy_never_skips_an_unsent_or_unapplied_position_on_release() {
         let position = Position { x: 7, y: 8 };
         assert!(src.position(position));
         if queued_at_source {
-            assert!(!src.release());
+            assert!(!src.release(Some(position)));
             assert_eq!(src.outbound(3).unwrap().event, Event::Cancel);
         } else {
             assert!(dst.inbound(src.outbound(3).unwrap(), 3));
@@ -348,7 +382,7 @@ fn drag_copy_never_skips_an_unsent_or_unapplied_position_on_release() {
             assert!(dst.native_ready());
             assert!(src.inbound(dst.outbound(4).unwrap(), 4));
             assert!(src.source_ready());
-            assert!(src.release());
+            assert!(src.release(Some(position)));
             assert!(dst.inbound(src.outbound(5).unwrap(), 5));
             assert!(dst.request_drop());
         }

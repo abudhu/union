@@ -163,6 +163,7 @@ enum End {
     EarlyRelease,
     NoInitialPosition,
     BeforePositionApplied,
+    ChangedDropPoint,
     StaleApproval,
     ConflictingGesture,
     LateSource,
@@ -304,7 +305,7 @@ async fn probe(from_host: bool, end: End) {
         );
         assert!(!target.exists());
         if early || matches!(end, End::EarlyRelease) {
-            assert!(!src.release_source(sent, sender));
+            assert!(!src.release_source(sent, sender, None));
             // Competing ready and cancel records cannot revive this gesture.
             turn(&mut src, &mut dst).await;
             assert!(src.is_cancelled() && dst.is_cancelled());
@@ -332,8 +333,20 @@ async fn probe(from_host: bool, end: End) {
             turn(&mut src, &mut dst).await;
             assert!(src.source_ready(sent, sender));
             assert!(!dst.request_drop(received, receiver));
-            assert!(src.release_source(sent, sender));
-            assert!(!src.release_source(sent, sender));
+            let drop_at = (!from_host).then_some(latest);
+            if matches!(end, End::ChangedDropPoint) {
+                let moved = Position { x: 0, ..latest };
+                assert!(!src.release_source(sent, sender, Some(moved)));
+                assert!(!src.release_source(sent, sender, drop_at));
+                turn(&mut src, &mut dst).await;
+                assert!(src.is_cancelled() && dst.is_cancelled());
+                assert!(!dst.request_drop(received, receiver));
+                assert!(!target.exists());
+                lab.shutdown().await.unwrap();
+                return;
+            }
+            assert!(src.release_source(sent, sender, drop_at));
+            assert!(!src.release_source(sent, sender, drop_at));
             assert!(!dst.request_drop(received, receiver));
             if matches!(end, End::LateSource) {
                 sleep(TURN).await;
@@ -406,7 +419,7 @@ async fn probe(from_host: bool, end: End) {
                         assert!(!dst.native_ready(received, receiver));
                         turn(&mut src, &mut dst).await;
                         assert!(!src.source_ready(sent, sender));
-                        assert!(!src.release_source(sent, sender));
+                        assert!(!src.release_source(sent, sender, drop_at));
                         turn(&mut src, &mut dst).await;
                         assert!(!dst.request_drop(received, receiver));
                     }
@@ -472,6 +485,7 @@ async fn drag_copy_transfers_both_directions_and_reports_real_target_outcome() {
 async fn drag_copy_early_late_stale_and_cancelled_authority_never_publishes() {
     probe(false, End::NoInitialPosition).await;
     probe(false, End::BeforePositionApplied).await;
+    probe(false, End::ChangedDropPoint).await;
     for end in [
         End::CancelWhileStaging,
         End::EarlyRelease,

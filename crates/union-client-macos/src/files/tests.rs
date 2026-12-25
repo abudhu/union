@@ -239,7 +239,7 @@ async fn drag_copy_authenticated_lane_to_offscreen_appkit_promises() {
         assert!(fs::read_dir(&target).unwrap().next().is_none());
         tokio::try_join!(send.exchange(|| true), receive.exchange(|| true)).unwrap();
         assert!(send.source_ready(ticket, source));
-        assert!(send.release_source(ticket, source));
+        assert!(send.release_source(ticket, source, None));
         assert!(!receive.request_drop(accepted, local));
         tokio::try_join!(send.exchange(|| true), receive.exchange(|| true)).unwrap();
         if expected_items == 0 {

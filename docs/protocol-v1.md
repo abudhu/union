@@ -384,8 +384,11 @@ are big endian. `Bind` accompanies `OfferBegin`; `Position` carries two `u16`
 normalized coordinates followed by zeroes and is sent only by the Mac source.
 A Windows destination must apply at least one position from the current offer
 before sending `Ready` with the applied position turn. The Mac source accepts
-only a `Ready` matching its latest sent position. In the reverse direction the
-Mac signals `Ready` with `u64::MAX` only from its own live AppKit gesture; the
+only a `Ready` matching its latest sent position. The final Finder drop
+callback must still map to that same position; a missing or different point
+cancels the gesture instead of releasing over the previous target. In the
+reverse direction the Mac signals `Ready` with `u64::MAX` only from its own
+live AppKit gesture; the
 Windows source sends no positions. Both directions require native target review
 and staged-file verification. Later motion invalidates Windows readiness. `Release`
 requires a subsequent exact turn after matching readiness and is consumed at

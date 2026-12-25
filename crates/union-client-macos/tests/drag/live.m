@@ -102,6 +102,12 @@ static BOOL map(NSRect image, NSPoint local, int *x, int *y) {
     return YES;
 }
 
+// AppKit can report a different location at mouse-up without an intervening
+// draggingUpdated:. Never convert that last unreviewed point to a drop.
+static BOOL sameDropPoint(int x, int y, int lastX, int lastY, NSUInteger updates) {
+    return updates && x == lastX && y == lastY;
+}
+
 @interface GatePromise : UnionDragSource
 @property(nonatomic, strong) NSURL *sourceFolder;
 @property(nonatomic, strong) NSURL *targetFolder;
@@ -273,16 +279,22 @@ static BOOL map(NSRect image, NSPoint local, int *x, int *y) {
     }
 }
 - (void)draggingEnded:(id<NSDraggingInfo>)sender { [self draggingExited:sender]; }
-- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+- (BOOL)acceptFinalPoint:(id<NSDraggingInfo>)sender {
     int x, y;
-    return [self currentDrop:sender x:&x y:&y] && fixtureRoots(self.expected);
+    if (![self currentDrop:sender x:&x y:&y] || !fixtureRoots(self.expected) ||
+        !sameDropPoint(x, y, _lastX, _lastY, _updates)) {
+        _entered = NO;
+        return NO;
+    }
+    return YES;
+}
+- (BOOL)prepareForDragOperation:(id<NSDraggingInfo>)sender {
+    return [self acceptFinalPoint:sender];
 }
 - (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
-    int x, y;
-    if (![self currentDrop:sender x:&x y:&y] || !fixtureRoots(self.expected)) return NO;
+    if (![self acceptFinalPoint:sender]) return NO;
     _entered = NO;
-    printf("FINDER_DROP_IMAGE_X=%d Y=%d MAPPED_MOVES=%lu\n", x, y, (unsigned long)_updates);
-    if (!_updates) return NO;
+    printf("FINDER_DROP_IMAGE_X=%d Y=%d MAPPED_MOVES=%lu\n", _lastX, _lastY, (unsigned long)_updates);
     // Return the AppKit receipt before stopping. Receiving records only the
     // gesture; there is deliberately no Windows effect or local file write.
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -393,6 +405,10 @@ int main(int argc, const char *argv[]) {
         NSRect image = picture(NSMakeRect(0, 0, 696, 500));
         assert(map(image, NSMakePoint(NSMinX(image), NSMinY(image)), &x, &y) && x == 0 && y == 0);
         assert(map(image, NSMakePoint(NSMidX(image), NSMidY(image)), &x, &y) && x == 320 && y == 180);
+        assert(sameDropPoint(x, y, 320, 180, 1));
+        assert(!sameDropPoint(x, y, 320, 180, 0));
+        assert(!sameDropPoint(x, y, 321, 180, 1));
+        assert(!sameDropPoint(x, y, 320, 179, 1));
         assert(!map(image, NSMakePoint(NSMaxX(image), NSMidY(image)), &x, &y));
         assert(!map(image, NSMakePoint(NSMidX(image), NSMinY(image) - 1), &x, &y));
         assert(!map(NSZeroRect, NSZeroPoint, &x, &y));

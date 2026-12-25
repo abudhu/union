@@ -337,7 +337,7 @@ async fn exercise(end: End) {
     }
     tokio::try_join!(send.exchange(|| true), ole.exchange(|| true)).unwrap();
     assert!(send.source_ready(sent, source));
-    assert!(send.release_source(sent, source));
+    assert!(send.release_source(sent, source, Some(position)));
     // SAFETY: an ordered wire release is still absent at the destination.
     assert_eq!(unsafe { adapter.QueryContinueDrag(false, raw_up) }, S_OK);
     tokio::try_join!(send.exchange(|| true), ole.exchange(|| true)).unwrap();

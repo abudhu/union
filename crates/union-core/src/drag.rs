@@ -96,10 +96,9 @@ struct Active {
     binding: Binding,
     ticket: Option<Ticket>,
     phase: Phase,
-    // Last sent (source) or received (destination) position for this offer.
-    // At the destination a received position is applied only once the pending
-    // coordinates clear via successful `apply_position`; failure cancels.
-    position_turn: Option<u64>,
+    // Sent or received turn and point for this offer. The pending point
+    // must also be cleared by send/application before release.
+    latest: Option<(u64, Position)>,
 }
 
 pub struct Drag {
@@ -178,7 +177,7 @@ impl Drag {
             },
             ticket: Some(ticket),
             phase: Phase::Binding,
-            position_turn: None,
+            latest: None,
         });
         Some(ticket)
     }
@@ -197,7 +196,7 @@ impl Drag {
             binding,
             ticket: None,
             phase: Phase::Offered,
-            position_turn: None,
+            latest: None,
         });
         true
     }
@@ -256,7 +255,7 @@ impl Drag {
         let Some(active) = self.active.as_mut().filter(|a| {
             a.phase == Phase::Native
                 && self.position.is_none()
-                && (!a.binding.origin.sends_position() || a.position_turn.is_some())
+                && (!a.binding.origin.sends_position() || a.latest.is_some())
         }) else {
             return false;
         };
@@ -308,18 +307,25 @@ impl Drag {
 
     /// A genuine early release retires this lane; it is never deferred. Nor may
     /// release overtake a position update that has not been sent yet.
-    pub fn release(&mut self) -> bool {
+    /// Finder's drop callback must sample the final location independently
+    /// of the last move. Explorer-originated drags have no remote point.
+    pub fn release(&mut self, drop_at: Option<Position>) -> bool {
         if self.active.as_ref().is_some_and(|a| {
             a.binding.origin == self.origin
                 && matches!(a.phase, Phase::ReleaseQueued | Phase::Released(_))
         }) {
             return false;
         }
-        if !self.source_ready() || self.position.is_some() {
+        let Some(active) = self.active.as_mut().filter(|a| {
+            a.binding.origin == self.origin
+                && matches!(a.phase, Phase::Ready(_))
+                && self.position.is_none()
+                && a.latest.map(|(_, p)| p) == drop_at
+        }) else {
             self.cancel();
             return false;
-        }
-        self.active.as_mut().unwrap().phase = Phase::ReleaseQueued;
+        };
+        active.phase = Phase::ReleaseQueued;
         true
     }
 
@@ -380,7 +386,7 @@ impl Drag {
             }
             Phase::ReadyQueued => {
                 active.phase = Phase::Ready(turn);
-                Event::Ready(active.position_turn)
+                Event::Ready(active.latest.map(|(turn, _)| turn))
             }
             Phase::ReleaseQueued => {
                 active.phase = Phase::Released(turn);
@@ -392,7 +398,7 @@ impl Drag {
             }
             _ if binding.origin == self.origin => {
                 let position = self.position.take()?;
-                active.position_turn = Some(turn);
+                active.latest = Some((turn, position));
                 Event::Position(position)
             }
             _ => return None,
@@ -422,22 +428,23 @@ impl Drag {
                 | Phase::Ready(_),
                 Event::Position(position),
             ) if binding.origin.sends_position() => {
-                active.position_turn = Some(turn);
+                active.latest = Some((turn, position));
                 self.position = Some(position);
                 if matches!(active.phase, Phase::ReadyQueued | Phase::Ready(_)) {
                     active.phase = Phase::Native;
                 }
             }
             (false, Phase::Offered, Event::Ready(after)) => {
+                let latest_turn = active.latest.map(|(turn, _)| turn);
                 if after.is_some() != binding.origin.sends_position()
-                    || after > active.position_turn
+                    || after > latest_turn
                     || after.is_some_and(|position| position > turn)
                 {
                     return false;
                 }
                 // A ready message can cross a new local position in flight.
                 // Accept that ordered turn without authorizing the stale target.
-                if after == active.position_turn && self.position.is_none() {
+                if after == latest_turn && self.position.is_none() {
                     active.phase = Phase::Ready(turn);
                 }
             }

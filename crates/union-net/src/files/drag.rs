@@ -141,11 +141,17 @@ impl DragCopy {
 
     /// Call only for the explicit drop of the original source gesture. A
     /// generic button-up or loss of the gesture must call `cancel` instead.
-    pub fn release_source(&mut self, ticket: Ticket, current: Gesture) -> bool {
+    /// Supply the final mapped Finder point, or `None` for an Explorer source.
+    pub fn release_source(
+        &mut self,
+        ticket: Ticket,
+        current: Gesture,
+        drop_at: Option<Position>,
+    ) -> bool {
         if !self.current(ticket, current, LocalDirection::Send) {
             return false;
         }
-        if !self.transfer.drag.release() {
+        if !self.transfer.drag.release(drop_at) {
             if self.transfer.drag.cancelled() {
                 self.transfer.cancel();
             }
