@@ -5,8 +5,14 @@ use std::{collections::VecDeque, pin::pin, sync::Weak, task::Waker};
 use union_core::{clipboard::Directions, wire::PasteStamp};
 
 use super::*;
+use crate::image::{ImageFrame, ImageLink};
 use wire::{Message, Scope, Wire};
 
+mod bidi;
+pub(crate) use bidi::{ClipboardBidi, Route};
+
+#[cfg(test)]
+mod image_tests;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -39,12 +45,25 @@ impl ClientConnection {
         }
         self.data.clipboard(directions)
     }
+
+    /// An independently consented image lane, never granted by text consent.
+    pub fn clipboard_images(&self, directions: Directions) -> Option<ImageLink> {
+        if self.core.view_finished() {
+            return None;
+        }
+        self.data.clipboard_images(directions)
+    }
 }
 
 impl HostConnection<'_> {
     /// Allow one client request, bounded by the host's explicit permissions.
     pub fn clipboard(&self, directions: Directions) -> Option<ClipboardLink> {
         self.data.clipboard(directions)
+    }
+
+    /// Bound negotiated image sharing by this host's explicit directions.
+    pub fn clipboard_images(&self, directions: Directions) -> Option<ImageLink> {
+        self.data.clipboard_images(directions)
     }
 }
 
@@ -65,18 +84,25 @@ impl TextOwner {
         role: Role,
         info: SessionInfo,
         directions: Directions,
+        bidi: Option<ClipboardBidi>,
+        route: Route,
     ) -> Option<(Self, ClipboardLink)> {
         if info.capabilities != (CAP_INPUT | CAP_VIDEO) {
             return None;
         }
-        if role == Role::Host {
+        if route == Route::Image && bidi.is_none() {
+            return None;
+        }
+        if role == Role::Host && route == Route::Text {
             // Absent host opt-in, neither old peers nor other ALPNs ever get
             // stream credit beyond the one client-originated control stream.
-            connection.set_max_concurrent_bi_streams(2u32.into());
+            connection.set_max_concurrent_bi_streams((2 + u32::from(bidi.is_some())).into());
         }
         let lane = Lane {
             connection: connection.clone(),
             wire: None,
+            bidi,
+            route,
             role,
             info,
             directions,
@@ -98,6 +124,7 @@ impl TextOwner {
             delivered: None,
             installed: None,
             received: VecDeque::new(),
+            images: VecDeque::new(),
         };
         let shared = Arc::new(Shared(Mutex::new(Ok(Some(lane)))));
         Some((
@@ -274,6 +301,65 @@ impl ClipboardLink {
         });
     }
 
+    pub(crate) fn send_image(&mut self, frame: ImageFrame) -> Result<(), TextError> {
+        self.0.shared.turn(Ok(()), |lane| {
+            if !lane.synchronized()? {
+                return Ok(());
+            }
+            if !frame.allowed_out(lane.directions) {
+                return Err(TextError);
+            }
+            let scope = lane.local_scope();
+            let wire = lane.wire.as_mut().ok_or(TextError)?;
+            if let ImageFrame::Request(id) = frame {
+                wire.expect_image(id);
+            }
+            wire.queue(scope, Message::Image(frame))?;
+            wire.flush()?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn cancel_image_send(&self) {
+        let _ = self.0.shared.turn(Ok(()), |lane| {
+            if let Some(wire) = &mut lane.wire {
+                wire.cancel_image_send();
+            }
+            Ok(())
+        });
+    }
+
+    pub(crate) fn cancel_image_receive(&self) {
+        let _ = self.0.shared.turn(Ok(()), |lane| {
+            if let Some(wire) = &mut lane.wire {
+                wire.cancel_image_receive();
+            }
+            Ok(())
+        });
+    }
+
+    pub(crate) fn next_image(&mut self) -> Result<Option<ImageFrame>, TextError> {
+        self.0.shared.turn(Ok(None), |lane| {
+            if !lane.synchronized()? {
+                return Ok(None);
+            }
+            Ok(lane.images.pop_front())
+        })
+    }
+
+    pub(crate) fn can_install_image(&self, id: u64) -> bool {
+        self.0
+            .shared
+            .turn(Ok(false), |lane| {
+                Ok(lane.synchronized()?
+                    && !lane.images.iter().any(|frame| {
+                        matches!(frame, ImageFrame::Offer(next) if *next > id)
+                            || matches!(frame, ImageFrame::Withdraw(old) if *old == id)
+                    }))
+            })
+            .unwrap_or(false)
+    }
+
     pub fn paste_check(&self) -> PasteCheck {
         PasteCheck(Arc::downgrade(&self.0.shared))
     }
@@ -334,6 +420,8 @@ impl ClipboardLink {
 struct Lane {
     connection: Connection,
     wire: Option<Wire>,
+    bidi: Option<ClipboardBidi>,
+    route: Route,
     role: Role,
     info: SessionInfo,
     directions: Directions,
@@ -355,6 +443,7 @@ struct Lane {
     delivered: Option<u64>,
     installed: Option<(PasteStamp, u64)>,
     received: VecDeque<TextFrame>,
+    images: VecDeque<ImageFrame>,
 }
 
 impl Lane {
@@ -382,17 +471,21 @@ impl Lane {
 
     fn open(&mut self) -> Result<bool, TextError> {
         let mut cx = Context::from_waker(Waker::noop());
-        let pair = match self.role {
-            Role::Client => pin!(self.connection.open_bi()).poll(&mut cx),
-            Role::Host => pin!(self.connection.accept_bi()).poll(&mut cx),
+        let streams = if let Some(bidi) = &self.bidi {
+            bidi.take(&self.connection, self.role, self.route, &mut cx)?
+        } else {
+            match match self.role {
+                Role::Client => pin!(self.connection.open_bi()).poll(&mut cx),
+                Role::Host => pin!(self.connection.accept_bi()).poll(&mut cx),
+            } {
+                Poll::Ready(streams) => Some(streams.map_err(|_| TextError)?),
+                Poll::Pending => None,
+            }
         };
-        let Poll::Ready(streams) = pair else {
+        let Some(streams) = streams else {
             return Ok(false);
         };
-        self.wire = Some(Wire::new(
-            streams.map_err(|_| TextError)?,
-            self.info.session,
-        )?);
+        self.wire = Some(Wire::new(streams, self.info.session, self.route)?);
         if self.role == Role::Client {
             self.hello()?;
         }
@@ -410,6 +503,7 @@ impl Lane {
         self.delivered = None;
         self.installed = None;
         self.received.clear();
+        self.images.clear();
         if let Some(wire) = &mut self.wire {
             wire.revoke();
         }
@@ -541,6 +635,12 @@ impl Lane {
                         return Err(TextError);
                     }
                     self.received.push_back(frame);
+                }
+                Message::Image(frame) => {
+                    if self.images.len() >= QUEUE_LIMIT {
+                        return Err(TextError);
+                    }
+                    self.images.push_back(frame);
                 }
                 Message::Aborted => {}
             }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::InteractiveExtensions;
 
 #[cfg(test)]
 mod tests;
@@ -60,9 +61,26 @@ impl SessionListener {
         host: &Identity,
         client: &EnrolledPeer,
     ) -> Result<Self, SessionFailure> {
+        Self::bind_interactive_with_extensions(
+            bind,
+            client_ip,
+            host,
+            client,
+            InteractiveExtensions::default(),
+        )
+    }
+
+    /// Offer only locally enabled extensions to the same pinned peer.
+    pub fn bind_interactive_with_extensions(
+        bind: SocketAddrV4,
+        client_ip: Ipv4Addr,
+        host: &Identity,
+        client: &EnrolledPeer,
+        extensions: InteractiveExtensions,
+    ) -> Result<Self, SessionFailure> {
         validate_view_only_addresses(bind, client_ip)?;
         Self::bind_paired(config(host, client), ControlIdle::Interactive, || {
-            PairedListener::bind_session_view(bind, client_ip, host, client, INTERACTIVE_ALPN)
+            PairedListener::bind_session_view(bind, client_ip, host, client, extensions.alpn())
         })
     }
 }
@@ -75,14 +93,33 @@ impl ClientConnection {
         identity: &Identity,
         host: &EnrolledPeer,
     ) -> Result<Self, SessionFailure> {
-        validate_view_only_addresses(host_addr, local_ip)?;
-        Self::connect_paired(
+        Self::connect_interactive_with_extensions(
             host_addr,
             local_ip,
             identity,
             host,
+            InteractiveExtensions::default(),
+        )
+        .await
+    }
+
+    /// Offer only locally enabled extensions; fallback stays on the pinned interactive connection.
+    pub async fn connect_interactive_with_extensions(
+        host_addr: SocketAddrV4,
+        local_ip: Ipv4Addr,
+        identity: &Identity,
+        host: &EnrolledPeer,
+        extensions: InteractiveExtensions,
+    ) -> Result<Self, SessionFailure> {
+        validate_view_only_addresses(host_addr, local_ip)?;
+        Self::connect_profile(
+            host_addr,
+            SocketAddrV4::new(local_ip, 0),
+            identity,
+            host,
             config(identity, host),
             ControlIdle::Interactive,
+            extensions.alpn(),
         )
         .await
     }
@@ -90,7 +127,7 @@ impl ClientConnection {
     fn is_interactive(&self) -> bool {
         self.control
             .as_ref()
-            .is_some_and(|c| matches!(c.read.idle, ControlIdle::Interactive))
+            .is_some_and(|c| c.read.idle.interactive())
     }
 
     /// Refresh only the application-level idle timer, never input authority.
@@ -178,7 +215,7 @@ impl HostConnection<'_> {
         Self: 'a,
     {
         let listener = self.owner.listener;
-        let admitted = matches!(listener.control_idle, ControlIdle::Interactive)
+        let admitted = listener.control_idle.interactive()
             && self.info().capabilities == (CAP_VIDEO | CAP_INPUT);
         let owner = InteractiveOwner {
             listener,
@@ -198,15 +235,14 @@ impl HostConnection<'_> {
             let result = host
                 .drive_with_guard(true, finished, Some(HostInputGuard::new(owner)))
                 .await;
-            // The guard has been dropped, including synchronous error-path cleanup.
-            let result = if listener.state().interactive_failed {
+            // The guard has dropped, including synchronous error-path cleanup.
+            // The native producer or a control FIN can precede the exact
+            // QUIC close. Wait only after the guard has revoked effects.
+            let settled = !listener.state().interactive_failed;
+            let result = if desktop {
+                desktop_terminal(result, settled, host.owner.link.0.closed()).await
+            } else if !settled {
                 Err(SessionFailure::InputReleaseFailed)
-            } else if desktop
-                && result
-                    .as_ref()
-                    .is_err_and(SessionFailure::is_peer_normal_close)
-            {
-                Ok(())
             } else if result.as_ref().is_err_and(is_normal_end) {
                 Err(SessionFailure::ViewIncomplete)
             } else {
@@ -215,6 +251,39 @@ impl HostConnection<'_> {
             host.retire(result.as_ref().err());
             result
         }
+    }
+}
+
+async fn desktop_terminal(
+    result: Result<(), SessionFailure>,
+    settled: bool,
+    close: impl Future<Output = ConnectionError>,
+) -> Result<(), SessionFailure> {
+    if !settled {
+        return Err(SessionFailure::InputReleaseFailed);
+    }
+    let wait = match result {
+        Err(SessionFailure::EndOfControl) => Some(IO_LIMIT),
+        // The native media lane may stop before QUIC exhausts its idle period.
+        Err(SessionFailure::ViewIncomplete) => Some(VIEW_HANDSHAKE_LIMIT + IO_LIMIT),
+        _ => None,
+    };
+    let result = if let Some(wait) = wait {
+        deadline_first(Instant::now() + wait, close)
+            .await
+            .map_or(result, |error| Err(error.into()))
+    } else {
+        result
+    };
+    if result
+        .as_ref()
+        .is_err_and(SessionFailure::is_peer_normal_close)
+    {
+        Ok(())
+    } else if result.as_ref().is_err_and(is_normal_end) {
+        Err(SessionFailure::ViewIncomplete)
+    } else {
+        result
     }
 }
 

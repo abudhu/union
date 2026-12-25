@@ -191,6 +191,8 @@ fn installs_the_complete_runtime_tree_and_links_only_the_gui() {
         "ServiceInstall",
         "ServiceControl",
         "Environment",
+        "RemoveFile",
+        "RemoveRegistry",
     ] {
         assert!(!package.has_table(table));
     }
@@ -328,11 +330,21 @@ fn consent_service_needs_both_the_program_and_the_explicit_option() {
     }
     assert!(!package.has_table("CustomAction"));
 
-    // Turning the option on or off at one version replaces the other package.
+    // Different products in one upgrade family. Neither variant can
+    // replace the other without first advancing ProductVersion.
     let dir = payload();
     let plain = dir.path().join("Union.msi");
     assert!(self::build(dir.path(), &plain).status.success());
     let mut other = msi::open(plain).unwrap();
+    for candidate in [&mut package, &mut other] {
+        let upgrades = rows(candidate, "Upgrade");
+        let blocked = find(&upgrades, "ActionProperty", "NEWERVERSIONDETECTED");
+        assert_eq!(blocked["Attributes"], Value::Int(0x102));
+        assert_eq!(
+            blocked["VersionMin"].as_str(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+    }
     let [with, without] = [&mut package, &mut other].map(|package| rows(package, "Property"));
     for (name, same) in [
         ("ProductCode", false),
@@ -358,10 +370,19 @@ fn machine_install_can_be_removed_or_upgraded_but_not_downgraded() {
     assert_eq!(value("ALLUSERS"), "1");
     assert_eq!(value("ProductName"), "Union");
     assert_eq!(value("ProductVersion"), env!("CARGO_PKG_VERSION"));
+    let version = value("ProductVersion")
+        .split('.')
+        .map(|part| part.parse::<u16>().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(version.len(), 3);
+    assert!(
+        version.as_slice() > [0, 3, 0].as_slice(),
+        "must upgrade the installed 0.3.0"
+    );
     assert_ne!(
         value("ProductCode"),
-        "{44427C12-15F4-5FFA-AB45-C64479A00B5C}"
-    ); // 0.2.0
+        "{FDEE2723-28A5-565E-B2A3-50E7DC0EE5EC}"
+    ); // 0.3.0
     assert_eq!(
         value("UpgradeCode"),
         "{7A74680A-4A3E-5E0F-919E-33905CA19850}"
@@ -375,19 +396,27 @@ fn machine_install_can_be_removed_or_upgraded_but_not_downgraded() {
         assert_eq!(row["UpgradeCode"].as_str(), Some(value("UpgradeCode")));
     }
     let newer = find(&upgrades, "ActionProperty", "NEWERVERSIONDETECTED");
-    assert_eq!(newer["Attributes"], Value::Int(2)); // detect only, exclusive lower bound
+    assert_eq!(newer["Attributes"], Value::Int(0x102)); // detect only, inclusive lower bound
     assert_eq!(newer["VersionMin"].as_str(), Some(value("ProductVersion")));
     assert_eq!(newer["VersionMax"], Value::Null);
     let older = find(&upgrades, "ActionProperty", "OLDPRODUCTFOUND");
     assert_eq!(older["VersionMax"].as_str(), Some(value("ProductVersion")));
     assert_eq!(older["VersionMin"], Value::Null);
     assert_eq!(older["Remove"], Value::Null);
-    assert_eq!(older["Attributes"].as_int().unwrap() & 6, 0); // remove; don't ignore failure
+    assert_eq!(older["Attributes"], Value::Int(1)); // migrate; exclusive upper bound
     let conditions = rows(&mut package, "LaunchCondition");
     find(&conditions, "Condition", "NOT NEWERVERSIONDETECTED");
     let actions = rows(&mut package, "InstallExecuteSequence");
     let seq = |name| find(&actions, "Action", name)["Sequence"].as_int().unwrap();
     assert!(seq("FindRelatedProducts") < seq("LaunchConditions"));
+    let ui_actions = rows(&mut package, "InstallUISequence");
+    let ui_seq = |name| {
+        find(&ui_actions, "Action", name)["Sequence"]
+            .as_int()
+            .unwrap()
+    };
+    assert!(ui_seq("FindRelatedProducts") < ui_seq("LaunchConditions"));
+    assert!(ui_seq("LaunchConditions") < ui_seq("ExecuteAction"));
     assert!(seq("LaunchConditions") < seq("RemoveExistingProducts"));
     assert!(seq("InstallInitialize") < seq("RemoveExistingProducts"));
     assert!(seq("RemoveExistingProducts") < seq("ProcessComponents"));

@@ -36,7 +36,7 @@ pub(super) fn config(scope: VideoScope) -> Record<'static> {
 pub(super) fn au(scope: VideoScope, sequence: u64, capture_us: u64) -> Record<'static> {
     au_with_duration(scope, sequence, capture_us, 33333)
 }
-fn au_with_duration(
+pub(super) fn au_with_duration(
     scope: VideoScope,
     sequence: u64,
     capture_us: u64,

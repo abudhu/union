@@ -26,7 +26,6 @@ use union_client_macos::{
     view_timing::ViewerTiming,
 };
 use union_core::{
-    geometry::ScreenHalf,
     session::{ClientUpdate, INITIAL_GENERATION, LAST_VIEW_GENERATION},
     video::VideoScope,
     wire::{CAP_INPUT, CAP_VIDEO, ViewFinished},
@@ -67,6 +66,9 @@ type Outcome = (usize, StreamReport, PresentationReport);
 pub(crate) struct ViewReport {
     pub(crate) control: Option<HandoffReport>,
     pub(crate) clipboard: Option<union_net::text::TextStats>,
+    pub(crate) image_clipboard_requested: bool,
+    pub(crate) file_clipboard_requested: bool,
+    pub(crate) playback_audio_requested: bool,
     initial_pause: Option<(Instant, u64, u32)>,
     fixture_sent: Option<usize>,
     pub(crate) eof_observed_at: Option<WallInstant>,
@@ -81,6 +83,7 @@ pub(crate) struct ViewReport {
     pub(crate) decoder_joined: bool,
     pub(crate) endpoint_idle: bool,
     pub(crate) cleanup_failed: bool,
+    pub(crate) transport_timeout: bool,
 }
 
 // Set only at the failing operation, never from the presence of a recovery
@@ -473,14 +476,24 @@ async fn decode(
 pub(crate) async fn run_live(
     mut control: ClientConnection,
     deadline: Instant,
-    placement: ScreenHalf,
-    mode: ConnectMode,
-    clipboard: union_core::clipboard::Directions,
+    options: &crate::ViewOptions,
     mut desktop: Option<crate::connect_view::Desktop<'_>>,
+    audio: Option<std::sync::Arc<crate::audio::Controls>>,
 ) -> (ViewReport, Result<(), String>) {
+    let crate::ViewOptions {
+        placement,
+        mode,
+        clipboard,
+        images,
+        files,
+        ..
+    } = *options;
     let admitted = WallInstant::now();
     let mut report = ViewReport {
         control: (mode == ConnectMode::Control).then(HandoffReport::default),
+        image_clipboard_requested: images.enabled(),
+        file_clipboard_requested: files.enabled(),
+        playback_audio_requested: audio.is_some(),
         ..Default::default()
     };
     let mut worker = None;
@@ -529,12 +542,18 @@ pub(crate) async fn run_live(
                 if clipboard.enabled() {
                     adapter.enable_clipboard(&control, clipboard);
                 }
+                if files.enabled() { adapter.enable_file_clipboard(&control, files); }
+                if images.enabled() { adapter.enable_clipboard_images(&control, images); }
                 input = Some(adapter);
                 (window, output)
             }
         };
         let window = window.insert(created);
         let worker = worker.insert(LiveWorker::spawn(reader, output, mode == ConnectMode::Control));
+        let _audio = audio.and_then(|controls| {
+            crate::audio::Owner::spawn(control.data().playback_reader()?, controls,
+                desktop.as_ref().map(Desktop::lifetime)).ok()
+        });
         let result = drive_live(window, &mut control, state, worker, &mut report, &mut input, desktop.as_mut()).await;
         report.control = input.as_ref().map(PairedInput::report);
         report.clipboard = input.as_ref().and_then(PairedInput::clipboard_stats);
@@ -545,6 +564,10 @@ pub(crate) async fn run_live(
         report.timing.final_quic_rtt = Some(control.transport_rtt());
         result
     }.await;
+    report.transport_timeout = desktop.is_some()
+        && mode == ConnectMode::Control
+        && work.is_err()
+        && control.transport_timed_out();
     let local_disconnect = desktop.is_some()
         && work.as_ref().is_err_and(|e| {
             e == DISCONNECT || e == "view window closed or no longer visible; trial incomplete"
@@ -1562,8 +1585,8 @@ impl<R: Send + 'static> LiveWorker<R> {
             self.gate.presentation.send_replace(present.last_attempt);
         } else {
             state.check_time(report, now)?;
-            // One grace for a newly borrowed asynchronous source, never
-            // an indefinite extension from polling the same pending job.
+            // A newly pinned source can overlap one decode in Interactive.
+            // Polling the same pending job never grants more look-ahead.
             if report.control.is_some()
                 && matches!(present.last_attempt, Some(EnqueueAttempt::Started(_)))
                 && present.last_attempt != previous.last_attempt

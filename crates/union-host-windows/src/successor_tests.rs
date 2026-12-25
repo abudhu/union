@@ -314,7 +314,7 @@ impl<'a> LaneDriver<u64, Lane<'a>> for Replay<'a> {
         self,
         encoder: u64,
         mut writer: Lane<'a>,
-        capture: Result<(), String>,
+        capture: Result<(), FrameFailure>,
     ) -> Result<(), String> {
         assert!(!writer.2.input_enabled(None), "input during final drain");
         if capture.is_err() {
@@ -330,7 +330,7 @@ impl<'a> LaneDriver<u64, Lane<'a>> for Replay<'a> {
         } else {
             self.trace.borrow_mut().push(Fin(encoder));
         }
-        capture
+        capture.map_err(FrameFailure::detail)
     }
 }
 

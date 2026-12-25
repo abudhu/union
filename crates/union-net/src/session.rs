@@ -37,8 +37,8 @@ use crate::{
     TlsConfigError,
     streams::{DataStreams, PresentationAuthority},
     tls::{
-        INTERACTIVE_ALPN, UNION_ALPN, client_config_with_alpn, provider, session_transport,
-        tap_transport, view_transport,
+        UNION_ALPN, client_config_with_alpn, provider, session_transport, tap_transport,
+        view_transport,
     },
 };
 
@@ -73,7 +73,7 @@ impl ControlIdle {
 
     fn alpn(self) -> &'static [u8] {
         match self {
-            Self::Interactive => INTERACTIVE_ALPN,
+            Self::Interactive => crate::tls::INTERACTIVE_ALPN,
             _ => UNION_ALPN,
         }
     }
@@ -87,7 +87,11 @@ impl ControlIdle {
     }
 
     fn continuous_input(self) -> bool {
-        matches!(self, Self::InputLab | Self::Interactive)
+        matches!(self, Self::InputLab) || self.interactive()
+    }
+
+    fn interactive(self) -> bool {
+        matches!(self, Self::Interactive)
     }
 
     fn allows_host_local_stop(self, capabilities: u32) -> bool {
@@ -116,8 +120,10 @@ const FAILED_CLOSE: u32 = 0x100;
 const CONTROL_PRIORITY: i32 = 2;
 
 mod clipboard;
-pub(crate) use clipboard::TextOwner;
+pub(crate) use clipboard::{ClipboardBidi, Route, TextOwner};
 pub use clipboard::{ClipboardLink, PasteCheck, TextError, TextFrame};
+mod client_retirement;
+use client_retirement::{ClientOperation, client_operation, interrupt_client_control};
 mod interactive;
 pub use interactive::InteractiveInput;
 use interactive::{GuardSource, Suspension};
@@ -205,6 +211,8 @@ pub enum SessionFailure {
     HandshakeTimeout,
     #[error("QUIC handshake failed: {0}")]
     Handshake(#[source] ConnectionError),
+    #[error("no paired peer attempted admission before its deadline")]
+    AdmissionIdle,
     #[error("local input eligibility vetoed the write")]
     LocalInputVeto,
     #[error("local Shift trial cutoff reached (not proof of host lease expiry)")]
@@ -258,6 +266,10 @@ pub enum SessionFailure {
 }
 
 impl SessionFailure {
+    pub fn is_transport_timeout(&self) -> bool {
+        matches!(self, Self::Connection(ConnectionError::TimedOut))
+    }
+
     /// A remote application close with Union's normal retirement disposition.
     /// This does not attest to host shutdown ordering, delivery, or cleanup.
     pub fn is_peer_normal_close(&self) -> bool {
@@ -791,6 +803,12 @@ impl SessionListener {
             .confirm_key_release(delivery)
     }
 
+    /// No protocol or native guard release debt may survive a foreground
+    /// worker replacement, including cancellation of a pending driver.
+    pub fn releases_clear(&self) -> bool {
+        !self.state().has_debt()
+    }
+
     /// Close transport and drain the B1 endpoint driver (bounded). Each
     /// accepted host connection drains its own application state on run exit
     /// or Drop. A closed listener cannot admit further sessions.
@@ -809,14 +827,41 @@ impl SessionListener {
     /// Wait for one authenticated B1 attempt and perform the application handshake.
     /// No pending connection or unauthenticated endpoint escapes this method.
     pub async fn accept(&self) -> Result<HostConnection<'_>, SessionFailure> {
+        self.accept_inner(None, || {}).await
+    }
+
+    /// An idle result means no eligible-source attempt reached TLS. Once an
+    /// attempt begins, even an opening timeout must not renew host approval.
+    pub async fn accept_before(
+        &self,
+        cutoff: Instant,
+        attempted: impl FnOnce(),
+    ) -> Result<HostConnection<'_>, SessionFailure> {
+        self.accept_inner(Some(cutoff), attempted).await
+    }
+
+    async fn accept_inner(
+        &self,
+        cutoff: Option<Instant>,
+        report_attempt: impl FnOnce(),
+    ) -> Result<HostConnection<'_>, SessionFailure> {
         let _accepting = self
             .accepting
             .try_lock()
             .map_err(|_| SessionFailure::AcceptInProgress)?;
-        let connection = paired_accept_timeout(self.control_idle, self.paired.accept())
-            .await
-            .map_err(|_| SessionFailure::Timeout)?
-            .ok_or(SessionFailure::Closed)??;
+        let connection = if let Some(cutoff) = cutoff {
+            let mut attempted = false;
+            let flight = self.paired.accept_observed(|| {
+                attempted = true;
+                report_attempt();
+            });
+            admission_after_deadline(deadline_first(cutoff, flight).await, attempted)?
+        } else {
+            paired_accept_timeout(self.control_idle, self.paired.accept())
+                .await
+                .map_err(|_| SessionFailure::Timeout)?
+        }
+        .ok_or(SessionFailure::Closed)??;
         let mut owner = HostOwner {
             listener: self,
             link: Link(connection),
@@ -852,10 +897,14 @@ impl SessionListener {
                 .await?;
             Ok((send, receive, info))
         };
-        let (send, receive, info) = match timeout(IO_LIMIT, opening)
-            .await
-            .map_err(|_| SessionFailure::Timeout)
-            .and_then(|result| result)
+        let opening_deadline = Instant::now() + IO_LIMIT;
+        let (send, receive, info) = match timeout_at(
+            cutoff.map_or(opening_deadline, |at| at.min(opening_deadline)),
+            opening,
+        )
+        .await
+        .map_err(|_| SessionFailure::Timeout)
+        .and_then(|result| result)
         {
             Ok(streams) => streams,
             Err(error) => {
@@ -896,6 +945,25 @@ fn paired_accept_timeout<F: Future>(mode: ControlIdle, accept: F) -> tokio::time
         _ => CONTROL_IDLE,
     };
     timeout(limit, accept)
+}
+
+fn admission_after_deadline<T>(result: Option<T>, attempted: bool) -> Result<T, SessionFailure> {
+    result.ok_or(if attempted {
+        SessionFailure::Timeout
+    } else {
+        SessionFailure::AdmissionIdle
+    })
+}
+
+async fn deadline_first<F: Future>(cutoff: Instant, future: F) -> Option<F::Output> {
+    if Instant::now() >= cutoff {
+        return None;
+    }
+    tokio::select! {
+        biased;
+        () = sleep_until(cutoff) => None,
+        result = future => (Instant::now() < cutoff).then_some(result),
+    }
 }
 
 fn fresh_session_id() -> Result<SessionId, SessionFailure> {
@@ -1375,6 +1443,7 @@ impl HostConnection<'_> {
                     && let Some(count) = guard.interruptions()
                 {
                     if count != guard.reported {
+                        self.data.stop_audio();
                         let info = self.runtime.status.borrow().info;
                         self.runtime
                             .send(
@@ -1560,6 +1629,7 @@ impl HostConnection<'_> {
                         // The viewer retires its text stream on receipt, before
                         // QUIC close. That reset must not look like a live fault.
                         self.data.fence_clipboard();
+                        self.data.fence_files();
                         self.runtime
                             .send(
                                 &self.owner,
@@ -1584,9 +1654,7 @@ impl HostConnection<'_> {
                 }
             };
             let ack = if let Control::DesktopPulse { session } = control {
-                if !live_view
-                    || !matches!(self.owner.listener.control_idle, ControlIdle::Interactive)
-                {
+                if !live_view || !self.owner.listener.control_idle.interactive() {
                     return Err(SessionError::CapabilityDenied.into());
                 }
                 let result = self.owner.listener.state().authority.desktop_pulse(
@@ -2861,12 +2929,33 @@ impl ClientConnection {
         config: SessionConfig,
         control_idle: ControlIdle,
     ) -> Result<Self, SessionFailure> {
+        Self::connect_profile(
+            addr,
+            bind,
+            identity,
+            pin,
+            config,
+            control_idle,
+            control_idle.alpn(),
+        )
+        .await
+    }
+
+    async fn connect_profile(
+        addr: SocketAddrV4,
+        bind: SocketAddrV4,
+        identity: &Identity,
+        pin: &EnrolledPeer,
+        config: SessionConfig,
+        control_idle: ControlIdle,
+        profile: &[u8],
+    ) -> Result<Self, SessionFailure> {
         let opening = ClientOpening::new(config.local, config.expected_peer, config.capabilities)?;
-        let mut tls = client_config_with_alpn(identity, pin, control_idle.alpn())?;
+        let mut tls = client_config_with_alpn(identity, pin, profile)?;
         tls.transport_config(match control_idle {
             ControlIdle::Standard => session_transport(Role::Client),
             ControlIdle::ViewOnly | ControlIdle::InputLab | ControlIdle::Interactive => {
-                view_transport(Role::Client, control_idle.alpn())
+                view_transport(Role::Client, profile)
             }
             ControlIdle::ShiftTap => tap_transport(Role::Client),
         });
@@ -2897,9 +2986,13 @@ impl ClientConnection {
                     .await
                     .map_err(|_| SessionFailure::Timeout)??
             });
-            let (send, receive, core) = timeout(IO_LIMIT, async {
+            let (send, receive, core, before_open) = timeout(IO_LIMIT, async {
                 let (mut send, mut receive) = link.0.open_bi().await?;
                 send.set_priority(CONTROL_PRIORITY)?;
+                // The host's playback epoch cannot precede receipt of OPEN.
+                // Using this earliest causal bound makes an unmeasured offset
+                // count toward age instead of making stale PCM look newer.
+                let before_open = std::time::Instant::now();
                 send.write_all(
                     EncodedControl::new(OPEN_GENERATION, HANDSHAKE_SEQUENCE, opening.open())?
                         .as_slice(),
@@ -2912,7 +3005,7 @@ impl ClientConnection {
                 {
                     return Err(SessionError::CapabilityDenied.into());
                 }
-                Ok::<_, SessionFailure>((send, receive, core))
+                Ok::<_, SessionFailure>((send, receive, core, before_open))
             })
             .await
             .map_err(|_| SessionFailure::Timeout)??;
@@ -2924,10 +3017,10 @@ impl ClientConnection {
                 link.fail(&SessionFailure::ShiftTapProtocol);
                 return Err(SessionFailure::ShiftTapProtocol);
             }
-            Ok::<_, SessionFailure>((link, send, receive, core))
+            Ok::<_, SessionFailure>((link, send, receive, core, before_open))
         }
         .await;
-        let (link, send, receive, core) = match establish {
+        let (link, send, receive, core, before_open) = match establish {
             Ok(open) => open,
             Err(opening) if tap => {
                 endpoint.close(FAILED_CLOSE.into(), b"shift tap opening failed");
@@ -2941,7 +3034,13 @@ impl ClientConnection {
             }
             Err(error) => return Err(error),
         };
-        let data = DataStreams::new(&link.0, Role::Client, core.info(), control_idle.alpn());
+        let data = DataStreams::new_with_audio_epoch(
+            &link.0,
+            Role::Client,
+            core.info(),
+            control_idle.alpn(),
+            before_open,
+        );
         Ok(Self {
             link,
             endpoint,
@@ -3036,7 +3135,7 @@ impl ClientConnection {
             && !self
                 .control
                 .as_ref()
-                .is_some_and(|c| matches!(c.read.idle, ControlIdle::Interactive))
+                .is_some_and(|c| c.read.idle.interactive())
         {
             return Err(SessionError::CapabilityDenied.into());
         }
@@ -3065,7 +3164,7 @@ impl ClientConnection {
             |cx, remaining| Pin::new(&mut *send).poll_write(cx, remaining),
         )
         .await?;
-        operation.complete = true;
+        operation.complete();
         Ok(())
     }
 
@@ -3189,6 +3288,10 @@ impl ClientConnection {
         })
         .await
     }
+    pub fn transport_timed_out(&self) -> bool {
+        matches!(self.link.0.close_reason(), Some(ConnectionError::TimedOut))
+    }
+
     fn check_live(&mut self) -> Result<(), SessionFailure> {
         if !self.data.is_live() {
             self.retire(None);
@@ -3210,23 +3313,8 @@ impl ClientConnection {
         )
         .await
         .map_err(|_| SessionFailure::Timeout)??;
-        operation.complete = true;
+        operation.complete();
         Ok(())
-    }
-
-    /// Canceling an idle async read leaves the connection usable. Once any
-    /// byte of the frame has been read, dropping this future retires the
-    /// connection. It resumes the same cursor as [`Self::poll_receive`].
-    pub async fn receive(&mut self) -> Result<ClientUpdate, SessionFailure> {
-        let reset_idle = self
-            .control
-            .as_ref()
-            .is_some_and(|c| c.read.deadline.is_none());
-        let read = LegacyReceive {
-            owner: self,
-            reset_idle,
-        };
-        poll_fn(|cx| read.owner.poll_receive(cx)).await
     }
 
     /// Poll one control update on the owning scheduler. `Pending` retains
@@ -3330,60 +3418,18 @@ impl ClientConnection {
                 .publish_generation(self.core.info().generation, || {});
         } else if matches!(update, ClientUpdate::ViewFinished(_)) {
             self.data.stop_clipboard();
+            self.data.fence_files();
+        }
+        if matches!(
+            update,
+            ClientUpdate::ViewFinished(_)
+                | ClientUpdate::InputReceipt(
+                    InputReceipt::DesktopPaused(..) | InputReceipt::DesktopUnavailable(..)
+                )
+        ) {
+            self.data.stop_audio();
         }
         Ok(update)
-    }
-
-    pub async fn shutdown(self) -> Result<(), SessionFailure> {
-        self.shutdown_with(None).await
-    }
-
-    /// A foreground viewer was explicitly closed. Retire all local
-    /// authority before touching AppKit or waiting for endpoint idleness.
-    pub fn disconnect_view(mut self) -> impl Future<Output = Result<(), SessionFailure>> {
-        self.retire(None);
-        self.wait_for_idle()
-    }
-
-    /// Retire an incomplete view synchronously, then return the bounded
-    /// endpoint-idle wait. Local retirement does not establish peer receipt.
-    pub fn abort_view(mut self) -> impl Future<Output = Result<(), SessionFailure>> {
-        self.retire(Some(&SessionFailure::ViewIncomplete));
-        self.wait_for_idle()
-    }
-
-    /// Initiate failure retirement now and return the bounded endpoint-idle
-    /// wait. An already retired client is only drained; a prior transport
-    /// close cannot be replaced. Idle does not prove the peer saw the close.
-    pub fn abort(mut self) -> impl Future<Output = Result<(), SessionFailure>> {
-        self.retire_with(|link| link.close_failure(FAILED_CLOSE));
-        self.wait_for_idle()
-    }
-
-    async fn shutdown_with(
-        mut self,
-        failure: Option<SessionFailure>,
-    ) -> Result<(), SessionFailure> {
-        self.retire(failure.as_ref());
-        self.wait_for_idle().await
-    }
-
-    async fn wait_for_idle(self) -> Result<(), SessionFailure> {
-        timeout(IO_LIMIT, self.endpoint.wait_idle())
-            .await
-            .map_err(|_| SessionFailure::Timeout)
-    }
-
-    fn retire(&mut self, failure: Option<&SessionFailure>) {
-        self.retire_with(|link| close_link(link, failure));
-    }
-
-    fn retire_with(&mut self, close: impl FnOnce(&Link)) {
-        if self.control.is_some() {
-            self.data.retire(|| {});
-            close(&self.link);
-            drop(self.control.take());
-        }
     }
 }
 
@@ -3585,7 +3631,7 @@ impl<S: TrialWrite, R: TrialRead> ClientShiftControl<'_, S, R> {
                 .expect("matching ACK activates exactly one lease"),
             attempt,
         };
-        operation.complete = true;
+        operation.complete();
         Ok(lease)
     }
 
@@ -3625,7 +3671,7 @@ impl<S: TrialWrite, R: TrialRead> ClientShiftControl<'_, S, R> {
         )
         .await?;
         check_shift_write_deadline(cutoff, io_deadline, now())?;
-        operation.complete = true;
+        operation.complete();
         Ok(())
     }
 }
@@ -3773,7 +3819,7 @@ fn receive_client_control(
         session,
         request_id,
     } = message
-        && matches!(idle, ControlIdle::Interactive)
+        && idle.interactive()
     {
         return Ok(core.receive_acquire_refusal(header, session, request_id)?);
     }
@@ -3782,7 +3828,7 @@ fn receive_client_control(
             || (matches!(
                 receipt,
                 InputReceipt::DesktopPaused(..) | InputReceipt::DesktopUnavailable(_)
-            ) && !matches!(idle, ControlIdle::Interactive))
+            ) && !idle.interactive())
         {
             return Err(SessionError::WrongDirection.into());
         }
@@ -3794,26 +3840,26 @@ fn receive_client_control(
         shape,
     } = message
     {
-        if !matches!(idle, ControlIdle::Interactive) {
+        if !idle.interactive() {
             return Err(SessionError::WrongDirection.into());
         }
         return Ok(core.receive_cursor(header, session, lease_id, shape)?);
     }
     if let Control::DesktopPulse { session } = message {
-        if !matches!(idle, ControlIdle::Interactive) {
+        if !idle.interactive() {
             return Err(SessionError::WrongDirection.into());
         }
         return Ok(core.receive_desktop_pulse(header, session)?);
     }
     if let Control::ReleaseAck { session, lease_id } = message {
-        if !matches!(idle, ControlIdle::Interactive) {
+        if !idle.interactive() {
             return Err(SessionError::WrongDirection.into());
         }
         return Ok(core.receive_release_ack(header, session, lease_id)?);
     }
     if let Some(expected) = idle.view_capabilities() {
         match message {
-            Control::ViewFinished(view) if matches!(idle, ControlIdle::Interactive) => {
+            Control::ViewFinished(view) if idle.interactive() => {
                 return Ok(core.receive_interactive_finished(header, view)?);
             }
             Control::ViewFinished(view) => return Ok(core.receive_view_finished(header, view)?),
@@ -3838,12 +3884,6 @@ fn receive_client_control(
     }
 }
 
-impl Drop for ClientConnection {
-    fn drop(&mut self) {
-        self.retire(None);
-    }
-}
-
 fn failure_close_code(failure: &SessionFailure) -> u32 {
     match failure {
         SessionFailure::Rejected(reject) => *reject as u32,
@@ -3861,73 +3901,6 @@ fn retirement_close(failure: Option<&SessionFailure>) -> (u32, &'static [u8]) {
 fn close_link(link: &Link, failure: Option<&SessionFailure>) {
     let (code, reason) = retirement_close(failure);
     link.0.close(code.into(), reason);
-}
-
-struct ClientOperation<'a, T, F: FnOnce(&mut Option<T>)> {
-    streams: &'a mut Option<T>,
-    interrupt: Option<F>,
-    complete: bool,
-}
-
-impl<'a, T, F: FnOnce(&mut Option<T>)> ClientOperation<'a, T, F> {
-    fn new(streams: &'a mut Option<T>, interrupt: F) -> Self {
-        Self {
-            streams,
-            interrupt: Some(interrupt),
-            complete: false,
-        }
-    }
-
-    fn control(&mut self) -> &mut T {
-        self.streams
-            .as_mut()
-            .expect("live client owns control streams")
-    }
-}
-
-impl<T, F: FnOnce(&mut Option<T>)> Drop for ClientOperation<'_, T, F> {
-    fn drop(&mut self) {
-        if !self.complete {
-            (self.interrupt.take().expect("one retirement owner"))(self.streams);
-        }
-    }
-}
-
-fn client_operation<'a>(
-    link: &'a Link,
-    data: &'a DataStreams,
-    streams: &'a mut Option<ClientControl>,
-) -> ClientOperation<'a, ClientControl, impl FnOnce(&mut Option<ClientControl>) + 'a> {
-    ClientOperation::new(streams, move |streams| {
-        interrupt_client_control(link, data, streams)
-    })
-}
-
-fn interrupt_client_control(link: &Link, data: &DataStreams, streams: &mut Option<ClientControl>) {
-    data.retire(|| {});
-    link.0
-        .close(FAILED_CLOSE.into(), b"control frame interrupted");
-    drop(streams.take());
-}
-
-struct LegacyReceive<'a> {
-    owner: &'a mut ClientConnection,
-    reset_idle: bool,
-}
-
-impl Drop for LegacyReceive<'_> {
-    fn drop(&mut self) {
-        let Some(control) = self.owner.control.as_mut() else {
-            return;
-        };
-        if control.read.used != 0 {
-            interrupt_client_control(&self.owner.link, &self.owner.data, &mut self.owner.control);
-        } else if self.reset_idle {
-            // Cancel only an idle wait this future started, not the owning
-            // scheduler's earlier wait. A completed frame already reset it.
-            control.read.deadline = None;
-        }
-    }
 }
 
 struct ControlRead {
@@ -4149,6 +4122,39 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn foreground_admission_distinguishes_idle_from_a_timed_out_tls_flight() {
+        for attempted in [false, true] {
+            let cutoff = Instant::now() + Duration::from_secs(120);
+            let mut observed = false;
+            let flight = deadline_first(cutoff, async {
+                if attempted {
+                    sleep_until(cutoff - Duration::from_secs(1)).await;
+                    observed = true;
+                }
+                pending::<()>().await;
+            })
+            .await;
+            let result = admission_after_deadline(flight, observed);
+            if attempted {
+                assert!(matches!(result, Err(SessionFailure::Timeout)));
+            } else {
+                assert!(matches!(result, Err(SessionFailure::AdmissionIdle)));
+            }
+            assert!(Instant::now() >= cutoff);
+        }
+        let cutoff = Instant::now() + Duration::from_secs(120);
+        let flight = deadline_first(cutoff, async {
+            Err::<(), _>(SessionFailure::HostInputIneligible)
+        })
+        .await;
+        let rejected = admission_after_deadline(flight, true);
+        assert!(matches!(
+            rejected,
+            Ok(Err(SessionFailure::HostInputIneligible))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn paired_accept_interactive_allows_a_late_attempt_and_expires_at_120s() {
         let attempt = sleep(Duration::from_secs(119));
         assert!(
@@ -4184,6 +4190,53 @@ mod tests {
             .unwrap()
             .confirm(cert.fingerprint())
             .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn playback_audio_reader_epoch_precedes_host_admission_over_delayed_welcome() {
+        use crate::tls::{PLAYBACK_AUDIO_ALPN, memory};
+        let (host_id, host_pin) = memory::identity(Role::Host).unwrap();
+        let (client_id, client_pin) = memory::identity(Role::Client).unwrap();
+        let (inbound, outbound) = memory::endpoints_with_alpn(
+            &host_id,
+            &client_pin,
+            Duration::from_millis(100),
+            PLAYBACK_AUDIO_ALPN,
+        )
+        .unwrap();
+        let listener = SessionListener::bind_paired(
+            interactive::config(&host_id, &client_pin),
+            ControlIdle::Interactive,
+            || Ok(inbound),
+        )
+        .unwrap();
+        let config = interactive::config(&client_id, &host_pin);
+        let opening =
+            ClientOpening::new(config.local, config.expected_peer, config.capabilities).unwrap();
+        let mut transport =
+            client_config_with_alpn(&client_id, &host_pin, PLAYBACK_AUDIO_ALPN).unwrap();
+        transport.transport_config(view_transport(Role::Client, PLAYBACK_AUDIO_ALPN));
+        let (admitted, client) = tokio::try_join!(
+            async {
+                let host = listener.accept().await?;
+                Ok::<_, SessionFailure>((std::time::Instant::now(), host))
+            },
+            ClientConnection::connect_endpoint(
+                outbound,
+                memory::HOST,
+                opening,
+                transport,
+                ControlIdle::Interactive
+            )
+        )
+        .unwrap();
+        let (host_observed, host) = admitted;
+        assert_eq!(host.info(), client.info());
+        let viewer = client.data().playback_reader().unwrap();
+        assert!(
+            viewer.epoch() <= host_observed,
+            "sample the viewer epoch before OPEN, not after delayed WELCOME"
+        );
     }
 
     #[tokio::test]
@@ -10673,8 +10726,19 @@ mod tests {
         assert!(start.elapsed() >= CONTROL_IDLE && start.elapsed() < watchdog);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn legacy_receive_video_cancellation_and_owner_drop_revoke_only_as_required() {
+        for cancel_partial in [false, true] {
+            let lab = InputLab::new_video().unwrap();
+            let (host, client) = lab.pair().await.unwrap();
+            assert_legacy_receive_retirement(&host, client, DataKind::Video, cancel_partial).await;
+            drop(host);
+            lab.shutdown().await.unwrap();
+        }
+    }
+
     #[tokio::test]
-    async fn legacy_receive_cancellation_and_owner_drop_revoke_only_as_required() {
+    async fn legacy_receive_loopback_bulk_cancellation_and_owner_drop_revoke_only_as_required() {
         for cancel_partial in [false, true] {
             let host_id = Identity::generate(Role::Host).unwrap();
             let client_id = Identity::generate(Role::Client).unwrap();
@@ -10686,7 +10750,7 @@ mod tests {
             let listener =
                 SessionListener::bind_loopback(&host_id, &pin(&client_id), config(1, 2)).unwrap();
             let host_pin = pin(&host_id);
-            let (host, mut client) = tokio::try_join!(
+            let (host, client) = tokio::try_join!(
                 listener.accept(),
                 ClientConnection::connect(
                     listener.local_addr().unwrap(),
@@ -10696,32 +10760,58 @@ mod tests {
                 ),
             )
             .unwrap();
-            let data = client.data();
-            let host_data = host.data();
-            let authority = client.presentation_authority();
-            let (writer, reader) =
-                tokio::try_join!(data.open(DataKind::Bulk), host_data.accept()).unwrap();
-            assert!(authority.current_scope().is_some());
-            assert!(!data.is_drained());
+            assert_legacy_receive_retirement(&host, client, DataKind::Bulk, cancel_partial).await;
+            drop(host);
+            listener.shutdown().await.unwrap();
+        }
+    }
 
-            // This idle async receive is canceled by dropping the future.
-            async fn cancel_pending(client: &mut ClientConnection) {
-                let mut receive = std::pin::pin!(client.receive());
-                poll_fn(|cx| {
-                    assert!(receive.as_mut().poll(cx).is_pending());
-                    Poll::Ready(())
-                })
-                .await;
-            }
-            cancel_pending(&mut client).await;
-            assert!(authority.current_scope().is_some());
-            assert!(client.control.as_ref().unwrap().read.deadline.is_none());
+    async fn assert_legacy_receive_retirement(
+        host: &HostConnection<'_>,
+        mut client: ClientConnection,
+        kind: DataKind,
+        cancel_partial: bool,
+    ) {
+        let data = client.data();
+        let host_data = host.data();
+        let authority = client.presentation_authority();
+        let (sender, receiver) = match kind {
+            DataKind::Video => (&host_data, &data),
+            DataKind::Bulk => (&data, &host_data),
+        };
+        let (writer, reader) = tokio::try_join!(sender.open(kind), receiver.accept()).unwrap();
+        assert!(authority.current_scope().is_some());
+        assert!(!data.is_drained());
+
+        // This idle async receive is canceled by dropping the future.
+        async fn cancel_pending(client: &mut ClientConnection) {
+            let mut receive = std::pin::pin!(client.receive());
             poll_fn(|cx| {
-                assert!(client.poll_receive(cx).is_pending());
+                assert!(receive.as_mut().poll(cx).is_pending());
                 Poll::Ready(())
             })
             .await;
-            let deadline = client
+        }
+        cancel_pending(&mut client).await;
+        assert!(authority.current_scope().is_some());
+        assert!(client.control.as_ref().unwrap().read.deadline.is_none());
+        poll_fn(|cx| {
+            assert!(client.poll_receive(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        let deadline = client
+            .control
+            .as_ref()
+            .unwrap()
+            .read
+            .deadline
+            .as_ref()
+            .unwrap()
+            .deadline();
+        cancel_pending(&mut client).await;
+        assert_eq!(
+            client
                 .control
                 .as_ref()
                 .unwrap()
@@ -10729,50 +10819,49 @@ mod tests {
                 .deadline
                 .as_ref()
                 .unwrap()
-                .deadline();
-            cancel_pending(&mut client).await;
-            assert_eq!(
-                client
-                    .control
-                    .as_ref()
-                    .unwrap()
-                    .read
-                    .deadline
-                    .as_ref()
-                    .unwrap()
-                    .deadline(),
-                deadline,
-                "an async caller did not reset the already pending scheduler read",
-            );
+                .deadline(),
+            deadline,
+            "an async caller did not reset the already pending scheduler read",
+        );
 
-            if cancel_partial {
-                // Feed progress only to the owner's cursor, not the socket.
-                // The old async API joins it and must retire on cancellation.
-                let (_, encoded) = generation_notice();
-                let mut prefix = &encoded.as_slice()[..3];
-                let read = &mut client.control.as_mut().unwrap().read;
-                let mut cx = Context::from_waker(std::task::Waker::noop());
-                assert!(
-                    read.poll(&mut cx, |_, dest| chunk(&mut prefix, dest))
-                        .is_pending()
-                );
-                assert!(prefix.is_empty());
-                cancel_pending(&mut client).await;
-                assert!(matches!(
-                    client.receive().await,
-                    Err(SessionFailure::Closed)
-                ));
-                assert!(data.is_drained());
-                client.shutdown().await.unwrap();
-            } else {
-                drop(client); // Live owner with a positively pending scheduler read.
-            }
+        if cancel_partial {
+            // Feed progress only to the owner's cursor, not the socket.
+            // The old async API joins it and must retire on cancellation.
+            let (_, encoded) = generation_notice();
+            let mut prefix = &encoded.as_slice()[..3];
+            let read = &mut client.control.as_mut().unwrap().read;
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            assert!(
+                read.poll(&mut cx, |_, dest| chunk(&mut prefix, dest))
+                    .is_pending()
+            );
+            assert!(prefix.is_empty());
+            cancel_pending(&mut client).await;
+            assert!(matches!(
+                client.receive().await,
+                Err(SessionFailure::Closed)
+            ));
             assert!(data.is_drained());
-            assert!(authority.current_scope().is_none());
-            drop((writer, reader)); // Neither retained handle kept resources alive.
-            drop(host);
-            listener.shutdown().await.unwrap();
+            client.shutdown().await.unwrap();
+        } else {
+            drop(client); // Live owner with a positively pending scheduler read.
         }
+        assert!(data.is_drained());
+        assert!(authority.current_scope().is_none());
+        if kind == DataKind::Video {
+            let reason = timeout(IO_LIMIT, host.owner.link.0.closed()).await.unwrap();
+            let ConnectionError::ApplicationClosed(close) = reason else {
+                panic!("expected the client's close, got {reason:?}");
+            };
+            let (code, message) = if cancel_partial {
+                (FAILED_CLOSE, &b"control frame interrupted"[..])
+            } else {
+                (NORMAL_CLOSE, &b"session ended"[..])
+            };
+            assert_eq!(close.error_code, code.into());
+            assert_eq!(close.reason, message);
+        }
+        drop((writer, reader)); // Neither retained handle kept resources alive.
     }
 
     #[tokio::test]

@@ -19,7 +19,7 @@ union-host --pair-export <NEW_PUBLIC_CERT>
 union-host --check-host-lock
 union-host --check-host-desktop
 union-host --serve-view <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--seconds 60] --json
-union-host --serve-control <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--gpu-input [--codec h264|hevc] [--fps 30|60] [--mbps 8|12|16|24|40]] [--local-cursor] [--clipboard to-mac|to-windows|both] [--administrator-windows] [--seconds N|--until-disconnect] --json
+union-host --serve-control <BIND_IPV4:PORT> <MAC_IPV4> <MAC_PUBLIC_CERT> <MAC_SHA256> --monitor-index N [--gpu-input [--codec h264|hevc] [--fps 30|60] [--mbps 8|12|16|24|40]] [--local-cursor] [--clipboard to-mac|to-windows|both] [--file-clipboard to-mac|to-windows|both] [--image-clipboard to-mac|to-windows|both] [--playback-audio] [--administrator-windows] [--seconds N|--until-disconnect] --json
 
 No mode: no capture and exit 2. --probe explicitly consents to capture the
 selected monitor (default: primary). Monitor indices are zero-based in the
@@ -32,12 +32,15 @@ The capture ceiling defaults to 30 fps. --fps 60 requires --gpu-input.
 --codec defaults to h264. HEVC Main requires GPU input and an updated Mac.
 --mbps sets the encoder target (8 by default). Higher targets require GPU input.
 --local-cursor leaves the pointer out of captured video. Use the matching Mac viewer.
+--playback-audio permits Windows playback on the Mac only with Mac opt-in.
 --clipboard permits new plain-text copies (up to 32 KiB UTF-8) in the named
 directions for this control session only. Off by default. The paired Mac must
 also opt in and may request only permitted directions.
 --administrator-windows also controls windows that already run as administrator,
 through the separately installed UnionConsent service. Off by default. It does
 not answer permission prompts and needs UAC to dim the screen, as by default.
+--image-clipboard independently permits new image copies in those directions.
+It requires separate opt-in from the Mac. Not available in view-only mode.
 --until-disconnect permits a single desktop session until the paired Mac
 disconnects or you press Ctrl+C. It is not a timed trial or a background service.
 --codec-benchmark writes nine independent synthetic hardware trials to a new
@@ -185,6 +188,9 @@ pub struct ViewArgs {
     pub local_cursor: bool,
     pub clipboard: Directions,
     pub administrator_windows: bool,
+    pub files: Directions,
+    pub images: Directions,
+    pub playback_audio: bool,
     pub seconds: Option<u64>,
 }
 
@@ -372,7 +378,19 @@ fn cert_path(value: &str) -> Result<PathBuf, String> {
 
 impl ViewArgs {
     pub(crate) fn clipboard_argument(&self) -> Option<&'static str> {
-        match (self.clipboard.send, self.clipboard.receive) {
+        Self::direction_argument(self.clipboard)
+    }
+
+    pub(crate) fn files_argument(&self) -> Option<&'static str> {
+        Self::direction_argument(self.files)
+    }
+
+    pub(crate) fn image_clipboard_argument(&self) -> Option<&'static str> {
+        Self::direction_argument(self.images)
+    }
+
+    fn direction_argument(dir: Directions) -> Option<&'static str> {
+        match (dir.send, dir.receive) {
             (false, false) => None,
             (true, false) => Some("to-mac"),
             (false, true) => Some("to-windows"),
@@ -472,19 +490,40 @@ impl ViewArgs {
             }
             _ => (false, tail),
         };
-        let (clipboard, tail) = match tail {
-            [flag, value, rest @ ..] if flag == "--clipboard" && access == Access::Control => (
-                Directions::parse(value, true)
-                    .ok_or("--clipboard requires to-mac, to-windows or both")?,
-                rest,
-            ),
-            [flag, ..] if flag == "--clipboard" => {
-                return Err(
-                    "expected --clipboard to-mac, to-windows or both in control mode".into(),
-                );
+        let mut tail = tail;
+        let mut clipboard = Directions::default();
+        let mut files = Directions::default();
+        let mut images = Directions::default();
+        let mut playback_audio = false;
+        while let [flag, rest @ ..] = tail {
+            let directions = match flag.as_str() {
+                "--clipboard" => &mut clipboard,
+                "--file-clipboard" => &mut files,
+                "--image-clipboard" => &mut images,
+                "--playback-audio" if access == Access::Control && !playback_audio => {
+                    playback_audio = true;
+                    tail = rest;
+                    continue;
+                }
+                "--playback-audio" => {
+                    return Err(
+                        "--playback-audio requires control mode and may occur only once".into(),
+                    );
+                }
+                _ => break,
+            };
+            if access != Access::Control || directions.enabled() {
+                return Err(format!(
+                    "{flag} requires control mode and may occur only once"
+                ));
             }
-            _ => (Directions::default(), tail),
-        };
+            let [value, rest @ ..] = rest else {
+                return Err(format!("{flag} requires to-mac, to-windows or both"));
+            };
+            *directions = Directions::parse(value, true)
+                .ok_or_else(|| format!("{flag} requires to-mac, to-windows or both"))?;
+            tail = rest;
+        }
         let (administrator_windows, tail) = match tail {
             [flag, rest @ ..] if flag == "--administrator-windows" && access == Access::Control => {
                 (true, rest)
@@ -528,6 +567,9 @@ impl ViewArgs {
             local_cursor,
             clipboard,
             administrator_windows,
+            files,
+            images,
+            playback_audio,
             seconds,
             client_cert: cert_path(client_cert)?,
             client_pin: client_pin
@@ -543,6 +585,39 @@ mod tests {
 
     fn parse(values: &[&str]) -> Result<ParseResult, String> {
         Args::parse(values.iter().map(|value| (*value).to_owned()))
+    }
+
+    #[test]
+    fn file_clipboard_consent_is_separate_directional_and_off_in_view() {
+        let base = [
+            "--serve-control",
+            "192.168.1.10:4433",
+            "192.168.1.11",
+            "mac.der",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--monitor-index",
+            "0",
+        ];
+        let parse_mode = |args: &[&str]| match parse(args).unwrap() {
+            ParseResult::Run(Args {
+                invocation: Invocation::ServeView(v),
+                ..
+            }) => v,
+            _ => panic!("expected live session"),
+        };
+        assert!(
+            !parse_mode(&[&base[..], &["--json"]].concat())
+                .files
+                .enabled()
+        );
+        let mut direction = [&base[..], &["--file-clipboard", "to-mac", "--json"]].concat();
+        let v = parse_mode(&direction);
+        assert!(v.files.send && !v.files.receive && !v.clipboard.enabled());
+        direction[0] = "--serve-view";
+        assert!(parse(&direction).is_err());
+        direction[0] = "--serve-control";
+        direction.splice(9..9, ["--file-clipboard", "both"]);
+        assert!(parse(&direction).is_err());
     }
 
     #[test]
@@ -661,6 +736,79 @@ mod tests {
                 json: false,
             }))
         );
+    }
+
+    #[test]
+    fn mixed_clipboard_and_playback_flags_keep_independent_directions() {
+        let values = [
+            "--serve-control",
+            "192.168.1.10:4433",
+            "192.168.1.11",
+            "mac.der",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--monitor-index",
+            "0",
+            "--image-clipboard",
+            "to-windows",
+            "--playback-audio",
+            "--clipboard",
+            "to-mac",
+            "--file-clipboard",
+            "both",
+            "--json",
+        ];
+        let ParseResult::Run(Args {
+            invocation: Invocation::ServeView(v),
+            ..
+        }) = parse(&values).unwrap()
+        else {
+            panic!("expected control")
+        };
+        assert_eq!(v.clipboard_argument(), Some("to-mac"));
+        assert_eq!(v.image_clipboard_argument(), Some("to-windows"));
+        assert_eq!(v.files_argument(), Some("both"));
+        assert!(v.playback_audio);
+        assert!(v.clipboard.send && !v.images.send && v.images.receive);
+    }
+
+    #[test]
+    fn playback_audio_requires_explicit_control_opt_in() {
+        let mut args = vec![
+            "--serve-control",
+            "192.168.1.10:4433",
+            "192.168.1.11",
+            "mac.der",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--monitor-index",
+            "0",
+            "--json",
+        ];
+        assert!(matches!(
+            parse(&args),
+            Ok(ParseResult::Run(Args {
+                invocation: Invocation::ServeView(ViewArgs {
+                    playback_audio: false,
+                    ..
+                }),
+                ..
+            }))
+        ));
+        args.insert(7, "--playback-audio");
+        assert!(matches!(
+            parse(&args),
+            Ok(ParseResult::Run(Args {
+                invocation: Invocation::ServeView(ViewArgs {
+                    playback_audio: true,
+                    ..
+                }),
+                ..
+            }))
+        ));
+        args[0] = "--serve-view";
+        assert!(parse(&args).is_err());
+        args[0] = "--serve-control";
+        args.insert(7, "--playback-audio");
+        assert!(parse(&args).is_err());
     }
 
     #[test]
@@ -820,6 +968,53 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn image_clipboard_is_independent_directional_and_control_only() {
+        let run = |mode, tail: &[&str]| {
+            let mut args = vec![
+                mode,
+                "192.168.1.10:4433",
+                "192.168.1.11",
+                "mac.der",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "--monitor-index",
+                "0",
+            ];
+            args.extend_from_slice(tail);
+            args.push("--json");
+            parse(&args)
+        };
+        for (value, send, receive) in [
+            ("to-mac", true, false),
+            ("to-windows", false, true),
+            ("both", true, true),
+        ] {
+            let Ok(ParseResult::Run(Args {
+                invocation: Invocation::ServeView(view),
+                ..
+            })) = run("--serve-control", &["--image-clipboard", value])
+            else {
+                panic!("missing image consent")
+            };
+            assert_eq!(view.images, Directions { send, receive });
+            assert_eq!(view.image_clipboard_argument(), Some(value));
+            assert!(!view.clipboard.enabled());
+        }
+        assert!(
+            matches!(run("--serve-control", &["--clipboard", "to-mac", "--image-clipboard", "to-windows"]),
+            Ok(ParseResult::Run(Args { invocation: Invocation::ServeView(view), .. })) if view.clipboard.send && view.images.receive)
+        );
+        assert!(run("--serve-view", &["--image-clipboard", "both"]).is_err());
+        assert!(run("--serve-control", &["--image-clipboard", "png"]).is_err());
+        assert!(
+            run(
+                "--serve-control",
+                &["--image-clipboard", "both", "--image-clipboard", "to-mac"]
+            )
+            .is_err()
+        );
     }
 
     #[test]

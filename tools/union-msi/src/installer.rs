@@ -50,6 +50,26 @@ fn finalize(staged: &mut File) -> std::io::Result<()> {
     package.insert_rows(
         Insert::into("Property").row(vec![Value::from("REINSTALLMODE"), Value::from("amus")]),
     )?;
+    // Only an older ProductVersion may be removed. Reject equal versions
+    // with a different ProductCode as well as downgrades. Windows Installer
+    // excludes the current ProductCode from FindRelatedProducts (maintenance).
+    for (property, flags) in [("OLDPRODUCTFOUND", 1), ("NEWERVERSIONDETECTED", 0x102)] {
+        package.update_rows(
+            Update::table("Upgrade")
+                .set("Attributes", Value::Int(flags))
+                .with(Expr::col("ActionProperty").eq(Expr::string(property))),
+        )?;
+    }
+    package.update_rows(
+        Update::table("LaunchCondition")
+            .set(
+                "Description",
+                Value::Str(
+                    "The same or a newer version of [ProductName] is already installed.".into(),
+                ),
+            )
+            .with(Expr::col("Condition").eq(Expr::string("NOT NEWERVERSIONDETECTED"))),
+    )?;
     package.flush()
 }
 
@@ -64,13 +84,31 @@ pub(super) fn build(payload: &Path, output: &Path, consent: bool) -> Result<(), 
         return Err(format!("refusing to overwrite {}", output.display()).into());
     }
 
-    // The suffix gives each variant its own ProductCode, so that either one
-    // replaces the other at the same ProductVersion.
-    let suffix = if consent { "+consent" } else { "" };
+    let version = env!("CARGO_PKG_VERSION");
+    let mut parts = version.split('.');
+    for max in [255, 255, 65_535] {
+        let valid = parts.next().is_some_and(|part| {
+            part.bytes().all(|byte| byte.is_ascii_digit())
+                && (part.len() == 1 || !part.starts_with('0'))
+                && part.parse::<u16>().is_ok_and(|num| num <= max)
+        });
+        if !valid {
+            return Err("package version must be a canonical Windows Installer version".into());
+        }
+    }
+    if parts.next().is_some() {
+        return Err("package version must have exactly three fields".into());
+    }
+
     let spec = MsiSpec {
         name: "Union".into(),
         display_name: "Union".into(),
-        version: format!("{}{suffix}", env!("CARGO_PKG_VERSION")),
+        // Distinct ProductCodes, same numeric ProductVersion and UpgradeCode.
+        version: if consent {
+            format!("{version}+consent")
+        } else {
+            version.into()
+        },
         // Permanent seed for the UpgradeCode and per-file component GUIDs.
         identifier: "org.union-remote-desktop.Union.windows.arm64".into(),
         publisher: "Union".into(),

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
 #[path = "fixture_windows_path.rs"]
-mod windows_path;
+pub(crate) mod windows_path;
 #[cfg(all(windows, target_arch = "aarch64"))]
 pub(crate) use windows_path::BenchmarkDir;
 

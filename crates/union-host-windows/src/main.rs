@@ -1,3 +1,5 @@
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod audio;
 mod cli;
 #[cfg(all(windows, target_arch = "aarch64"))]
 mod clipboard;
@@ -5,6 +7,10 @@ mod codec_benchmark;
 #[cfg(any(windows, test))]
 mod control_stop;
 mod desktop_pipe;
+#[cfg(any(all(windows, target_arch = "aarch64"), test))]
+mod file_drop;
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod files;
 mod fixture;
 #[cfg(any(windows, test))]
 mod fixture_card;

@@ -50,6 +50,8 @@ pub(crate) struct Admission {
     input_epoch: Instant,
     input_stop: OnceLock<Instant>,
     desktop: bool,
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    sleep_epoch: Option<u64>,
     control_until_us: AtomicU64,
     // Zero before bootstrap and during explicit lane retirement.
     input_until_us: AtomicU64,
@@ -84,6 +86,8 @@ impl Admission {
             input_epoch: Instant::now(),
             input_stop: OnceLock::new(),
             desktop: false,
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            sleep_epoch: None,
             control_until_us: AtomicU64::new(0),
             input_until_us: AtomicU64::new(0),
             picture_expirations: AtomicU64::new(0),
@@ -99,6 +103,9 @@ impl Admission {
     pub(crate) fn desktop() -> Self {
         Self {
             desktop: true,
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            sleep_epoch: (*crate::desktop_pipe::MANAGED)
+                .then(|| crate::desktop_pipe::sleep_epoch(true)),
             ..Self::new()
         }
     }
@@ -329,6 +336,10 @@ impl Admission {
     }
 
     pub(crate) fn admit(&self) -> Option<Permit<'_>> {
+        #[cfg(windows)]
+        if self.resumed() {
+            self.revoke();
+        }
         match self
             .state
             .compare_exchange(OPEN, HELD, Ordering::AcqRel, Ordering::Acquire)
@@ -346,6 +357,10 @@ impl Admission {
     /// Input guards, optional prefetch and recovery eligibility use is_live:
     /// observing revocation there must not reclassify an independent failure.
     pub(crate) fn production_open(&self) -> bool {
+        #[cfg(windows)]
+        if self.resumed() {
+            self.revoke();
+        }
         match self.state.load(Ordering::Acquire) {
             OPEN | HELD => true,
             REVOKED => {
@@ -366,11 +381,14 @@ impl Admission {
         let closed = match error {
             StreamFailure::Closed => true,
             StreamFailure::Connection(error) => {
-                SessionFailure::from(error.clone()).is_peer_normal_close()
+                let failure = SessionFailure::from(error.clone());
+                failure.is_peer_normal_close() || failure.is_transport_timeout()
             }
             StreamFailure::Write(write) => {
+                let failure = SessionFailure::from(write.clone());
                 error.is_retired_write_stop()
-                    || SessionFailure::from(write.clone()).is_peer_normal_close()
+                    || failure.is_peer_normal_close()
+                    || failure.is_transport_timeout()
             }
             _ => false,
         };
@@ -411,7 +429,24 @@ impl Admission {
         self.state.load(Ordering::Acquire) == ITEM_CLOSED
     }
 
+    #[cfg(windows)]
+    pub(crate) fn resumed(&self) -> bool {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(epoch) = self.sleep_epoch {
+            return union_core::availability::resumed(
+                epoch,
+                crate::desktop_pipe::sleep_epoch(false),
+            );
+        }
+        false
+    }
+
     pub(crate) fn is_live(&self) -> bool {
+        #[cfg(windows)]
+        if self.resumed() {
+            self.revoke();
+            return false;
+        }
         matches!(self.state.load(Ordering::Acquire), OPEN | HELD)
     }
 
@@ -1593,7 +1628,7 @@ pub(crate) trait LaneDriver<E, W>: Sized {
         self,
         encoder: E,
         writer: W,
-        capture: Result<(), String>,
+        capture: Result<(), FrameFailure>,
     ) -> Result<Self::Output, String>;
 
     fn drive(
@@ -1661,7 +1696,7 @@ pub(crate) trait LaneDriver<E, W>: Sized {
                 failure.arm_recovery(self.view(), live, generation, &now, limit)
             });
             let Some(recovery) = armed else {
-                return self.finish(encoder, writer, capture.map_err(FrameFailure::detail));
+                return self.finish(encoder, writer, capture);
             };
             let discard = matches!(capture, Err(FrameFailure::SubmittedAge(_)));
             let retired = recovery.retire(

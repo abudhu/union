@@ -24,10 +24,10 @@
       <Grid ColumnSpacing="16" Margin="0,2,0,12">
         <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
         <Border Background="{ThemeResource AccentFillColorDefaultBrush}" CornerRadius="12" Width="52" Height="52" VerticalAlignment="Center">
-          <FontIcon Glyph="&#xE7F4;" FontSize="26" Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}"/>
+          <FontIcon x:Name="StatusIcon" FontFamily="Segoe Fluent Icons" Glyph="&#xE823;" FontSize="24" Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" AutomationProperties.AccessibilityView="Raw"/>
         </Border>
         <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
-          <TextBlock x:Name="Status" Text="Opening Union" Style="{StaticResource SubtitleTextBlockStyle}" AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap"/>
+          <TextBlock x:Name="Status" Text="Opening Union…" Style="{StaticResource SubtitleTextBlockStyle}" AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap"/>
           <TextBlock x:Name="DetailText" Style="{StaticResource Detail}" IsTextSelectionEnabled="True"/>
         </StackPanel>
       </Grid>
@@ -37,31 +37,67 @@
           <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
           <FontIcon Glyph="&#xE8CE;" Style="{StaticResource RowIcon}"/>
           <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
-            <TextBlock x:Name="Peer" Text="Paired Mac" TextWrapping="Wrap"/>
+            <TextBlock x:Name="Peer" Text="No Mac saved" TextWrapping="Wrap"/>
             <TextBlock x:Name="Address" Style="{StaticResource Detail}"/>
           </StackPanel>
-          <Button x:Name="Import" Grid.Column="2" Content="Choose profile" IsEnabled="False" VerticalAlignment="Center"/>
+          <StackPanel Grid.Column="2" Spacing="6" HorizontalAlignment="Right" VerticalAlignment="Center">
+            <Button x:Name="Import" Content="Choose profile" AccessKey="P" IsEnabled="False" HorizontalAlignment="Stretch"/>
+            <Button x:Name="Forget" Content="Forget this Mac" AccessKey="F" Visibility="Collapsed" HorizontalAlignment="Stretch"/>
+          </StackPanel>
         </Grid>
       </Border>
-      <Expander x:Name="Details" Header="Connection details" Visibility="Collapsed" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+      <Expander x:Name="Details" Header="Connection details" AccessKey="D" Visibility="Collapsed" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
         <StackPanel Spacing="6">
           <TextBlock Text="Mac fingerprint" Style="{StaticResource BodyStrongTextBlockStyle}"/>
           <TextBlock x:Name="Pin" TextWrapping="Wrap" IsTextSelectionEnabled="True" FontFamily="Consolas"/>
           <TextBlock Text="Reports" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="0,6,0,0"/>
           <TextBlock x:Name="Reports" TextWrapping="Wrap" IsTextSelectionEnabled="True"/>
-          <Button x:Name="Forget" Content="Forget this Mac" Margin="0,8,0,0"/>
         </StackPanel>
       </Expander>
       <TextBlock Text="Sharing options" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="0,14,0,2"/>
+      <ComboBox x:Name="Availability" Header="Availability" AccessKey="B" HorizontalAlignment="Stretch" SelectedIndex="0">
+        <ComboBoxItem Content="Bounded sessions"/>
+        <ComboBoxItem Content="While Union is open"/>
+      </ComboBox>
       <Border x:Name="ClipboardCard" Style="{StaticResource Card}">
+        <StackPanel Spacing="2">
+          <TextBlock Text="Plain text" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+          <TextBlock Text="New copies replace the receiving clipboard." Style="{StaticResource Detail}"/>
+          <StackPanel Orientation="Horizontal" Spacing="12">
+            <CheckBox x:Name="ClipboardToMac" Content="Windows → Mac" AccessKey="C" AutomationProperties.Name="Plain text from Windows to Mac"/>
+            <CheckBox x:Name="ClipboardToWindows" Content="Mac → Windows" AccessKey="T" AutomationProperties.Name="Plain text from Mac to Windows"/>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+      <Border x:Name="ImagesCard" Style="{StaticResource Card}">
+        <StackPanel Spacing="2">
+          <TextBlock Text="Images" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+          <TextBlock Text="Supported images only. Off on reconnect." Style="{StaticResource Detail}"/>
+          <StackPanel Orientation="Horizontal" Spacing="12">
+            <CheckBox x:Name="ImagesToMac" Content="Windows → Mac" AccessKey="I" AutomationProperties.Name="Images from Windows to Mac"/>
+            <CheckBox x:Name="ImagesToWindows" Content="Mac → Windows" AccessKey="G" AutomationProperties.Name="Images from Mac to Windows"/>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+      <Border x:Name="FilesCard" Style="{StaticResource Card}">
+        <StackPanel Spacing="2">
+          <TextBlock Text="File clipboard" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+          <TextBlock Text="Approve copies in the File Clipboard panel. Off on reconnect." Style="{StaticResource Detail}"/>
+          <StackPanel Orientation="Horizontal" Spacing="12">
+            <CheckBox x:Name="FilesToMac" Content="Windows → Mac" AccessKey="L" AutomationProperties.Name="Files from Windows to Mac"/>
+            <CheckBox x:Name="FilesToWindows" Content="Mac → Windows" AccessKey="J" AutomationProperties.Name="Files from Mac to Windows"/>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+      <Border x:Name="PlaybackAudioCard" Style="{StaticResource Card}">
         <Grid ColumnSpacing="14">
           <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-          <FontIcon Glyph="&#xE8C8;" Style="{StaticResource RowIcon}"/>
+          <FontIcon Glyph="&#xE767;" Style="{StaticResource RowIcon}"/>
           <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
-            <TextBlock Text="Share clipboard" TextWrapping="Wrap"/>
-            <TextBlock Text="Sync plain text in both directions" Style="{StaticResource Detail}"/>
+            <TextBlock Text="Share Windows playback" TextWrapping="Wrap"/>
+            <TextBlock Text="Default output only; this PC still plays normally" Style="{StaticResource Detail}"/>
           </StackPanel>
-          <ToggleSwitch Grid.Column="2" x:Name="Clipboard" MinWidth="0" AutomationProperties.Name="Share clipboard" OffContent="Off" OnContent="On" VerticalAlignment="Center"/>
+          <ToggleSwitch Grid.Column="2" x:Name="PlaybackAudio" AccessKey="A" MinWidth="0" AutomationProperties.Name="Share Windows playback audio" OffContent="Off" OnContent="On" VerticalAlignment="Center"/>
         </Grid>
       </Border>
       <Border x:Name="AdministratorCard" Style="{StaticResource Card}">
@@ -75,7 +111,7 @@
           <ToggleSwitch Grid.Column="2" x:Name="Administrator" MinWidth="0" AutomationProperties.Name="Control administrator windows" OffContent="Off" OnContent="On" VerticalAlignment="Center"/>
         </Grid>
       </Border>
-      <Expander x:Name="Video" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+      <Expander x:Name="Video" AccessKey="V" AutomationProperties.Name="Video quality" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
         <Expander.Header>
           <Grid ColumnSpacing="14" Padding="0,6">
             <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
@@ -107,7 +143,7 @@
     <Grid Padding="28,16" ColumnSpacing="16" MaxWidth="800">
       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
       <TextBlock x:Name="Scope" Text="This display, keyboard and mouse" VerticalAlignment="Center" Style="{StaticResource Detail}"/>
-      <Button Grid.Column="1" x:Name="Action" Style="{StaticResource AccentButtonStyle}" Content="Review sharing" IsEnabled="False" VerticalAlignment="Center" MinWidth="132"/>
+      <Button Grid.Column="1" x:Name="Action" AccessKey="S" Style="{StaticResource AccentButtonStyle}" Content="Review sharing" IsEnabled="False" VerticalAlignment="Center" MinWidth="132"/>
     </Grid>
   </Border>
 </Grid>

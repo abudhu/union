@@ -5,6 +5,10 @@
 use std::time::Duration;
 use union_core::wire::MAX_CLIPBOARD_TEXT_BYTES;
 
+#[cfg(any(windows, test))]
+#[path = "clipboard/dib.rs"]
+mod dib;
+
 #[cfg(windows)]
 #[path = "clipboard/native.rs"]
 pub(crate) mod native;

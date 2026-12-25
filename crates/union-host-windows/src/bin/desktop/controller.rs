@@ -1,5 +1,5 @@
 use super::{
-    session::{End, Group, LIMIT, Receipt, Session, Stage, Video},
+    session::{ClipboardDirections, End, Group, Receipt, Session, Stage, Video},
     store::{self, Import, Profile, Store},
 };
 use serde::{Deserialize, Serialize};
@@ -11,13 +11,24 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use union_core::{video::VideoCodec, wire::CONTROL_ADMISSION_SECONDS};
+use union_core::{
+    availability::{Availability, Boundary},
+    video::VideoCodec,
+    wire::CONTROL_ADMISSION_SECONDS,
+};
 
 const MAX_COMMAND: u64 = 256 * 1024;
 const COPY_TIMEOUT: Duration = Duration::from_secs(5);
 const OFF: &str = "Sharing is off. Review again to share.";
 const NO_MAC: &str = "Import Union Desktop.json to add your Mac.";
 const UNCONFIRMED: &str = "Host exit or cleanup not confirmed. Check Task Manager for union-host.exe and check the keyboard and buttons before reopening Union.";
+
+fn controller_now() -> Instant {
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    return super::wire::awake_instant();
+    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    Instant::now()
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -31,8 +42,14 @@ enum Request {
         codec: VideoCodec,
         mbps: u8,
         fps: u8,
-        clipboard: bool,
         administrator: bool,
+        clipboard: Option<ClipboardDirections>,
+        files: Option<ClipboardDirections>,
+        images: Option<ClipboardDirections>,
+        #[serde(default)]
+        playback_audio: bool,
+        #[serde(default)]
+        while_open: bool,
     },
     Start {},
     Cancel {},
@@ -70,9 +87,12 @@ struct Snapshot<'a> {
     reports: &'a str,
     #[serde(flatten)]
     video: Video,
-    clipboard: bool,
     administrator: bool,
-    remaining: u8,
+    clipboard: Option<ClipboardDirections>,
+    files: Option<ClipboardDirections>,
+    images: Option<ClipboardDirections>,
+    playback_audio: bool,
+    remaining: Option<u8>,
     saved: bool,
 }
 
@@ -93,9 +113,12 @@ impl<'a> Snapshot<'a> {
             pin: profile.map_or("", |p| &p.pin),
             reports: folder.and_then(Path::to_str).unwrap_or_default(),
             video: group.map_or(video, |g| g.video),
-            clipboard: group.is_some_and(|g| g.clipboard),
             administrator: group.is_some_and(|g| g.administrator),
-            remaining: group.map_or(LIMIT, |g| g.remaining),
+            clipboard: group.and_then(|g| g.clipboard),
+            files: group.and_then(|g| g.files),
+            images: group.and_then(|g| g.images),
+            playback_audio: group.is_some_and(|g| g.playback_audio),
+            remaining: group.and_then(|g| g.sharing.remaining()),
             saved: profile.is_some(),
         }
     }
@@ -141,6 +164,7 @@ enum Phase {
     Review(Group),
     Host(Group, Session),
     Copy(CopyJob),
+    Retry(Group),
     Fatal,
 }
 
@@ -148,6 +172,7 @@ struct Controller {
     store: Store,
     downloads: Option<PathBuf>,
     eligible: fn() -> bool,
+    epoch: Instant,
     profile: Option<Profile>,
     video: Video,
     // Only an explicitly selected folder, never a field in any saved file.
@@ -181,6 +206,7 @@ impl Controller {
                 store,
                 downloads,
                 eligible,
+                epoch: controller_now(),
                 profile,
                 video,
                 shared: None,
@@ -216,6 +242,7 @@ impl Controller {
                 (state, Some(*group))
             }
             Phase::Copy(copy) => ("saving", Some(copy.group)),
+            Phase::Retry(group) => ("retry", Some(*group)),
             Phase::Fatal => ("fatal", None),
         };
         let mut result = Snapshot::new(
@@ -261,33 +288,50 @@ impl Controller {
         Ok(message)
     }
 
-    fn review(
-        &mut self,
-        video: Video,
-        clipboard: bool,
-        administrator: bool,
-    ) -> Result<String, &'static str> {
+    fn review(&mut self, group: Group) -> Result<String, &'static str> {
         let p = self.profile.as_ref().ok_or(NO_MAC)?;
         self.store.peer(p)?;
-        let group = Group::review(video, clipboard, administrator)?;
-        let text = if clipboard {
-            "New plain text copied in ANY app, including passwords, can replace either clipboard. The Mac must opt in each time."
-        } else {
-            "Clipboard sharing is off."
+        let Group {
+            video,
+            clipboard,
+            files,
+            images,
+            playback_audio,
+            administrator,
+            sharing,
+        } = group;
+        let availability = match sharing.remaining() {
+            None => "Stay available for this Mac while this window stays open, including when minimized. Stop sharing or close Union to revoke access. Do not leave sharing unattended.".into(),
+            Some(count) => format!(
+                "Up to {count} sessions. The Mac must connect within {CONTROL_ADMISSION_SECONDS} seconds each time. Stop sharing or close Union to revoke access."
+            ),
         };
         let elevated = if administrator {
             "The Mac can also control apps that already run as administrator. They can change this entire PC."
         } else {
             "Control of administrator windows is off."
         };
+        let audio = if playback_audio {
+            "The Mac can hear playback from any app on the Windows default output, including calls and notifications. This is not microphone sharing. Windows playback continues locally. The Mac must opt in; reconnects are silent."
+        } else {
+            "Windows playback sharing is off."
+        };
+        let text = clipboard.map_or_else(|| "Plain-text sharing is off.".into(), |d| format!(
+            "Plain text ({}): new copies from ANY app, including passwords, replace the receiving clipboard. The Mac must opt in each time.", d.description()));
+        let image = images.map_or_else(|| "Image sharing is off.".into(), |d| format!(
+            "Images ({}, first connection only): new supported images from ANY app, including screenshots, replace the receiving clipboard. The Mac must separately opt in.", d.description()));
         let mut message = format!(
-            "Allow this Mac to view your entire built-in display and control the keyboard and mouse?\n\nThis PC: {}\nMac: {}\nVerify the full Mac fingerprint independently:\n{}\n{}\n\nVideo: {video}\n{text}\n{elevated}\n\nStay present. Up to {LIMIT} sessions, including reconnects after clean disconnects. The Mac must approve each session and connect within {CONTROL_ADMISSION_SECONDS} seconds each time. Stop or close Union to end access.\n\nSave diagnostics locally in:\n{}",
+            "Allow this Mac to view your entire built-in display and control the keyboard and mouse?\n\nThis PC: {}\nMac: {}\nVerify the full Mac fingerprint independently:\n{}\n{}\n\nVideo: {video}\n{text}\n{image}\n{audio}\n{elevated}\n\nOptional permissions reset after the first connection. {availability} The Mac must approve each session.\n\nSave diagnostics locally in:\n{}",
             p.bind,
             p.mac,
             &p.pin[..32],
             &p.pin[32..],
             self.store.local.display()
         );
+        if let Some(files) = files {
+            use std::fmt::Write;
+            write!(message, "\n\nFile clipboard: {} for the first connection only, if the Mac opts in. Copy deliberately in each direction. Accept incoming files into this account's Union Received Files, then separately put them on the clipboard.", files.description()).unwrap();
+        }
         if let Some(dir) = &self.shared {
             use std::fmt::Write;
             write!(
@@ -304,10 +348,6 @@ impl Controller {
     fn next(&mut self, group: Group) -> Result<String, &'static str> {
         let profile = self.profile.as_ref().ok_or(NO_MAC)?;
         let peer = self.store.peer(profile)?;
-        if group.remaining == LIMIT {
-            self.store.remember(group.video)?;
-            self.video = group.video;
-        }
         if !(self.eligible)() {
             return Err("Use a non-administrator session with only the built-in panel active.");
         }
@@ -330,6 +370,15 @@ impl Controller {
                     return self.finish_copy(true).unwrap();
                 }
                 return Err("Saving diagnostics. Stop to prevent reconnects.");
+            }
+            Phase::Retry(_) => {
+                return match request {
+                    Ok(Request::Stop {} | Request::Cancel {}) | Err(_) => {
+                        self.phase = Phase::Idle;
+                        Ok(OFF.into())
+                    }
+                    _ => Err("Stop sharing before making changes."),
+                };
             }
             _ => (),
         }
@@ -365,10 +414,30 @@ impl Controller {
                     fps,
                     clipboard,
                     administrator,
+                    files,
+                    images,
+                    playback_audio,
+                    while_open,
                 },
                 Phase::Idle,
-            ) => self.review(Video { codec, mbps, fps }, clipboard, administrator),
-            (Request::Start {}, Phase::Review(group)) => self.next(group),
+            ) => self.review(Group::review(
+                Video { codec, mbps, fps },
+                clipboard,
+                files,
+                images,
+                playback_audio,
+                administrator,
+                if while_open {
+                    Availability::WhileOpen
+                } else {
+                    Availability::Bounded
+                },
+            )?),
+            (Request::Start {}, Phase::Review(group)) => {
+                self.store.remember(group.video)?;
+                self.video = group.video;
+                self.next(group)
+            }
             (Request::Cancel {} | Request::Stop {}, _) => {
                 Ok(if self.profile.is_some() { OFF } else { NO_MAC }.into())
             }
@@ -383,13 +452,72 @@ impl Controller {
         stopped: bool,
         copy_failed: bool,
     ) -> Result<String, &'static str> {
-        if !copy_failed && let Some(next) = group.reconnect(end, stopped) {
-            return self.next(next);
+        self.complete_at(
+            group,
+            end,
+            stopped,
+            copy_failed,
+            controller_now() - self.epoch,
+        )
+    }
+
+    fn complete_at(
+        &mut self,
+        group: Group,
+        end: End,
+        stopped: bool,
+        copy_failed: bool,
+        now: Duration,
+    ) -> Result<String, &'static str> {
+        let boundary = match end {
+            End::Disconnected => Boundary::CleanDisconnect,
+            End::IdleTimeout => Boundary::IdleTimeout,
+            End::Transient { .. } => Boundary::Transient,
+            _ => Boundary::Unsafe,
+        };
+        if !stopped
+            && !copy_failed
+            && let Some(sharing) = group.sharing.after(boundary, now)
+        {
+            self.phase = Phase::Retry(Group {
+                sharing,
+                ..if matches!(end, End::Disconnected | End::Transient { admitted: true }) {
+                    Group {
+                        clipboard: None,
+                        files: None,
+                        images: None,
+                        playback_audio: false,
+                        administrator: false,
+                        ..group
+                    }
+                } else {
+                    group
+                }
+            });
+            return Ok(if boundary == Boundary::Transient {
+                "Connection interrupted. Waiting before restarting the listener. Stop ends access."
+            } else {
+                "Preparing a fresh listener. Stop ends access."
+            }
+            .into());
         }
         let reason = match end {
-            End::Disconnected if stopped || copy_failed => OFF,
+            End::Disconnected
+            | End::IdleTimeout
+            | End::Transient { .. }
+            | End::ListenerInterrupted
+                if stopped || copy_failed =>
+            {
+                OFF
+            }
             End::Disconnected => "All approved sessions have ended. Review again to share.",
-            End::ListenerInterrupted if stopped => OFF,
+            End::IdleTimeout => "No Mac connected in time. Review again to share.",
+            End::Transient { .. } if group.sharing.remaining().is_some() => {
+                "Connection interrupted. Review again to share."
+            }
+            End::Transient { .. } => {
+                "Automatic recovery ended. Check the network, then review again to share."
+            }
             End::ListenerInterrupted => "Listener interrupted. See Last Listener.txt.",
             End::Failed(reason) => reason,
             End::Unconfirmed => {
@@ -447,12 +575,26 @@ impl Controller {
         ))
     }
 
+    fn take_due_retry(&mut self, now: Duration) -> Option<Group> {
+        let Phase::Retry(group) = self.phase else {
+            return None;
+        };
+        if !group.sharing.may_start(now, false) {
+            return None;
+        }
+        self.phase = Phase::Idle;
+        Some(group)
+    }
+
     fn advance(&mut self) -> Option<Result<String, &'static str>> {
         match &mut self.phase {
-            Phase::Host(_, session) => {
+            Phase::Host(group, session) => {
                 let finished = session.finished();
                 if session.advance() {
                     let message = match session.stage {
+                        Stage::Ready if group.sharing.remaining().is_none() => {
+                            "Connect on the Mac when ready. Stop ends access."
+                        }
                         Stage::Ready => "Connect on the Mac within two minutes. Stop ends access.",
                         Stage::Connected => "Stop ends control and prevents reconnects.",
                         Stage::Saving => "Host exited. Saving local diagnostics.",
@@ -473,6 +615,10 @@ impl Controller {
                 })
             }
             Phase::Copy(_) => self.finish_copy(false),
+            Phase::Retry(_) => {
+                let group = self.take_due_retry(controller_now() - self.epoch)?;
+                Some(self.next(group))
+            }
             _ => None,
         }
     }
@@ -483,13 +629,20 @@ impl Controller {
         out: &mut impl Write,
     ) -> io::Result<()> {
         loop {
-            let result = if matches!(self.phase, Phase::Host(..) | Phase::Copy(_)) {
+            let result = if matches!(
+                self.phase,
+                Phase::Host(..) | Phase::Copy(_) | Phase::Retry(_)
+            ) {
                 match commands.recv_timeout(Duration::from_millis(50)) {
                     Ok(cmd) => self.request(cmd),
                     Err(RecvTimeoutError::Disconnected) => break,
-                    Err(RecvTimeoutError::Timeout) => match self.advance() {
-                        Some(result) => result,
-                        None => continue,
+                    Err(RecvTimeoutError::Timeout) => match commands.try_recv() {
+                        Ok(cmd) => self.request(cmd),
+                        Err(TryRecvError::Disconnected) => break,
+                        Err(TryRecvError::Empty) => match self.advance() {
+                            Some(result) => result,
+                            None => continue,
+                        },
                     },
                 }
             } else {
@@ -589,6 +742,10 @@ pub(super) fn run() -> std::process::ExitCode {
 }
 
 #[cfg(test)]
+#[path = "controller/endurance.rs"]
+mod endurance;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
@@ -678,7 +835,7 @@ mod tests {
     #[test]
     fn only_confirmed_video_is_remembered_and_start_cannot_replay() {
         let setup = Setup::new("review-confirmation");
-        let review = json!({"op":"review","codec":"hevc","mbps":16,"fps":30,"clipboard":true,"administrator":true});
+        let review = json!({"op":"review","codec":"hevc","mbps":16,"fps":30,"clipboard":"to-windows","files":"both","images":"to-mac","playback_audio":true,"while_open":true,"administrator":true});
         let start = json!({"op":"start"});
         let results = transcript(
             &setup,
@@ -693,28 +850,37 @@ mod tests {
         assert_eq!(results[3]["state"], "review");
         let consent = results[3]["message"].as_str().unwrap();
         assert!(consent.contains("passwords"));
+        assert!(consent.contains("default output"));
+        assert!(consent.contains("while this window stays open"));
         assert!(consent.contains("Windows Trial.txt"));
         assert!(consent.contains("already run as administrator"));
         assert!(consent.contains("HEVC · 16 Mbps · 30 fps"));
-        assert_eq!(results[4]["clipboard"], false);
         assert_eq!(results[4]["administrator"], false);
+        assert!(results[4]["clipboard"].is_null());
+        assert_eq!(results[4]["playback_audio"], false);
         assert_eq!(results[5]["state"], "idle");
         assert_eq!(setup.store().video().unwrap(), Video::default());
 
         let approved = transcript(&setup, &[review, start.clone(), start]);
         assert_eq!(approved[1]["reports"], "");
-        assert_eq!(approved[1]["clipboard"], true);
         assert_eq!(approved[1]["administrator"], true);
+        assert_eq!(approved[1]["clipboard"], "to-windows");
+        assert_eq!(approved[1]["images"], "to-mac");
+        assert_eq!(approved[1]["files"], "both");
+        assert_eq!(approved[1]["playback_audio"], true);
         assert_eq!(approved[2]["state"], "idle");
-        assert_eq!(approved[2]["clipboard"], false);
+        assert!(approved[2]["clipboard"].is_null());
         assert_eq!(approved[2]["administrator"], false);
         assert_ne!(approved[2]["message"], approved[3]["message"]);
         let reopened = transcript(&setup, &[json!({"op":"forget"})]);
         assert_eq!(reopened[0]["codec"], "hevc");
         assert_eq!(reopened[0]["mbps"], 16);
         assert_eq!(reopened[0]["fps"], 30);
-        assert_eq!(reopened[0]["clipboard"], false);
         assert_eq!(reopened[0]["administrator"], false);
+        assert!(reopened[0]["clipboard"].is_null());
+        assert!(reopened[0]["images"].is_null());
+        assert!(reopened[0]["files"].is_null());
+        assert_eq!(reopened[0]["playback_audio"], false);
         assert_eq!(reopened[1]["mac"], "");
         let store = setup.store();
         assert_eq!(store.video().unwrap(), Video::default());
@@ -727,7 +893,8 @@ mod tests {
             br#"{"op":"start"}"#.as_slice(),
             b"{\"op\":\"start\",\"clipboard\":true}\n",
             b"{\"op\":\"review\",\"codec\":\"h264\",\"mbps\":24,\"fps\":60}\n",
-            b"{\"op\":\"review\",\"codec\":\"h264\",\"mbps\":24,\"fps\":60,\"clipboard\":false}\n",
+            b"{\"op\":\"review\",\"codec\":\"h264\",\"mbps\":24,\"fps\":60,\"clipboard\":false,\"administrator\":false}\n",
+            b"{\"op\":\"review\",\"codec\":\"h264\",\"mbps\":24,\"fps\":60,\"clipboard\":true,\"administrator\":true}\n",
         ] {
             let (tx, rx) = mpsc::sync_channel(1);
             requests(invalid, tx);
@@ -736,11 +903,67 @@ mod tests {
     }
 
     #[test]
+    fn stop_or_owner_eof_wins_over_due_retry_and_admission_spends_clipboard() {
+        let setup = Setup::new("cancel-retry");
+        for end in [
+            End::IdleTimeout,
+            End::Disconnected,
+            End::Transient { admitted: true },
+        ] {
+            for eof in [false, true] {
+                let (mut controller, _) =
+                    Controller::open(setup.store(), None, || panic!("must not start"));
+                let group = Group::review(
+                    Video::default(),
+                    Some(ClipboardDirections::ToMac),
+                    Some(ClipboardDirections::Both),
+                    Some(ClipboardDirections::ToWindows),
+                    true,
+                    true,
+                    Availability::WhileOpen,
+                )
+                .unwrap();
+                controller.complete(group, end, false, false).unwrap();
+                let retry = controller.snapshot("");
+                let permitted =
+                    matches!(end, End::IdleTimeout | End::Transient { admitted: false });
+                assert_eq!(retry.clipboard.is_some(), permitted);
+                assert_eq!(retry.files.is_some(), permitted);
+                assert_eq!(retry.images.is_some(), permitted);
+                assert_eq!(retry.playback_audio, permitted);
+                assert_eq!(retry.administrator, permitted);
+                let Phase::Retry(group) = &mut controller.phase else {
+                    panic!("retry not scheduled")
+                };
+                group.sharing = union_core::availability::Sharing::new(Availability::WhileOpen);
+                let (tx, rx) = mpsc::sync_channel(1);
+                if !eof {
+                    tx.send(Ok(Request::Stop {})).unwrap();
+                }
+                drop(tx);
+                controller.serve(rx, &mut Vec::new()).unwrap();
+                if !eof {
+                    assert!(matches!(controller.phase, Phase::Idle));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stop_during_a_failed_shared_copy_ends_the_group_and_clears_the_destination() {
         let setup = Setup::new("bad-copy");
         let (mut controller, _) = Controller::open(setup.store(), None, || false);
         controller.shared = Some(setup.profile()); // A file, never a directory.
-        let group = Group::review(Video::default(), true, true).unwrap();
+        let group = Group::review(
+            Video::default(),
+            Some(ClipboardDirections::ToMac),
+            None,
+            None,
+            false,
+            true,
+            Availability::WhileOpen,
+        )
+        .unwrap();
         controller
             .save_copy(
                 group,
@@ -755,8 +978,8 @@ mod tests {
         let result = controller.request(Ok(Request::Stop {})).unwrap();
         let snapshot = controller.snapshot(&result);
         assert_eq!(snapshot.state, "idle");
-        assert!(!snapshot.clipboard);
         assert!(!snapshot.administrator);
+        assert!(snapshot.clipboard.is_none());
         assert_eq!(snapshot.reports, "");
         assert!(snapshot.message.contains("not confirmed"));
         if let Some(job) = controller.abandoned.take() {

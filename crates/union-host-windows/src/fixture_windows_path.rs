@@ -23,9 +23,9 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DEVICE_DISK,
-    FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_NONE, FILE_SHARE_READ, FILE_TRAVERSE, FileDispositionInfo, QueryDosDeviceW,
-    SYNCHRONIZE, SetFileInformationByHandle,
+    FILE_DISPOSITION_INFO, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_NONE, FILE_SHARE_READ, FILE_TRAVERSE, FileDispositionInfo,
+    QueryDosDeviceW, SYNCHRONIZE, SetFileInformationByHandle,
 };
 use windows::Win32::System::IO::IO_STATUS_BLOCK;
 use windows::Win32::System::Ioctl::FILE_DEVICE_DISK_FILE_SYSTEM;
@@ -174,6 +174,8 @@ enum Open<'a> {
     Child(&'a File),
     NewDirectory(&'a File),
     Leaf(&'a File),
+    #[cfg(target_arch = "aarch64")]
+    Tree(&'a File, TreeOpen),
 }
 
 fn open_native(name: &str, how: Open<'_>) -> io::Result<File> {
@@ -182,40 +184,90 @@ fn open_native(name: &str, how: Open<'_>) -> io::Result<File> {
         Open::Child(parent) | Open::Leaf(parent) | Open::NewDirectory(parent) => {
             HANDLE(parent.as_raw_handle())
         }
+        #[cfg(target_arch = "aarch64")]
+        Open::Tree(parent, _) => HANDLE(parent.as_raw_handle()),
     };
     if !matches!(how, Open::Root) && (parent.is_invalid() || !unambiguous_component(name)) {
         return Err(not_local());
     }
     let leaf = matches!(how, Open::Leaf(_));
     let new_directory = matches!(how, Open::NewDirectory(_));
-    let (access, attributes, share, disposition, options, expected) = if leaf {
-        // Share nothing until write/flush/length checks or owned deletion finish.
-        (
-            FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
-            FILE_ATTRIBUTE_NORMAL,
-            FILE_SHARE_NONE,
-            FILE_CREATE,
-            FILE_NON_DIRECTORY_FILE,
-            FILE_CREATED,
-        )
-    } else {
-        (
-            SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
-            FILE_FLAGS_AND_ATTRIBUTES(0),
-            FILE_SHARE_READ, // No share-delete: retain each ancestor's name.
-            if new_directory {
-                FILE_CREATE
-            } else {
-                FILE_OPEN
-            },
-            FILE_DIRECTORY_FILE,
-            if new_directory {
-                FILE_CREATED
-            } else {
-                FILE_OPENED
-            },
-        )
+    let parameters = || {
+        if leaf {
+            // Share nothing until write/flush/length checks or owned deletion finish.
+            (
+                FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_NONE,
+                FILE_CREATE,
+                FILE_NON_DIRECTORY_FILE,
+                FILE_CREATED,
+            )
+        } else {
+            (
+                SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_TRAVERSE,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                FILE_SHARE_READ, // No share-delete: retain each ancestor's name.
+                if new_directory {
+                    FILE_CREATE
+                } else {
+                    FILE_OPEN
+                },
+                FILE_DIRECTORY_FILE,
+                if new_directory {
+                    FILE_CREATED
+                } else {
+                    FILE_OPENED
+                },
+            )
+        }
     };
+    #[cfg(target_arch = "aarch64")]
+    let (access, attributes, share, disposition, options, expected) = match how {
+        Open::Tree(_, mode) => {
+            let (access, disposition, options, expected) = match mode {
+                TreeOpen::Read => (
+                    FILE_GENERIC_READ,
+                    FILE_OPEN,
+                    Default::default(),
+                    FILE_OPENED,
+                ),
+                TreeOpen::Directory => (
+                    FILE_GENERIC_READ,
+                    FILE_CREATE,
+                    FILE_DIRECTORY_FILE,
+                    FILE_CREATED,
+                ),
+                TreeOpen::File => (
+                    FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES,
+                    FILE_CREATE,
+                    FILE_NON_DIRECTORY_FILE,
+                    FILE_CREATED,
+                ),
+                TreeOpen::Delete(directory) => (
+                    DELETE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                    FILE_OPEN,
+                    if directory {
+                        FILE_DIRECTORY_FILE
+                    } else {
+                        FILE_NON_DIRECTORY_FILE
+                    },
+                    FILE_OPENED,
+                ),
+            };
+            (
+                access,
+                FILE_ATTRIBUTE_NORMAL,
+                FILE_SHARE_READ,
+                disposition,
+                options,
+                expected,
+            )
+        }
+        _ => parameters(),
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let (access, attributes, share, disposition, options, expected) = parameters();
     let mut utf16: Vec<_> = name.encode_utf16().collect();
     let len = u16::try_from(size_of_val(utf16.as_slice())).map_err(|_| not_local())?;
     let name = UNICODE_STRING {
@@ -276,6 +328,38 @@ fn open_native(name: &str, how: Open<'_>) -> io::Result<File> {
     Ok(file)
 }
 
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+pub(crate) enum TreeOpen {
+    Read,
+    Directory,
+    File,
+    Delete(bool),
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn tree_root(letter: u8) -> io::Result<File> {
+    let root = open_native(&volume_root(letter)?, Open::Root)?;
+    verify_local_root(&root)?;
+    Ok(root)
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn tree_child(parent: &File, name: &str, mode: TreeOpen) -> io::Result<File> {
+    if !union_core::transfer::safe_component(name) {
+        return Err(io::Error::other("not a plain file transfer component"));
+    }
+    let file = open_native(name, Open::Tree(parent, mode))?;
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+        return Err(io::Error::other("reparse file transfer component"));
+    }
+    Ok(file)
+}
+
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn tree_remove(parent: &File, name: &str, directory: bool) -> io::Result<()> {
+    remove_owned(&tree_child(parent, name, TreeOpen::Delete(directory))?)
+}
 fn nt_error(operation: &str, status: NTSTATUS) -> io::Error {
     if status.0 < 0 {
         // SAFETY: this conversion accepts arbitrary NTSTATUS values.

@@ -10,6 +10,8 @@ use union_client_macos::h264::MAX_FILE;
 use union_client_macos::native;
 use union_core::{clipboard::Directions, geometry::ScreenHalf};
 #[cfg(target_os = "macos")]
+mod audio;
+#[cfg(target_os = "macos")]
 mod connect_view;
 #[cfg(target_os = "macos")]
 mod focus_probe;
@@ -49,7 +51,7 @@ const SHIFT_TAP_BUTTON: &str = "--connect-isolated-shift-tap-button";
 const PREPARE_TAP: &str = "--prepare-isolated-shift-tap-identity";
 const TAP_USAGE: &str = "union-client-macos --connect-isolated-shift-tap <MAC_IPV4:PORT> <GUEST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256>";
 const VIEW_USAGE: &str = "union-client-macos --connect-view <LOCAL_IPV4> <HOST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256> [--placement left-half|right-half] [--json]";
-const CONTROL_USAGE: &str = "union-client-macos --connect-control <LOCAL_IPV4> <HOST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256> [--placement left-half|right-half] [--clipboard to-mac|to-windows|both] [--json]";
+const CONTROL_USAGE: &str = "union-client-macos --connect-control <LOCAL_IPV4> <HOST_IPV4:PORT> <HOST_PUBLIC_CERT> <HOST_SHA256> [--placement left-half|right-half] [--clipboard to-mac|to-windows|both] [--file-clipboard to-mac|to-windows|both] [--image-clipboard to-mac|to-windows|both] [--playback-audio [--audio-volume 0..100] [--audio-muted]] [--json]";
 const EXPORT_USAGE: &str = "union-client-macos --pair-export <NEW_PUBLIC_CERT>";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,6 +68,9 @@ struct ViewOptions {
     pin: String,
     placement: ScreenHalf,
     clipboard: Directions,
+    files: Directions,
+    images: Directions,
+    playback: Option<(u8, bool)>,
     json: bool,
 }
 
@@ -133,6 +138,11 @@ fn view_options(args: &[OsString], mode: ConnectMode) -> Result<ViewOptions, Str
     let mut flags = flags.iter();
     let mut placement = None;
     let mut clipboard = Directions::default();
+    let mut files = Directions::default();
+    let mut images = Directions::default();
+    let mut playback = false;
+    let mut volume = None;
+    let mut mute = false;
     let mut json = false;
     while let Some(flag) = flags.next() {
         match flag.to_str() {
@@ -143,6 +153,31 @@ fn view_options(args: &[OsString], mode: ConnectMode) -> Result<ViewOptions, Str
                     .and_then(|v| Directions::parse(v.to_str()?, false))
                     .ok_or("--clipboard requires to-mac, to-windows or both")?;
             }
+            Some("--file-clipboard") if mode == ConnectMode::Control && !files.enabled() => {
+                files = flags
+                    .next()
+                    .and_then(|v| Directions::parse(v.to_str()?, false))
+                    .ok_or("--file-clipboard requires to-mac, to-windows or both")?;
+            }
+            Some("--image-clipboard") if mode == ConnectMode::Control && !images.enabled() => {
+                images = flags
+                    .next()
+                    .and_then(|v| Directions::parse(v.to_str()?, false))
+                    .ok_or("--image-clipboard requires to-mac, to-windows or both")?;
+            }
+            Some("--playback-audio") if mode == ConnectMode::Control && !playback => {
+                playback = true
+            }
+            Some("--audio-volume") if mode == ConnectMode::Control && volume.is_none() => {
+                volume = Some(
+                    flags
+                        .next()
+                        .and_then(|v| v.to_str()?.parse::<u8>().ok())
+                        .filter(|&v| v <= 100)
+                        .ok_or("--audio-volume requires 0 through 100")?,
+                );
+            }
+            Some("--audio-muted") if mode == ConnectMode::Control && !mute => mute = true,
             Some("--placement") if placement.is_none() => {
                 placement = Some(match flags.next().and_then(|v| v.to_str()) {
                     Some("left-half") => ScreenHalf::Left,
@@ -175,6 +210,9 @@ fn view_options(args: &[OsString], mode: ConnectMode) -> Result<ViewOptions, Str
         .to_str()
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or("HOST_SHA256 must be exactly 64 hexadecimal digits")?;
+    if !playback && (volume.is_some() || mute) {
+        return Err("volume and mute require --playback-audio".into());
+    }
     Ok(ViewOptions {
         mode,
         local,
@@ -183,6 +221,9 @@ fn view_options(args: &[OsString], mode: ConnectMode) -> Result<ViewOptions, Str
         pin: pin.into(),
         placement: placement.unwrap_or_default(),
         clipboard,
+        files,
+        images,
+        playback: playback.then_some((volume.unwrap_or(100), mute)),
         json,
     })
 }
@@ -516,6 +557,9 @@ fn run_connect_view(view: ViewOptions) -> Result<ExitCode, String> {
         view.pin,
         view.placement,
         view.clipboard,
+        view.files,
+        view.images,
+        view.playback,
         view.json,
     );
     Err("native viewing requires macOS 14.4 or newer".into())
@@ -575,7 +619,7 @@ fn prepare_shift_tap(_: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONNECT_CONTROL, CONNECT_VIEW, ConnectMode, Mode, ScreenHalf, mode};
+    use super::{CONNECT_CONTROL, CONNECT_VIEW, ConnectMode, Mode, ScreenHalf, mode, view_options};
     use std::{
         ffi::OsString,
         path::{Path, PathBuf},
@@ -717,6 +761,78 @@ mod tests {
     }
 
     #[test]
+    fn file_clipboard_consent_is_separate_directional_and_off_in_view() {
+        let mut args: Vec<OsString> = ["10.1.2.3", "10.1.2.4:5", "peer.der", &"0".repeat(64)]
+            .into_iter()
+            .map(Into::into)
+            .collect();
+        assert!(
+            !view_options(&args, ConnectMode::Control)
+                .unwrap()
+                .files
+                .enabled()
+        );
+        args.extend(["--file-clipboard".into(), "to-windows".into()]);
+        let control = view_options(&args, ConnectMode::Control).unwrap();
+        assert!(control.files.send && !control.files.receive && !control.clipboard.enabled());
+        assert!(view_options(&args, ConnectMode::View).is_err());
+        args.extend(["--file-clipboard".into(), "both".into()]);
+        assert!(view_options(&args, ConnectMode::Control).is_err());
+    }
+
+    #[test]
+    fn playback_audio_consent_and_gain_are_control_only() {
+        let mut args = vec![
+            CONNECT_CONTROL,
+            "192.168.1.7",
+            "192.168.1.8:4433",
+            "host.union-peer",
+            "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+        ];
+        assert!(matches!(parse(&args), Ok(Mode::ConnectView(view)) if view.playback.is_none()));
+        args.extend(["--audio-volume", "42", "--audio-muted"]);
+        assert!(parse(&args).is_err());
+        args.push("--playback-audio");
+        assert!(
+            matches!(parse(&args), Ok(Mode::ConnectView(view)) if view.playback == Some((42, true)))
+        );
+        args[6] = "101";
+        assert!(parse(&args).is_err());
+        args[6] = "0";
+        assert!(
+            matches!(parse(&args), Ok(Mode::ConnectView(view)) if view.playback == Some((0, true)))
+        );
+        args[0] = CONNECT_VIEW;
+        assert!(parse(&args).is_err());
+    }
+
+    #[test]
+    fn mixed_clipboard_and_playback_flags_keep_independent_directions() {
+        let args = [
+            CONNECT_CONTROL,
+            "10.1.2.3",
+            "10.1.2.4:5",
+            "peer.der",
+            &"a".repeat(64),
+            "--image-clipboard",
+            "to-windows",
+            "--playback-audio",
+            "--clipboard",
+            "to-mac",
+            "--file-clipboard",
+            "both",
+            "--json",
+        ];
+        let Mode::ConnectView(view) = parse(&args).unwrap() else {
+            panic!("expected control")
+        };
+        assert!(!view.clipboard.send && view.clipboard.receive);
+        assert!(view.images.send && !view.images.receive);
+        assert!(view.files.send && view.files.receive);
+        assert_eq!(view.playback, Some((100, false)));
+    }
+
+    #[test]
     fn clipboard_consent_is_explicit_directional_and_control_only() {
         let mut args = vec![
             CONNECT_CONTROL,
@@ -748,6 +864,33 @@ mod tests {
         }
         args[8] = "to-mac";
         args.extend(["--clipboard", "to-windows"]);
+        assert!(parse(&args).is_err());
+    }
+
+    #[test]
+    fn image_clipboard_is_independent_directional_and_control_only() {
+        let mut args = vec![
+            CONNECT_CONTROL,
+            "192.168.1.7",
+            "192.168.1.8:4433",
+            "host.union-peer",
+            "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+            "--image-clipboard",
+            "to-mac",
+            "--json",
+        ];
+        assert!(matches!(parse(&args), Ok(Mode::ConnectView(v))
+            if v.images.receive && !v.images.send && !v.clipboard.enabled()));
+        args.extend(["--clipboard", "to-windows"]);
+        assert!(matches!(parse(&args), Ok(Mode::ConnectView(v))
+            if v.images.receive && !v.images.send && v.clipboard.send && !v.clipboard.receive));
+        args[0] = CONNECT_VIEW;
+        assert!(parse(&args).is_err());
+        args[0] = CONNECT_CONTROL;
+        args[6] = "png";
+        assert!(parse(&args).is_err());
+        args[6] = "both";
+        args.extend(["--image-clipboard", "to-windows"]);
         assert!(parse(&args).is_err());
     }
 

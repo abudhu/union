@@ -3,6 +3,8 @@
 #import <AppKit/NSPasteboard.h>
 #import <AppKit/NSPasteboardItem.h>
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
 #import <dispatch/dispatch.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -21,14 +23,25 @@ typedef NS_ENUM(unsigned, MissingText) {
 @property BOOL valid;
 @property BOOL excluded;
 @property NSData *data;
+@property uint32_t width;
+@property uint32_t height;
 @end
 @implementation UnionRead
 @end
 
 static dispatch_group_t reads;
+static dispatch_group_t imageReads;
+
+static bool idle(dispatch_group_t group) {
+    return !group || dispatch_group_wait(group, DISPATCH_TIME_NOW) == 0;
+}
 
 bool union_clipboard_idle(void) {
-    return !reads || dispatch_group_wait(reads, DISPATCH_TIME_NOW) == 0;
+    return idle(reads);
+}
+
+bool union_clipboard_image_idle(void) {
+    return idle(imageReads);
 }
 
 @interface UnionClipboard : NSObject
@@ -37,6 +50,7 @@ bool union_clipboard_idle(void) {
 @property NSTimer *timer;
 @property NSInteger observed;
 @property BOOL partialWrite;
+@property BOOL image;
 @property MissingText missing;
 @property NSInteger missingCount;
 @end
@@ -45,13 +59,18 @@ bool union_clipboard_idle(void) {
 
 // Catch inside each pool so exceptional operations still drain temporary
 // objects. The outer guard also contains exceptions from the drain itself.
-static void *startPasteboard(NSPasteboard *(^provide)(void), uint64_t *baseline) {
+static void *startOwner(NSPasteboard *(^provide)(void), uint64_t *baseline, BOOL image) {
     @try {
         UnionClipboard *owner;
         @autoreleasepool { @try {
-            if (![NSThread isMainThread] || !union_clipboard_idle()) return NULL;
-            if (!reads) reads = dispatch_group_create();
+            dispatch_group_t group = image ? imageReads : reads;
+            if (![NSThread isMainThread] || !idle(group)) return NULL;
+            if (!group) {
+                if (image) imageReads = dispatch_group_create();
+                else reads = dispatch_group_create();
+            }
             owner = [UnionClipboard new];
+            owner.image = image;
             owner.board = provide();
             if (!owner.board) return NULL;
             owner.observed = owner.board.changeCount;
@@ -59,6 +78,14 @@ static void *startPasteboard(NSPasteboard *(^provide)(void), uint64_t *baseline)
         } @catch (NSException *exception) { return NULL; } }
         return (__bridge_retained void *)owner;
     } @catch (NSException *exception) { return NULL; }
+}
+
+static void *startPasteboard(NSPasteboard *(^provide)(void), uint64_t *baseline) {
+    return startOwner(provide, baseline, NO);
+}
+
+void *union_clipboard_image_start(uint64_t *baseline) {
+    return startOwner(^{ return NSPasteboard.generalPasteboard; }, baseline, YES);
 }
 
 void *union_clipboard_start(uint64_t *baseline) {
@@ -94,9 +121,14 @@ bool union_clipboard_counter(void *handle, uint64_t *counter) {
 // not just the item that advertised the first string.
 static BOOL excludedTypes(NSArray<NSPasteboardType> *types) {
     return [types containsObject:NSPasteboardTypeFileURL] ||
+           [types containsObject:@"com.apple.pasteboard.promised-file-url"] ||
            [types containsObject:@"org.nspasteboard.ConcealedType"] ||
            [types containsObject:@"org.nspasteboard.TransientType"] ||
            [types containsObject:@"de.petermaurer.TransientPasteboardType"];
+}
+
+static BOOL advertisesImage(NSArray<NSPasteboardType> *types) {
+    return [types containsObject:NSPasteboardTypePNG] || [types containsObject:NSPasteboardTypeTIFF];
 }
 
 static void loadText(UnionRead *job, NSPasteboard *board, size_t limit) {
@@ -104,7 +136,8 @@ static void loadText(UnionRead *job, NSPasteboard *board, size_t limit) {
         @autoreleasepool { @try {
             if (job.cancelled || board.changeCount != job.count) return;
             NSArray<NSPasteboardType> *types = board.types;
-            job.excluded = excludedTypes(types);
+            // Images must not fall through to alternate text, even when DI/1 is off.
+            job.excluded = excludedTypes(types) || advertisesImage(types);
             if (!job.excluded && [types containsObject:NSPasteboardTypeString]) {
                 if (job.cancelled || board.changeCount != job.count) return;
                 // May synchronously wait on a promised provider. Keep the
@@ -112,7 +145,7 @@ static void loadText(UnionRead *job, NSPasteboard *board, size_t limit) {
                 NSData *data = [board dataForType:NSPasteboardTypeString];
                 if (job.cancelled) return;
                 types = board.types;
-                job.excluded = excludedTypes(types) ||
+                job.excluded = excludedTypes(types) || advertisesImage(types) ||
                     ![types containsObject:NSPasteboardTypeString] || data.length > limit;
                 if (!job.excluded) job.data = [data copy];
             }
@@ -121,8 +154,85 @@ static void loadText(UnionRead *job, NSPasteboard *board, size_t limit) {
     } @catch (NSException *exception) { job.valid = NO; }
 }
 
-bool union_clipboard_read(void *handle, size_t limit, uint64_t *counter,
-                          bool (*copy)(void *, const uint8_t *, size_t), void *output) {
+static NSPasteboardType const remoteImage = @"dev.union.clipboard.remote-image";
+
+static BOOL imageTypeExcluded(NSArray<NSPasteboardType> *types) {
+    return excludedTypes(types) || [types containsObject:remoteImage];
+}
+
+static void loadImage(UnionRead *job, NSPasteboard *board, size_t limit,
+                      uint32_t side, uint32_t pixels) {
+    @try {
+        @autoreleasepool { @try {
+            if (job.cancelled || board.changeCount != job.count) return;
+            NSArray<NSPasteboardItem *> *items = board.pasteboardItems;
+            NSArray<NSPasteboardType> *types = board.types;
+            job.excluded = items.count != 1 || imageTypeExcluded(types);
+            NSPasteboardType type = [types containsObject:NSPasteboardTypePNG] ? NSPasteboardTypePNG :
+                                   [types containsObject:NSPasteboardTypeTIFF] ? NSPasteboardTypeTIFF : nil;
+            job.excluded |= type == nil;
+            if (!job.excluded && type && !job.cancelled && board.changeCount == job.count) {
+                NSData *data = [items.firstObject dataForType:type];
+                if (job.cancelled || board.changeCount != job.count || imageTypeExcluded(board.types)) return;
+                if (data.length && data.length <= limit) {
+                    NSDictionary *options = @{(__bridge NSString *)kCGImageSourceShouldCache: @NO};
+                    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)data,
+                                                                          (__bridge CFDictionaryRef)options);
+                    if (source) {
+                        @try {
+                            if (CGImageSourceGetType(source) &&
+                                CFEqual(CGImageSourceGetType(source), (__bridge CFStringRef)type) &&
+                                CGImageSourceGetCount(source) == 1 && CGImageSourceGetStatus(source) == kCGImageStatusComplete) {
+                                NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, 0, NULL));
+                                uint64_t width = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedLongLongValue];
+                                uint64_t height = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedLongLongValue];
+                                if (width && height && width <= side && height <= side && width * height <= pixels && !job.cancelled) {
+                                    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, (__bridge CFDictionaryRef)options);
+                                    if (image) {
+                                        @try {
+                                            if (CGImageGetWidth(image) == width && CGImageGetHeight(image) == height && !job.cancelled) {
+                                                NSMutableData *rgba = [NSMutableData dataWithLength:width * height * 4];
+                                                uint8_t *bytes = rgba.mutableBytes;
+                                                CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+                                                CGContextRef context = (bytes && space) ? CGBitmapContextCreate(bytes, width, height, 8, width * 4, space,
+                                                    kCGBitmapByteOrder32Big | kCGImageAlphaPremultipliedLast) : NULL;
+                                                if (space) CGColorSpaceRelease(space);
+                                                if (context) {
+                                                    CGContextSetBlendMode(context, kCGBlendModeCopy);
+                                                    CGContextDrawImage(context, CGRectMake(0, 0, width, height), image);
+                                                    CGContextRelease(context);
+                                                    if (!job.cancelled && board.changeCount == job.count) {
+                                                        // CoreGraphics wrote premultiplied RGBA; PNG takes straight alpha.
+                                                        for (size_t i = 0; i < width * height * 4; i += 4) {
+                                                            unsigned a = bytes[i + 3];
+                                                            if (a && a != 255) {
+                                                                for (unsigned c = 0; c < 3; c++) {
+                                                                    unsigned v = (bytes[i + c] * 255u + a / 2) / a;
+                                                                    bytes[i + c] = v > 255 ? 255 : v;
+                                                                }
+                                                            }
+                                                        }
+                                                        job.width = (uint32_t)width;
+                                                        job.height = (uint32_t)height;
+                                                        job.data = rgba;
+                                                    }
+                                                }
+                                            }
+                                        } @finally { CGImageRelease(image); }
+                                    }
+                                }
+                            }
+                        } @finally { CFRelease(source); }
+                    }
+                }
+            }
+            job.valid = !job.cancelled && board.changeCount == job.count;
+        } @catch (NSException *exception) { job.valid = NO; } }
+    } @catch (NSException *exception) { job.valid = NO; }
+}
+
+static bool readPasteboard(void *handle, size_t limit, uint32_t side, uint32_t pixels,
+                           uint64_t *counter, BOOL (^copy)(UnionRead *)) {
     @try {
         UnionClipboard *owner = (__bridge UnionClipboard *)handle;
         NSInteger before;
@@ -130,7 +240,8 @@ bool union_clipboard_read(void *handle, size_t limit, uint64_t *counter,
         @autoreleasepool { @try {
             NSPasteboard *board = owner.board;
             UnionRead *job = owner.read;
-            if (!union_clipboard_idle()) return false;
+            dispatch_group_t group = owner.image ? imageReads : reads;
+            if (!idle(group)) return false;
             owner.read = nil;
             before = board.changeCount;
             if (job && (!job.valid || job.count != before)) return false;
@@ -140,14 +251,16 @@ bool union_clipboard_read(void *handle, size_t limit, uint64_t *counter,
                 job = [UnionRead new];
                 job.count = before;
                 owner.read = job;
-                dispatch_group_async(reads, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    loadText(job, board, limit);
+                BOOL image = owner.image;
+                dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    if (image) loadImage(job, board, limit, side, pixels);
+                    else loadText(job, board, limit);
                 });
                 return false;
             }
             BOOL excluded = partial || job.excluded;
             NSData *data = job.data;
-            if (data && !copy(output, data.bytes, data.length)) return false;
+            if (data && !copy(job)) return false;
             if (board.changeCount != before) return false;
             // Prepare may advance changeCount before the provider installs
             // text. Leave a new nil generation unobserved for one idle tick.
@@ -181,6 +294,21 @@ bool union_clipboard_read(void *handle, size_t limit, uint64_t *counter,
     } @catch (NSException *exception) { return false; }
 }
 
+bool union_clipboard_read(void *handle, size_t limit, uint64_t *counter,
+                          bool (*copy)(void *, const uint8_t *, size_t), void *output) {
+    return readPasteboard(handle, limit, 0, 0, counter, ^BOOL(UnionRead *job) {
+        return copy(output, job.data.bytes, job.data.length);
+    });
+}
+
+bool union_clipboard_image_read(void *handle, size_t limit, uint32_t side, uint32_t pixels,
+                                uint64_t *counter,
+                                bool (*copy)(void *, uint32_t, uint32_t, const uint8_t *, size_t), void *output) {
+    return readPasteboard(handle, limit, side, pixels, counter, ^BOOL(UnionRead *job) {
+        return copy(output, job.width, job.height, job.data.bytes, job.data.length);
+    });
+}
+
 bool union_clipboard_write(void *handle, uint64_t expected, const uint8_t *bytes,
                            size_t length, uint64_t *counter,
                            bool (*allowed)(const void *), const void *context) {
@@ -188,12 +316,13 @@ bool union_clipboard_write(void *handle, uint64_t expected, const uint8_t *bytes
         UnionClipboard *owner = (__bridge UnionClipboard *)handle;
         @autoreleasepool { @try {
             NSPasteboard *board = owner.board;
-            if (owner.read || !union_clipboard_idle()) return false;
-            // Rust supplied valid, bounded, NUL-free UTF-8. Preflight the
+            if (owner.read || !idle(owner.image ? imageReads : reads)) return false;
+            // Rust supplied valid bounded text or decoded, canonical PNG. Preflight the
             // entire item, including an owned copy, before claiming the board.
             NSData *data = [NSData dataWithBytes:bytes length:length];
             NSPasteboardItem *item = [NSPasteboardItem new];
-            if (!data || ![item setData:data forType:NSPasteboardTypeString]) return false;
+            if (!data || ![item setData:data forType:owner.image ? NSPasteboardTypePNG : NSPasteboardTypeString]) return false;
+            if (owner.image && ![item setData:[NSData data] forType:remoteImage]) return false;
             NSArray *items = @[item];
 
             // AppKit has no CAS. Even this last check cannot close the gap

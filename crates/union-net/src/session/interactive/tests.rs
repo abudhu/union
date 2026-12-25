@@ -1,5 +1,8 @@
 use super::*;
-use crate::{DataKind, VideoClock, tls::memory};
+use crate::{
+    DataKind, VideoClock,
+    tls::{INTERACTIVE_ALPN, memory},
+};
 use std::cell::{Cell, RefCell};
 use tokio::sync::oneshot;
 use union_core::{
@@ -14,6 +17,56 @@ const KEY: HeldInput = HeldInput::Key(Key {
     extended: false,
 });
 const BUTTON: HeldInput = HeldInput::Button(MouseButton::Left);
+
+#[tokio::test(start_paused = true)]
+async fn desktop_terminal_distinguishes_lane_first_close_first_and_release_refusal() {
+    fn normal() -> ConnectionError {
+        let (code, reason) = retirement_close(None);
+        ConnectionError::ApplicationClosed(quinn::ApplicationClose {
+            error_code: code.into(),
+            reason: reason.into(),
+        })
+    }
+    let start = Instant::now();
+    assert!(
+        desktop_terminal(Err(normal().into()), true, pending())
+            .await
+            .is_ok()
+    );
+    assert_eq!(Instant::now(), start);
+    for initial in [SessionFailure::EndOfControl, SessionFailure::ViewIncomplete] {
+        assert!(
+            desktop_terminal(Err(initial), true, async {
+                sleep(Duration::from_millis(250)).await;
+                normal()
+            })
+            .await
+            .is_ok()
+        );
+    }
+    let timeout = desktop_terminal(Err(SessionFailure::ViewIncomplete), true, async {
+        sleep(VIEW_HANDSHAKE_LIMIT).await;
+        ConnectionError::TimedOut
+    })
+    .await
+    .unwrap_err();
+    assert!(timeout.is_transport_timeout());
+    let bare = desktop_terminal(Err(SessionFailure::ViewIncomplete), true, pending()).await;
+    assert!(matches!(bare, Err(SessionFailure::ViewIncomplete)));
+    let late = desktop_terminal(Err(SessionFailure::EndOfControl), true, async {
+        sleep(IO_LIMIT).await;
+        normal()
+    })
+    .await;
+    assert!(matches!(late, Err(SessionFailure::EndOfControl)));
+    let refused = desktop_terminal(Err(normal().into()), false, pending()).await;
+    assert!(matches!(refused, Err(SessionFailure::InputReleaseFailed)));
+    let policy = desktop_terminal(Err(SessionFailure::HostInputIneligible), true, async {
+        normal()
+    })
+    .await;
+    assert!(matches!(policy, Err(SessionFailure::HostInputIneligible)));
+}
 
 #[derive(Default)]
 struct State {
